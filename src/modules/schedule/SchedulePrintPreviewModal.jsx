@@ -119,7 +119,7 @@ export function SchedulePrintSheet({ doc, page, idPrefix = "preview" }) {
                   fontWeight: 800,
                 }}
               >
-                COLABORADOR / FUNÇÃO
+                COLABORADOR
               </th>
               {doc.includeJourneyDetails && (
                 <th
@@ -225,9 +225,6 @@ export function SchedulePrintSheet({ doc, page, idPrefix = "preview" }) {
                       <tr key={row.rowId} style={{ height: `${row.rowHeightMm}mm` }}>
                         <td className="erp-print-collab-cell">
                           <div className="erp-print-collab-name">{row.fullName}</div>
-                          <div className="erp-print-collab-role">
-                            {row.positionCode} · {row.positionTitle}
-                          </div>
                         </td>
 
                         {doc.includeJourneyDetails && (

@@ -327,7 +327,7 @@ function renderSchedulePageContentStream(doc, page) {
     strokeHex: "#475569",
     lineWidthPt: 0.55,
   });
-  drawText(cmds, pageH, "COLABORADOR / FUNÇÃO", left + 2.0, tableTop + 5.2, {
+  drawText(cmds, pageH, "COLABORADOR", left + 2.0, tableTop + 5.2, {
     font: "F2",
     sizePt: 6.7,
     colorHex: "#0F172A",
@@ -460,7 +460,7 @@ function renderSchedulePageContentStream(doc, page) {
 
     for (const row of block.rows) {
       const rH = row.rowHeightMm;
-      // Célula do Colaborador + Função (alto contraste tipográfico)
+      // Célula do Colaborador (somente nome — privacidade de cargo/função/posto)
       drawRect(cmds, pageH, left, cursorY, g.collabColWidthMm, rH, {
         fillHex: "#FFFFFF",
         strokeHex: "#64748B",
@@ -468,7 +468,8 @@ function renderSchedulePageContentStream(doc, page) {
       });
 
       const lineStepMm = 2.45;
-      const firstLineBaseline = cursorY + 2.75;
+      const totalTextH = Math.max(1, row.nameLines.length) * lineStepMm;
+      const firstLineBaseline = cursorY + Math.max(2.6, (rH - totalTextH) / 2 + 1.95);
       row.nameLines.forEach((lineText, lIdx) => {
         drawText(
           cmds,
@@ -483,23 +484,6 @@ function renderSchedulePageContentStream(doc, page) {
           }
         );
       });
-
-      const roleLine = `${row.positionCode} · ${row.positionTitle}`.slice(
-        0,
-        doc.includeJourneyDetails ? 32 : 39
-      );
-      drawText(
-        cmds,
-        pageH,
-        roleLine,
-        left + 1.6,
-        firstLineBaseline + row.nameLines.length * lineStepMm - 0.15,
-        {
-          font: "F1",
-          sizePt: 5.2,
-          colorHex: "#334155",
-        }
-      );
 
       // Coluna complementar opcional de Jornada · Regra
       if (doc.includeJourneyDetails) {

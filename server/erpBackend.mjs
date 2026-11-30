@@ -60,6 +60,10 @@ const ALLOWED_PUBLIC_RPCS = new Set([
   "erp_list_backups",
   "erp_get_backup",
   "erp_restore_backup",
+  "erp_allocate_employee_registration",
+  "erp_get_employee_personal_data",
+  "erp_upsert_employee_personal_data",
+  "erp_delete_employee_personal_data",
 ]);
 
 function readOrCreateSecretFile(filePath) {
@@ -130,6 +134,10 @@ export async function createErpBackend({
     const migrations = [
       ["20261201000100_security_foundation", "supabase/migrations/20261201000100_security_foundation.sql"],
       ["20261201000200_partitioned_storage", "supabase/migrations/20261201000200_partitioned_storage.sql"],
+      [
+        "20261202000100_employee_registry_and_pii_security",
+        "supabase/migrations/20261202000100_employee_registry_and_pii_security.sql",
+      ],
     ];
 
     for (const [version, relFile] of migrations) {
@@ -1075,6 +1083,34 @@ export async function createErpBackend({
               args.p_id,
               args.p_confirmation,
             ]);
+            return r.rows[0]?.res;
+          }
+          if (fnName === "erp_allocate_employee_registration") {
+            const r = await db.query(
+              "select public.erp_allocate_employee_registration($1, $2) as res",
+              [args.p_employee_id ?? "", args.p_unit_id ?? ""]
+            );
+            return r.rows[0]?.res;
+          }
+          if (fnName === "erp_get_employee_personal_data") {
+            const r = await db.query(
+              "select public.erp_get_employee_personal_data($1, $2) as res",
+              [args.p_employee_id ?? "", args.p_unit_id ?? null]
+            );
+            return r.rows[0]?.res;
+          }
+          if (fnName === "erp_upsert_employee_personal_data") {
+            const r = await db.query(
+              "select public.erp_upsert_employee_personal_data($1::jsonb) as res",
+              [JSON.stringify(args.p_payload ?? {})]
+            );
+            return r.rows[0]?.res;
+          }
+          if (fnName === "erp_delete_employee_personal_data") {
+            const r = await db.query(
+              "select public.erp_delete_employee_personal_data($1, $2) as res",
+              [args.p_employee_id ?? "", args.p_unit_id ?? null]
+            );
             return r.rows[0]?.res;
           }
           return null;

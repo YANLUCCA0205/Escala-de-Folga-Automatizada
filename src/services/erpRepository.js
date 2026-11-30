@@ -115,6 +115,13 @@ export const PERMISSIONS_CATALOG = [
     isGovernance: false,
   },
   {
+    code: "VIEW_EMPLOYEE_PII",
+    category: "Gestão de Pessoas",
+    label: "Consultar e editar dados pessoais sensíveis",
+    description: "Acessa CPF, RG, data de nascimento, contato e endereço dos colaboradores nas unidades autorizadas.",
+    isGovernance: false,
+  },
+  {
     code: "TRANSFER_EMPLOYEES",
     category: "Gestão de Pessoas",
     label: "Movimentar e transferir colaboradores",
@@ -207,6 +214,7 @@ export const PERMISSIONS_BY_ROLE = {
     "MANAGE_STRUCTURE",
     "CREATE_POSITIONS",
     "MANAGE_EMPLOYEES",
+    "VIEW_EMPLOYEE_PII",
     "TRANSFER_EMPLOYEES",
     "MANAGE_UNAVAILABILITY",
     "MANAGE_RULES_SHIFTS",
@@ -220,6 +228,7 @@ export const PERMISSIONS_BY_ROLE = {
     "VIEW_BI",
     "CREATE_POSITIONS",
     "MANAGE_EMPLOYEES",
+    "VIEW_EMPLOYEE_PII",
     "TRANSFER_EMPLOYEES",
     "MANAGE_UNAVAILABILITY",
     "MANAGE_MARKET_CALENDAR",
@@ -718,6 +727,8 @@ export class ErpRepository {
           "Outro operador atualizou estes registros simultaneamente. Os dados serão recarregados para evitar perda de informações.",
         MAINTENANCE_MODE:
           "O sistema encontra-se temporariamente em modo de manutenção administrativa.",
+        REGISTRATION_CODE_IMMUTABLE:
+          "A matrícula interna do colaborador é permanente e não pode ser alterada manualmente.",
       };
       const err = new Error(messages[code] || `Operação recusada pelo servidor (${code}).`);
       err.code = code;
@@ -767,5 +778,96 @@ export class ErpRepository {
     const { data, error } = await q;
     if (error) throw new Error(error.message);
     return data || [];
+  }
+
+  /**
+   * Aloca matrícula interna automática, única e permanente no servidor.
+   */
+  static async allocateEmployeeRegistration(client, { employeeId, unitId }) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_allocate_employee_registration", {
+      p_employee_id: employeeId,
+      p_unit_id: unitId,
+    });
+    if (error) throw new Error(error.message || "Falha ao gerar matrícula interna.");
+    if (!data?.ok) {
+      const msgs = {
+        UNAUTHENTICATED: "Sua sessão expirou. Faça login novamente.",
+        FORBIDDEN: "Seu perfil não possui permissão para cadastrar colaboradores.",
+        FORBIDDEN_UNIT: "Você não possui acesso autorizado a esta unidade.",
+        MAINTENANCE_MODE: "O sistema está em modo de manutenção.",
+      };
+      const err = new Error(msgs[data?.error] || `Falha ao gerar matrícula (${data?.error || "ERRO"}).`);
+      err.code = data?.error;
+      throw err;
+    }
+    return data.registrationCode;
+  }
+
+  /**
+   * Consulta dados pessoais sensíveis protegidos por permissão VIEW_EMPLOYEE_PII e unidade.
+   */
+  static async getEmployeePersonalData(client, { employeeId, unitId = null }) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_get_employee_personal_data", {
+      p_employee_id: employeeId,
+      p_unit_id: unitId,
+    });
+    if (error) throw new Error(error.message || "Falha ao consultar dados pessoais.");
+    if (!data?.ok) {
+      const msgs = {
+        UNAUTHENTICATED: "Sua sessão expirou. Faça login novamente.",
+        FORBIDDEN: "Seu perfil não possui autorização para consultar dados pessoais sensíveis.",
+        FORBIDDEN_UNIT: "Acesso negado aos dados pessoais desta unidade.",
+      };
+      const err = new Error(msgs[data?.error] || `Acesso negado (${data?.error || "FORBIDDEN"}).`);
+      err.code = data?.error;
+      throw err;
+    }
+    return data.data || null;
+  }
+
+  /**
+   * Grava ou atualiza dados pessoais sensíveis validando CPF, unicidade e RBAC no servidor.
+   */
+  static async upsertEmployeePersonalData(client, payload) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_upsert_employee_personal_data", {
+      p_payload: payload,
+    });
+    if (error) throw new Error(error.message || "Falha ao salvar dados pessoais.");
+    if (!data?.ok) {
+      const msgs = {
+        UNAUTHENTICATED: "Sua sessão expirou. Faça login novamente.",
+        FORBIDDEN: "Seu perfil não possui autorização para gravar ou editar dados pessoais.",
+        FORBIDDEN_UNIT: "Você não possui acesso autorizado à unidade deste colaborador.",
+        INVALID_CPF: "O CPF informado é inválido.",
+        DUPLICATE_CPF: "Já existe outro colaborador cadastrado com este CPF.",
+        INVALID_BIRTH_DATE: "A data de nascimento informada é inválida.",
+        MAINTENANCE_MODE: "O sistema está em modo de manutenção.",
+      };
+      const err = new Error(msgs[data?.error] || `Não foi possível salvar os dados pessoais (${data?.error || "ERRO"}).`);
+      err.code = data?.error;
+      throw err;
+    }
+    return true;
+  }
+
+  /**
+   * Remove dados pessoais na exclusão administrativa (matrícula permanece reservada).
+   */
+  static async deleteEmployeePersonalData(client, { employeeId, unitId = null }) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_delete_employee_personal_data", {
+      p_employee_id: employeeId,
+      p_unit_id: unitId,
+    });
+    if (error) throw new Error(error.message || "Falha ao remover dados pessoais.");
+    if (!data?.ok) {
+      const err = new Error(`Exclusão administrativa recusada (${data?.error || "FORBIDDEN"}).`);
+      err.code = data?.error;
+      throw err;
+    }
+    return true;
   }
 }

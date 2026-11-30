@@ -451,6 +451,11 @@ test("PRT-05: Exportador PDF gera documento PDF-1.4 A4 Paisagem válido com cél
   assert.ok(pdfLatin1.includes("0.000 0.000 0.000 rg"), "PDF desenha retângulos pretos sólidos nas folgas");
   assert.ok(pdfLatin1.includes("05/11 A 24/11"), "PDF renderiza faixa horizontal agrupada de férias");
   assert.equal(pdfLatin1.includes("(I-1)"), false, "PDF não utiliza prefixos I-1..I-4");
+  assert.ok(pdfLatin1.includes("(COLABORADOR)"), "PDF usa cabeçalho privativo COLABORADOR");
+  assert.equal(pdfLatin1.includes("COLABORADOR / FUN"), false, "PDF não exibe FUNÇÃO no cabeçalho");
+  assert.equal(pdfLatin1.includes("Operador(a) de Caixa"), false, "PDF não exibe cargo abaixo do nome");
+  assert.equal(pdfLatin1.includes("Repositor(a)"), false, "PDF não exibe função abaixo do nome");
+  assert.equal(pdfLatin1.includes("P101 "), false, "PDF não exibe código do posto abaixo do nome");
 });
 
 test("SDB-01: Existe EXCLUSIVAMENTE UM controle de alternância da barra lateral (#erp-sidebar-toggle-btn) no layout global", async () => {
@@ -515,6 +520,10 @@ test("SDB-01: Existe EXCLUSIVAMENTE UM controle de alternância da barra lateral
     assert.ok(sheetHtml.includes("FÉRIAS — 05/11 A 24/11"));
     assert.ok(sheetHtml.includes("AFASTAMENTO INSS — 01/11 A 30/11"));
     assert.equal(sheetHtml.includes("I-1"), false);
+    assert.ok(sheetHtml.includes(">COLABORADOR<"), "Impressão HTML usa cabeçalho COLABORADOR");
+    assert.equal(sheetHtml.includes("COLABORADOR / FUNÇÃO"), false);
+    assert.equal(sheetHtml.includes("erp-print-collab-role"), false);
+    assert.equal(sheetHtml.includes("Operador(a) de Caixa"), false);
   } finally {
     await vite.close();
   }

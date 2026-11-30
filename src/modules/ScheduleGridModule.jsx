@@ -1304,9 +1304,7 @@ export default function ScheduleGridModule({
 
   const handleExportCsv = () => {
     const headerCols = [
-      "Posto",
       "Setor",
-      "Funcao_Posto",
       "Colaborador",
       "Regra",
       "Turno",
@@ -1315,9 +1313,9 @@ export default function ScheduleGridModule({
     ];
     const csvLines = [headerCols.join(";")];
     for (const { sector, rows } of sectorsToRender) {
-      for (const { pos, emp, shift, rule } of rows) {
+      for (const { emp, shift, rule } of rows) {
+        if (!emp) continue;
         const dayVals = monthDates.map((d) => {
-          if (!emp) return "";
           const en = entriesByEmpDate[emp.id]?.[d];
           const st = en?.status || "T";
           return en?.lunchSlot && (st === "T" || st === "MEIO_EXP")
@@ -1325,14 +1323,12 @@ export default function ScheduleGridModule({
             : st;
         });
         const rowVals = [
-          pos.isSharedRateio ? "RATEIO" : pos.code,
           sector.name,
-          pos.title,
-          emp ? emp.fullName : `VAGA (${pos.status})`,
+          emp.fullName,
           rule?.code || "",
           shift ? `${shift.entryTime}-${shift.effectiveExitTime}` : "",
           ...dayVals,
-          emp ? getNextMonthFirstRestLabel(emp) : "",
+          getNextMonthFirstRestLabel(emp),
         ].map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`);
         csvLines.push(rowVals.join(";"));
       }
@@ -1343,7 +1339,10 @@ export default function ScheduleGridModule({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `escala-${selectedUnitId.toLowerCase()}-${selectedYearMonth}.csv`;
+    const unitSlug = String(activeUnitObj?.code || activeUnitObj?.name || selectedUnitId)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-");
+    a.download = `escala-${unitSlug}-${selectedYearMonth}.csv`;
     document.body.appendChild(a);
     a.click();
     a.remove();

@@ -754,7 +754,12 @@ export default function App() {
               selectedUnitId={effectiveUnitId}
               selectedYearMonth={selectedYearMonth}
               initialTab={activeParams.initialTab || "employees"}
+              currentUser={activeProfile}
+              permissions={visualPermissions}
+              availableUnits={availableUnits}
+              supabaseClient={supabaseClient}
               onMutateDb={handleMutateDb}
+              onNotify={showToast}
             />
           )}
 
