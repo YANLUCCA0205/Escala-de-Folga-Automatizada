@@ -2,17 +2,17 @@
 // GESTÃO DE COLABORADORES, FICHA INDIVIDUAL E FÉRIAS / AFASTAMENTOS
 // Interface corporativa padronizada (Design System União ERP), sem emojis,
 // sem exposição de códigos técnicos e com separação clara entre listagem,
-// cadastro em página dedicada e ficha individual do colaborador.
+// cadastro progressivo dedicado e ficha individual do colaborador.
 // =============================================================================
 
 import { useState, useMemo } from "react";
-import {
-  computeDynamicEmploymentStatus,
-} from "../domain/scheduleEngine.js";
+import { computeDynamicEmploymentStatus } from "../domain/scheduleEngine.js";
 import {
   EMPLOYMENT_STATUS_META,
   formatDateBR,
+  formatPositionDisplay,
   formatRateioUnitsDisplay,
+  resolveRoleName,
   resolveSectorName,
   resolveUnitName,
 } from "../domain/employeeDomain.js";
@@ -31,6 +31,7 @@ import {
   EmptyState,
   Field,
   TextInput,
+  Icon,
 } from "../ui/index.jsx";
 import EmployeeCreatePage from "./employees/EmployeeCreatePage.jsx";
 import EmployeeDetailPage from "./employees/EmployeeDetailPage.jsx";
@@ -42,6 +43,13 @@ const UNAVAILABILITY_TYPE_LABELS = {
   NOTICE_PERIOD: "Aviso prévio",
 };
 
+const OPTIONAL_COLUMNS = [
+  { key: "role", label: "Cargo" },
+  { key: "position", label: "Posto" },
+  { key: "shift", label: "Jornada" },
+  { key: "rule", label: "Regra de escala" },
+];
+
 export default function EmployeesAndAvailabilityModule({
   db,
   selectedUnitId,
@@ -49,6 +57,7 @@ export default function EmployeesAndAvailabilityModule({
   initialTab = "employees",
   currentUser = null,
   permissions = null,
+  isPreviewingRole = false,
   availableUnits = null,
   supabaseClient = null,
   onMutateDb,
@@ -71,13 +80,19 @@ export default function EmployeesAndAvailabilityModule({
     ];
   }, [permissions, currentUser]);
 
-  const canManageEmployees = hasPermission(effectivePerms, "MANAGE_EMPLOYEES");
-  const canTransferEmployees = hasPermission(effectivePerms, "TRANSFER_EMPLOYEES");
-  const canManageUnavailability = hasPermission(effectivePerms, "MANAGE_UNAVAILABILITY");
-  const canViewPii = hasPermission(effectivePerms, "VIEW_EMPLOYEE_PII");
+  const isMasterUnrestricted = currentUser?.role === "MASTER" && !isPreviewingRole;
+
+  const canManageEmployees =
+    isMasterUnrestricted || hasPermission(effectivePerms, "MANAGE_EMPLOYEES");
+  const canTransferEmployees =
+    isMasterUnrestricted || hasPermission(effectivePerms, "TRANSFER_EMPLOYEES");
+  const canManageUnavailability =
+    isMasterUnrestricted || hasPermission(effectivePerms, "MANAGE_UNAVAILABILITY");
+  const canViewPii =
+    isMasterUnrestricted || hasPermission(effectivePerms, "VIEW_EMPLOYEE_PII");
   const canAdminDelete =
-    currentUser?.role === "MASTER" ||
-    currentUser?.role === "ADMIN" ||
+    isMasterUnrestricted ||
+    (currentUser?.role === "ADMIN" && canManageEmployees) ||
     (!currentUser && canManageEmployees);
 
   const authorizedUnitsList = useMemo(() => {
@@ -103,6 +118,22 @@ export default function EmployeesAndAvailabilityModule({
     () => Object.fromEntries((db.sectors || []).map((s) => [s.id, s])),
     [db.sectors]
   );
+  const rolesById = useMemo(
+    () => Object.fromEntries((db.roles || []).map((r) => [r.id, r])),
+    [db.roles]
+  );
+  const positionsById = useMemo(
+    () => Object.fromEntries((db.workPositions || []).map((p) => [p.id, p])),
+    [db.workPositions]
+  );
+  const shiftsById = useMemo(
+    () => Object.fromEntries((db.workShifts || []).map((s) => [s.id, s])),
+    [db.workShifts]
+  );
+  const rulesById = useMemo(
+    () => Object.fromEntries((db.scheduleRules || []).map((r) => [r.id, r])),
+    [db.scheduleRules]
+  );
 
   const [subTab, setSubTab] = useState(
     initialTab === "unavailability" ? "availability" : "employees"
@@ -112,11 +143,28 @@ export default function EmployeesAndAvailabilityModule({
   const [viewMode, setViewMode] = useState("list");
   const [detailEmpId, setDetailEmpId] = useState(null);
 
-  // Filtros da listagem
+  // Filtros, ordenação, colunas opcionais e paginação da listagem
   const [searchEmp, setSearchEmp] = useState("");
-  const [filterUnitId, setFilterUnitId] = useState(() => selectedUnitId || "");
+  const [trackedGlobalUnitId, setTrackedGlobalUnitId] = useState(selectedUnitId);
+  const [filterUnitId, setFilterUnitId] = useState(() => selectedUnitId || "ALL");
   const [filterSectorId, setFilterSectorId] = useState("");
   const [filterStatus, setFilterStatus] = useState("");
+  const [sortConfig, setSortConfig] = useState({ key: "fullName", dir: "asc" });
+  const [visibleCols, setVisibleCols] = useState({
+    role: false,
+    position: false,
+    shift: false,
+    rule: false,
+  });
+  const [pageSize, setPageSize] = useState(25);
+  const [currentPage, setCurrentPage] = useState(1);
+
+  // Sincroniza filtro local quando o seletor global de unidade no cabeçalho muda
+  if (trackedGlobalUnitId !== selectedUnitId) {
+    setTrackedGlobalUnitId(selectedUnitId);
+    setFilterUnitId(selectedUnitId || "ALL");
+    setCurrentPage(1);
+  }
 
   // Exclusão administrativa rápida a partir do menu contextual
   const [empPendingDelete, setEmpPendingDelete] = useState(null);
@@ -129,7 +177,12 @@ export default function EmployeesAndAvailabilityModule({
   const [unavEnd, setUnavEnd] = useState(`${selectedYearMonth || "2026-11"}-30`);
   const [unavNotes, setUnavNotes] = useState("");
 
-  const activeUnitFilter = filterUnitId === "ALL" ? "" : filterUnitId || selectedUnitId || "";
+  const activeUnitFilter =
+    authorizedUnitsList.length <= 1
+      ? selectedUnitId || authorizedUnitsList[0]?.id || ""
+      : filterUnitId === "ALL"
+        ? ""
+        : filterUnitId || selectedUnitId || "";
 
   // Colaboradores de postos em rateio visíveis na unidade filtrada
   const rateioPositionEmpIdsForUnit = useMemo(() => {
@@ -171,14 +224,13 @@ export default function EmployeesAndAvailabilityModule({
     return map;
   }, [db.allocations]);
 
-  // Listagem filtrada respeitando permissões, unidades autorizadas, setor e situação funcional
+  // Listagem filtrada e enriquecida para exibição e ordenação
   const filteredEmployees = useMemo(() => {
     const q = searchEmp.trim().toLowerCase();
 
-    return (db.employees || [])
+    const rows = (db.employees || [])
       .filter((emp) => {
-        // Isolamento por unidades autorizadas do operador
-        if (currentUser && currentUser.role !== "MASTER" && authorizedUnitIdsSet.size > 0) {
+        if (currentUser && !isMasterUnrestricted && authorizedUnitIdsSet.size > 0) {
           const empTouchesAuthorized =
             authorizedUnitIdsSet.has(emp.homeUnitId) ||
             (emp.authorizedUnitIds || []).some((uid) => authorizedUnitIdsSet.has(uid)) ||
@@ -188,7 +240,6 @@ export default function EmployeesAndAvailabilityModule({
           if (!empTouchesAuthorized) return false;
         }
 
-        // Filtro por unidade selecionada
         if (activeUnitFilter) {
           const matchesUnit =
             emp.homeUnitId === activeUnitFilter ||
@@ -200,23 +251,18 @@ export default function EmployeesAndAvailabilityModule({
           if (!matchesUnit) return false;
         }
 
-        // Filtro por setor vigente
         const curAlloc = currentAllocByEmpId.get(emp.id);
         if (filterSectorId && curAlloc?.sectorId !== filterSectorId) {
           return false;
         }
 
-        // Filtro por situação funcional dinâmica
-        if (filterStatus) {
-          const dyn = computeDynamicEmploymentStatus({
-            employee: emp,
-            unavailabilityEvents: db.unavailabilityEvents || [],
-            referenceDate: activeReferenceDate,
-          });
-          if (dyn !== filterStatus) return false;
-        }
+        const dyn = computeDynamicEmploymentStatus({
+          employee: emp,
+          unavailabilityEvents: db.unavailabilityEvents || [],
+          referenceDate: activeReferenceDate,
+        });
+        if (filterStatus && dyn !== filterStatus) return false;
 
-        // Pesquisa por nome ou matrícula
         if (q) {
           const matchName = String(emp.fullName || "").toLowerCase().includes(q);
           const matchSocial = String(emp.socialName || "").toLowerCase().includes(q);
@@ -227,12 +273,71 @@ export default function EmployeesAndAvailabilityModule({
 
         return true;
       })
-      .sort((a, b) => String(a.fullName || "").localeCompare(String(b.fullName || "")));
+      .map((emp) => {
+        const currentAlloc = currentAllocByEmpId.get(emp.id) || null;
+        const pos = currentAlloc ? positionsById[currentAlloc.workPositionId] : null;
+        const shift = currentAlloc ? shiftsById[currentAlloc.workShiftId] : null;
+        const rule = currentAlloc ? rulesById[currentAlloc.scheduleRuleId] : null;
+        const empUnitId = currentAlloc?.unitId || emp.homeUnitId || selectedUnitId;
+        const empUnitName = resolveUnitName(empUnitId, unitsById);
+        const empSectorName = currentAlloc?.sectorId
+          ? resolveSectorName(currentAlloc.sectorId, sectorsById)
+          : "Sem alocação ativa";
+        const empRoleName = currentAlloc
+          ? resolveRoleName(currentAlloc.roleId || pos?.roleId, rolesById)
+          : "—";
+        const empPosDisplay = pos ? formatPositionDisplay(pos, rolesById) : "—";
+        const dynStatus = computeDynamicEmploymentStatus({
+          employee: emp,
+          unavailabilityEvents: db.unavailabilityEvents || [],
+          referenceDate: activeReferenceDate,
+        });
+        const statusMeta = EMPLOYMENT_STATUS_META[dynStatus] || EMPLOYMENT_STATUS_META.ACTIVE;
+
+        return {
+          emp,
+          empUnitName,
+          empSectorName,
+          empRoleName,
+          empPosDisplay,
+          shiftLabel: shift ? `${shift.name} (${shift.entryTime}–${shift.effectiveExitTime})` : "—",
+          ruleLabel: rule ? rule.code : "—",
+          dynStatus,
+          statusMeta,
+        };
+      });
+
+    const factor = sortConfig.dir === "desc" ? -1 : 1;
+    rows.sort((a, b) => {
+      let cmp;
+      if (sortConfig.key === "registrationCode") {
+        cmp = String(a.emp.registrationCode || "").localeCompare(
+          String(b.emp.registrationCode || ""),
+          "pt-BR",
+          { numeric: true }
+        );
+      } else if (sortConfig.key === "unit") {
+        cmp = a.empUnitName.localeCompare(b.empUnitName, "pt-BR");
+      } else if (sortConfig.key === "sector") {
+        cmp = a.empSectorName.localeCompare(b.empSectorName, "pt-BR");
+      } else if (sortConfig.key === "hireDate") {
+        cmp = String(a.emp.hireDate || "").localeCompare(String(b.emp.hireDate || ""));
+      } else if (sortConfig.key === "status") {
+        cmp = a.statusMeta.label.localeCompare(b.statusMeta.label, "pt-BR");
+      } else {
+        cmp = String(a.emp.fullName || "").localeCompare(String(b.emp.fullName || ""), "pt-BR");
+      }
+      if (cmp !== 0) return factor * cmp;
+      return String(a.emp.fullName || "").localeCompare(String(b.emp.fullName || ""), "pt-BR");
+    });
+
+    return rows;
   }, [
     db.employees,
     db.allocations,
     db.unavailabilityEvents,
     currentUser,
+    isMasterUnrestricted,
     authorizedUnitIdsSet,
     activeUnitFilter,
     rateioPositionEmpIdsForUnit,
@@ -241,7 +346,33 @@ export default function EmployeesAndAvailabilityModule({
     filterStatus,
     searchEmp,
     activeReferenceDate,
+    positionsById,
+    shiftsById,
+    rulesById,
+    selectedUnitId,
+    unitsById,
+    sectorsById,
+    rolesById,
+    sortConfig,
   ]);
+
+  const totalItems = filteredEmployees.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  const safePage = Math.min(currentPage, totalPages);
+  const pageStartIdx = (safePage - 1) * pageSize;
+  const pagedEmployees = useMemo(
+    () => filteredEmployees.slice(pageStartIdx, pageStartIdx + pageSize),
+    [filteredEmployees, pageStartIdx, pageSize]
+  );
+
+  const toggleSort = (key) => {
+    setSortConfig((prev) =>
+      prev.key === key
+        ? { key, dir: prev.dir === "asc" ? "desc" : "asc" }
+        : { key, dir: "asc" }
+    );
+    setCurrentPage(1);
+  };
 
   const detailEmployee = useMemo(
     () => (db.employees || []).find((e) => e.id === detailEmpId) || null,
@@ -254,7 +385,6 @@ export default function EmployeesAndAvailabilityModule({
     setSubTab("employees");
   };
 
-  // Exclusão administrativa pelo menu contextual
   const handleConfirmDeleteFromList = async () => {
     const emp = empPendingDelete;
     if (!emp) return;
@@ -265,7 +395,7 @@ export default function EmployeesAndAvailabilityModule({
           unitId: emp.homeUnitId || selectedUnitId,
         });
       }
-      onMutateDb({
+      await onMutateDb({
         permission: "MANAGE_EMPLOYEES",
         module: "COLABORADORES",
         action: "EXCLUIR_COLABORADOR",
@@ -312,7 +442,6 @@ export default function EmployeesAndAvailabilityModule({
     }
   };
 
-  // Registrar ou editar férias / afastamento (preserva recálculo dinâmico de status)
   const handleSaveUnavailability = (e) => {
     e.preventDefault();
     if (!unavEmpId || !unavStart || !unavEnd || unavStart > unavEnd) return;
@@ -398,14 +527,13 @@ export default function EmployeesAndAvailabilityModule({
     });
   };
 
-  // Subview dedicada: Página de Cadastro
+  // Subview dedicada: Cadastro Progressivo
   if (subTab === "employees" && viewMode === "create") {
     return (
       <EmployeeCreatePage
         db={db}
         selectedUnitId={selectedUnitId}
         availableUnits={authorizedUnitsList}
-        activeReferenceDate={activeReferenceDate}
         supabaseClient={supabaseClient}
         onMutateDb={onMutateDb}
         onCancel={() => setViewMode("list")}
@@ -446,12 +574,42 @@ export default function EmployeesAndAvailabilityModule({
   }
 
   const activeFilterCount =
-    (filterUnitId && filterUnitId !== selectedUnitId ? 1 : 0) +
+    (authorizedUnitsList.length > 1 && filterUnitId && filterUnitId !== selectedUnitId ? 1 : 0) +
     (filterSectorId ? 1 : 0) +
     (filterStatus ? 1 : 0);
 
+  const renderSortHeader = (colKey, label) => {
+    const active = sortConfig.key === colKey;
+    return (
+      <button
+        type="button"
+        onClick={() => toggleSort(colKey)}
+        style={{
+          border: "none",
+          background: "transparent",
+          padding: 0,
+          margin: 0,
+          font: "inherit",
+          color: "inherit",
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 4,
+          cursor: "pointer",
+        }}
+      >
+        <span>{label}</span>
+        {active && (
+          <Icon
+            name={sortConfig.dir === "asc" ? "chevronUp" : "chevronDown"}
+            size={12}
+          />
+        )}
+      </button>
+    );
+  };
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <Tabs
         ariaLabel="Seções de gestão de pessoas"
         activeId={subTab}
@@ -460,7 +618,7 @@ export default function EmployeesAndAvailabilityModule({
           setViewMode("list");
         }}
         items={[
-          { id: "employees", label: "Colaboradores", icon: "people", badge: filteredEmployees.length },
+          { id: "employees", label: "Colaboradores", icon: "people", badge: totalItems },
           {
             id: "availability",
             label: "Férias e afastamentos",
@@ -479,11 +637,7 @@ export default function EmployeesAndAvailabilityModule({
             }`}
             actions={
               canManageEmployees && (
-                <Button
-                  variant="primary"
-                  icon="plus"
-                  onClick={() => setViewMode("create")}
-                >
+                <Button variant="primary" icon="plus" onClick={() => setViewMode("create")}>
                   Cadastrar colaborador
                 </Button>
               )
@@ -493,21 +647,34 @@ export default function EmployeesAndAvailabilityModule({
           <FilterBar
             primaryFilters={
               <>
-                <SearchInput
-                  value={searchEmp}
-                  onChange={setSearchEmp}
-                  onClear={() => setSearchEmp("")}
-                  placeholder="Pesquisar por nome ou matrícula..."
-                  style={{ minWidth: 260 }}
-                />
+                <Field label="Pesquisa" style={{ flex: "1 1 300px", minWidth: 280, maxWidth: 420 }}>
+                  {() => (
+                    <SearchInput
+                      value={searchEmp}
+                      onChange={(v) => {
+                        setSearchEmp(v);
+                        setCurrentPage(1);
+                      }}
+                      onClear={() => {
+                        setSearchEmp("");
+                        setCurrentPage(1);
+                      }}
+                      placeholder="Pesquisar por nome ou matrícula..."
+                      style={{ width: "100%" }}
+                    />
+                  )}
+                </Field>
 
                 {authorizedUnitsList.length > 1 && (
-                  <Field label="Unidade" style={{ minWidth: 200 }}>
+                  <Field label="Unidade" style={{ minWidth: 190 }}>
                     {(id) => (
                       <Select
                         id={id}
                         value={filterUnitId || selectedUnitId || "ALL"}
-                        onChange={(e) => setFilterUnitId(e.target.value)}
+                        onChange={(e) => {
+                          setFilterUnitId(e.target.value);
+                          setCurrentPage(1);
+                        }}
                       >
                         <option value="ALL">Todas as unidades autorizadas</option>
                         {authorizedUnitsList.map((u) => (
@@ -520,12 +687,15 @@ export default function EmployeesAndAvailabilityModule({
                   </Field>
                 )}
 
-                <Field label="Setor" style={{ minWidth: 180 }}>
+                <Field label="Setor" style={{ minWidth: 175 }}>
                   {(id) => (
                     <Select
                       id={id}
                       value={filterSectorId}
-                      onChange={(e) => setFilterSectorId(e.target.value)}
+                      onChange={(e) => {
+                        setFilterSectorId(e.target.value);
+                        setCurrentPage(1);
+                      }}
                     >
                       <option value="">Todos os setores</option>
                       {(db.sectors || []).map((s) => (
@@ -537,12 +707,15 @@ export default function EmployeesAndAvailabilityModule({
                   )}
                 </Field>
 
-                <Field label="Situação funcional" style={{ minWidth: 180 }}>
+                <Field label="Situação funcional" style={{ minWidth: 175 }}>
                   {(id) => (
                     <Select
                       id={id}
                       value={filterStatus}
-                      onChange={(e) => setFilterStatus(e.target.value)}
+                      onChange={(e) => {
+                        setFilterStatus(e.target.value);
+                        setCurrentPage(1);
+                      }}
                     >
                       <option value="">Todas as situações</option>
                       {Object.entries(EMPLOYMENT_STATUS_META).map(([code, meta]) => (
@@ -558,14 +731,69 @@ export default function EmployeesAndAvailabilityModule({
             activeFilterCount={activeFilterCount}
             onClearFilters={() => {
               setSearchEmp("");
-              setFilterUnitId(selectedUnitId || "");
+              setFilterUnitId(selectedUnitId || "ALL");
               setFilterSectorId("");
               setFilterStatus("");
+              setCurrentPage(1);
             }}
+            rightSlot={
+              <PopoverMenu
+                align="right"
+                trigger={({ toggle }) => (
+                  <Button variant="secondary" size="md" icon="sliders" onClick={toggle}>
+                    Colunas
+                  </Button>
+                )}
+                items={OPTIONAL_COLUMNS.map((col) => ({
+                  id: col.key,
+                  icon: visibleCols[col.key] ? "check" : "plus",
+                  label: `${visibleCols[col.key] ? "Ocultar" : "Exibir"} ${col.label.toLowerCase()}`,
+                  onClick: () =>
+                    setVisibleCols((prev) => ({ ...prev, [col.key]: !prev[col.key] })),
+                }))}
+              />
+            }
           />
 
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 8,
+              fontSize: "var(--erp-text-xs)",
+              color: "var(--erp-ink-muted)",
+            }}
+          >
+            <span>
+              {totalItems === 0
+                ? "Nenhum colaborador encontrado"
+                : `Exibindo ${pageStartIdx + 1}–${Math.min(pageStartIdx + pageSize, totalItems)} de ${totalItems} colaborador(es)`}
+            </span>
+            {totalItems > 25 && (
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <span>Por página:</span>
+                <select
+                  aria-label="Registros por página"
+                  className="erp-select erp-select--sm"
+                  style={{ width: 72 }}
+                  value={pageSize}
+                  onChange={(e) => {
+                    setPageSize(Number(e.target.value));
+                    setCurrentPage(1);
+                  }}
+                >
+                  <option value={25}>25</option>
+                  <option value={50}>50</option>
+                  <option value={100}>100</option>
+                </select>
+              </div>
+            )}
+          </div>
+
           <div className="erp-table-wrap">
-            {filteredEmployees.length === 0 ? (
+            {totalItems === 0 ? (
               <EmptyState
                 icon="people"
                 title="Nenhum colaborador encontrado"
@@ -582,31 +810,28 @@ export default function EmployeesAndAvailabilityModule({
               <table className="erp-table">
                 <thead>
                   <tr>
-                    <th>Nome completo</th>
-                    <th>Matrícula</th>
-                    <th>Unidade</th>
-                    <th>Setor</th>
-                    <th>Admissão</th>
-                    <th>Situação funcional</th>
-                    <th style={{ textAlign: "right" }}>Ações</th>
+                    <th style={{ width: 112 }}>
+                      {renderSortHeader("registrationCode", "Matrícula")}
+                    </th>
+                    <th style={{ minWidth: 230 }}>
+                      {renderSortHeader("fullName", "Nome completo")}
+                    </th>
+                    <th>{renderSortHeader("unit", "Unidade")}</th>
+                    <th>{renderSortHeader("sector", "Setor")}</th>
+                    {visibleCols.role && <th>Cargo</th>}
+                    {visibleCols.position && <th>Posto</th>}
+                    {visibleCols.shift && <th>Jornada</th>}
+                    {visibleCols.rule && <th>Regra</th>}
+                    <th style={{ width: 108 }}>{renderSortHeader("hireDate", "Admissão")}</th>
+                    <th style={{ width: 148 }}>
+                      {renderSortHeader("status", "Situação funcional")}
+                    </th>
+                    <th style={{ width: 64, textAlign: "right" }}>Ações</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredEmployees.map((emp) => {
-                    const currentAlloc = currentAllocByEmpId.get(emp.id);
-                    const empUnitId = currentAlloc?.unitId || emp.homeUnitId || selectedUnitId;
-                    const empUnitName = resolveUnitName(empUnitId, unitsById);
-                    const empSectorName = currentAlloc?.sectorId
-                      ? resolveSectorName(currentAlloc.sectorId, sectorsById)
-                      : "Sem alocação ativa";
-                    const dynStatus = computeDynamicEmploymentStatus({
-                      employee: emp,
-                      unavailabilityEvents: db.unavailabilityEvents || [],
-                      referenceDate: activeReferenceDate,
-                    });
-                    const statusMeta =
-                      EMPLOYMENT_STATUS_META[dynStatus] || EMPLOYMENT_STATUS_META.ACTIVE;
-
+                  {pagedEmployees.map((row) => {
+                    const { emp } = row;
                     const menuItems = [
                       {
                         id: "open_profile",
@@ -643,6 +868,15 @@ export default function EmployeesAndAvailabilityModule({
 
                     return (
                       <tr key={emp.id}>
+                        <td
+                          style={{
+                            fontFamily: "var(--erp-font-mono)",
+                            fontSize: "var(--erp-text-xs)",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {emp.registrationCode}
+                        </td>
                         <td>
                           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                             <button
@@ -663,24 +897,26 @@ export default function EmployeesAndAvailabilityModule({
                               {emp.fullName}
                             </button>
                             {emp.isSharedRateio && (
-                              <Badge
-                                tone="brand"
-                                style={{ fontSize: 10 }}
-                              >
+                              <Badge tone="brand" style={{ fontSize: 10 }}>
                                 Rateio: {formatRateioUnitsDisplay(emp.authorizedUnitIds, unitsById)}
                               </Badge>
                             )}
                           </div>
                         </td>
-                        <td style={{ fontFamily: "var(--erp-font-mono)", fontSize: "var(--erp-text-xs)" }}>
-                          {emp.registrationCode}
-                        </td>
-                        <td>{empUnitName}</td>
-                        <td>{empSectorName}</td>
-                        <td>{formatDateBR(emp.hireDate)}</td>
+                        <td>{row.empUnitName}</td>
+                        <td>{row.empSectorName}</td>
+                        {visibleCols.role && <td>{row.empRoleName}</td>}
+                        {visibleCols.position && <td>{row.empPosDisplay}</td>}
+                        {visibleCols.shift && (
+                          <td style={{ whiteSpace: "nowrap", fontSize: "var(--erp-text-xs)" }}>
+                            {row.shiftLabel}
+                          </td>
+                        )}
+                        {visibleCols.rule && <td>{row.ruleLabel}</td>}
+                        <td style={{ whiteSpace: "nowrap" }}>{formatDateBR(emp.hireDate)}</td>
                         <td>
-                          <Badge tone={statusMeta.tone} dot>
-                            {statusMeta.label}
+                          <Badge tone={row.statusMeta.tone} dot>
+                            {row.statusMeta.label}
                           </Badge>
                         </td>
                         <td style={{ textAlign: "right" }}>
@@ -704,10 +940,43 @@ export default function EmployeesAndAvailabilityModule({
               </table>
             )}
           </div>
+
+          {totalPages > 1 && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "flex-end",
+                gap: 8,
+              }}
+            >
+              <Button
+                variant="secondary"
+                size="sm"
+                icon="chevronLeft"
+                disabled={safePage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+              >
+                Anterior
+              </Button>
+              <span style={{ fontSize: "var(--erp-text-xs)", color: "var(--erp-ink-secondary)" }}>
+                Página {safePage} de {totalPages}
+              </span>
+              <Button
+                variant="secondary"
+                size="sm"
+                iconRight="chevronRight"
+                disabled={safePage >= totalPages}
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+              >
+                Próxima
+              </Button>
+            </div>
+          )}
         </>
       ) : (
         /* ABA DE FÉRIAS, AFASTAMENTOS E DISPONIBILIDADE */
-        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <PageHeader
             title="Férias e afastamentos"
             subtitle="O registro ou remoção de eventos recalcula automaticamente a situação funcional e preserva a titularidade do posto."

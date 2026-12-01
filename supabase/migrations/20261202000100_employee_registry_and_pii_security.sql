@@ -12,15 +12,16 @@
 --      colaboradores já cadastrados e sanitização defensiva de PII em `erp_partitions`.
 -- =============================================================================
 
--- 1. Permissão granular de dados pessoais (LGPD)
+-- 1. Permissão granular de dados pessoais protegidos (LGPD)
 insert into public.erp_permissions (code, category, description, is_governance)
 values (
   'VIEW_EMPLOYEE_PII',
   'Pessoas',
-  'Consultar e editar dados pessoais sensíveis (CPF, RG, nascimento, contato e endereço) de colaboradores',
+  'Consultar e editar dados pessoais protegidos (CPF, RG, nascimento, contato e endereço) de colaboradores',
   false
 )
-on conflict (code) do nothing;
+on conflict (code) do update
+   set description = excluded.description;
 
 insert into public.erp_role_permissions (role, permission)
 values
@@ -165,7 +166,7 @@ begin
     return jsonb_build_object('ok', false, 'error', 'INVALID_PAYLOAD');
   end if;
 
-  if not private.has_permission('MANAGE_EMPLOYEES') then
+  if not (private.current_role_code() = 'MASTER' or private.has_permission('MANAGE_EMPLOYEES')) then
     perform private.write_audit(
       'SEGURANCA', 'MATRICULA_NEGADA_PERMISSAO', 'EMPLOYEE', v_emp_id, v_unit_id,
       'Solicitação de matrícula negada por ausência da permissão MANAGE_EMPLOYEES.', 'DENIED'
@@ -258,10 +259,10 @@ begin
   select * into v_row from public.employee_personal_data where employee_id = v_emp_id;
   v_target_unit := coalesce(v_row.unit_id, nullif(btrim(coalesce(p_unit_id, '')), ''));
 
-  if not private.has_permission('VIEW_EMPLOYEE_PII') then
+  if not (private.current_role_code() = 'MASTER' or private.has_permission('VIEW_EMPLOYEE_PII')) then
     perform private.write_audit(
       'SEGURANCA', 'ACESSO_DADOS_PESSOAIS_NEGADO', 'EMPLOYEE', v_emp_id, v_target_unit,
-      'Consulta de dados pessoais negada por ausência da permissão VIEW_EMPLOYEE_PII.', 'DENIED'
+      'Consulta de dados pessoais protegidos negada por ausência da permissão VIEW_EMPLOYEE_PII.', 'DENIED'
     );
     return jsonb_build_object('ok', false, 'error', 'FORBIDDEN');
   end if;
@@ -337,10 +338,10 @@ begin
     return jsonb_build_object('ok', false, 'error', 'INVALID_PAYLOAD');
   end if;
 
-  if not private.has_permission('MANAGE_EMPLOYEES') then
+  if not (private.current_role_code() = 'MASTER' or private.has_permission('MANAGE_EMPLOYEES')) then
     perform private.write_audit(
       'SEGURANCA', 'EDICAO_DADOS_PESSOAIS_NEGADA', 'EMPLOYEE', v_emp_id, v_unit_id,
-      'Gravação de dados pessoais negada por ausência de MANAGE_EMPLOYEES.', 'DENIED'
+      'Gravação de dados pessoais protegidos negada por ausência de MANAGE_EMPLOYEES.', 'DENIED'
     );
     return jsonb_build_object('ok', false, 'error', 'FORBIDDEN');
   end if;
@@ -348,10 +349,10 @@ begin
   select * into v_existing_row from public.employee_personal_data where employee_id = v_emp_id;
 
   if (not v_is_new or v_existing_row.employee_id is not null)
-     and not private.has_permission('VIEW_EMPLOYEE_PII') then
+     and not (private.current_role_code() = 'MASTER' or private.has_permission('VIEW_EMPLOYEE_PII')) then
     perform private.write_audit(
       'SEGURANCA', 'EDICAO_DADOS_PESSOAIS_NEGADA', 'EMPLOYEE', v_emp_id, v_unit_id,
-      'Atualização de dados pessoais existentes negada por ausência de VIEW_EMPLOYEE_PII.', 'DENIED'
+      'Atualização de dados pessoais protegidos negada por ausência de VIEW_EMPLOYEE_PII.', 'DENIED'
     );
     return jsonb_build_object('ok', false, 'error', 'FORBIDDEN');
   end if;
@@ -706,3 +707,5 @@ grant execute on function
   public.erp_upsert_employee_personal_data(jsonb),
   public.erp_delete_employee_personal_data(text,text)
   to authenticated;
+
+notify pgrst, 'reload schema';

@@ -28,6 +28,7 @@ import {
   buildEmployeeFunctionalTimeline,
   stripSensitivePersonalFields,
 } from "../domain/employeeDomain.js";
+import { ErpRepository } from "../services/erpRepository.js";
 
 import {
   createDatabase,
@@ -398,6 +399,62 @@ test("EMP-04 (PostgreSQL Real): Geração automática de matrícula sem reutiliz
   assert.equal(readOk.rows[0].r.ok, true);
   assert.equal(readOk.rows[0].r.data.cpf, "529.982.247-25");
 
+  // Perfil MASTER tem acesso garantido à consulta, edição de dados pessoais protegidos e matrícula
+  // mesmo se erp_role_permissions ainda não possuir VIEW_EMPLOYEE_PII explícita
+  await asService(db, () =>
+    db.query(
+      "delete from public.erp_role_permissions where role = 'MASTER' and permission in ('VIEW_EMPLOYEE_PII', 'MANAGE_EMPLOYEES')"
+    )
+  );
+  try {
+    const masterAlloc = await asUser(db, claims(master), () =>
+      rpc(db, "erp_allocate_employee_registration", ["EMP_MASTER_1", "LOJA_03"])
+    );
+    assert.equal(masterAlloc.rows[0].r.ok, true);
+
+    const masterReadPii = await asUser(db, claims(master), () =>
+      rpc(db, "erp_get_employee_personal_data", ["EMP_NEW_1", "LOJA_03"])
+    );
+    assert.equal(masterReadPii.rows[0].r.ok, true);
+    assert.equal(masterReadPii.rows[0].r.data.cpf, "529.982.247-25");
+
+    const masterWritePii = await asUser(db, claims(master), () =>
+      rpc(db, "erp_upsert_employee_personal_data", [
+        JSON.stringify({
+          employeeId: "EMP_MASTER_1",
+          unitId: "LOJA_03",
+          isNew: true,
+          phone: "(85) 98888-0000",
+        }),
+      ])
+    );
+    assert.equal(masterWritePii.rows[0].r.ok, true);
+  } finally {
+    await asService(db, () =>
+      db.query(
+        "insert into public.erp_role_permissions (role, permission) values ('MASTER','VIEW_EMPLOYEE_PII'), ('MASTER','MANAGE_EMPLOYEES') on conflict do nothing"
+      )
+    );
+  }
+
+  // Diagnóstico amigável do frontend quando PostgREST retorna PGRST202 / schema cache desatualizado
+  const staleClient = {
+    rpc: async () => ({
+      data: null,
+      error: {
+        code: "PGRST202",
+        message: "Could not find the function public.erp_allocate_employee_registration(p_employee_id, p_unit_id) in the schema cache",
+      },
+    }),
+  };
+  await assert.rejects(
+    () => ErpRepository.allocateEmployeeRegistration(staleClient, { employeeId: "E_X", unitId: "LOJA_03" }),
+    (err) =>
+      err?.code === "RPC_SCHEMA_OUTDATED" &&
+      err.message.includes("migration") &&
+      !err.message.includes("Could not find the function")
+  );
+
   // Logs de auditoria nunca expõem CPF/RG
   const logs = await asService(db, () =>
     attempt(db, "select summary, before_state, after_state from public.erp_audit_logs")
@@ -414,10 +471,10 @@ test("EMP-04 (PostgreSQL Real): Geração automática de matrícula sem reutiliz
   const alloc3 = await asUser(db, claims(managerLj03), () =>
     rpc(db, "erp_allocate_employee_registration", ["EMP_NEW_3", "LOJA_03"])
   );
-  assert.equal(alloc3.rows[0].r.registrationCode, "MAT-10004");
+  assert.equal(alloc3.rows[0].r.registrationCode, "MAT-10005");
 });
 
-test("EMP-05 (SSR): Listagem profissional, página dedicada de cadastro e ficha individual substituem a antiga Central", async () => {
+test("EMP-05 (SSR): Listagem profissional refinada, cadastro progressivo em 5 etapas e ficha consolidada", async () => {
   const vite = await createServer({
     cacheDir: path.join(os.tmpdir(), "uniao-erp-vite-emp-test"),
     server: { middlewareMode: true, hmr: false, watch: null },
@@ -483,7 +540,7 @@ test("EMP-05 (SSR): Listagem profissional, página dedicada de cadastro e ficha 
       monthlySchedules: [],
     };
 
-    // 1. Listagem principal: tem "Cadastrar colaborador", não tem formulário inline, não tem Central / Promover nem UNIT_FILIAL_II_400
+    // 1. Listagem principal: ordem Matrícula -> Nome completo, contagem, seletor de colunas, sem Central nem UNIT_FILIAL_II_400
     const listHtml = renderToStaticMarkup(
       createElement(EmployeesAndAvailabilityModule, {
         db,
@@ -497,36 +554,36 @@ test("EMP-05 (SSR): Listagem profissional, página dedicada de cadastro e ficha 
     assert.ok(listHtml.includes("MAT-10001"));
     assert.ok(listHtml.includes("Loja 03"));
     assert.ok(listHtml.includes("Administrativo Operacional"));
+    assert.ok(listHtml.includes("Colunas"));
+    assert.ok(listHtml.includes("Exibindo"));
+    assert.ok(
+      listHtml.indexOf("Matrícula") < listHtml.indexOf("Nome completo"),
+      "Coluna Matrícula deve preceder Nome completo"
+    );
     assert.equal(listHtml.includes("Central / Promover"), false);
     assert.equal(listHtml.includes("Cadastrar &amp; Alocar"), false);
     assert.equal(listHtml.includes("UNIT_FILIAL_II_400"), false);
 
-    // 2. Página dedicada de cadastro: exibe todas as 7 seções e matrícula automática
+    // 2. Página dedicada de cadastro progressivo (5 etapas): exibe Etapa 1 de 5 sem renderizar formulários das demais etapas simultaneamente
     const createHtml = renderToStaticMarkup(
       createElement(EmployeeCreatePage, {
         db,
         selectedUnitId: "UNIT_FILIAL_II_400",
-        activeReferenceDate: "2026-11-01",
         onMutateDb: () => {},
         onCancel: () => {},
       })
     );
-    for (const sec of [
-      "1. Identificação",
-      "2. Contato",
-      "3. Endereço",
-      "4. Dados contratuais",
-      "5. Dados organizacionais",
-      "6. Jornada de trabalho",
-      "7. Informações complementares",
-    ]) {
-      assert.ok(createHtml.includes(sec), `Deve conter seção ${sec}`);
-    }
     const stripTags = (html) => html.replace(/<[^>]+>/g, " ");
-    assert.ok(createHtml.includes("Geração automática"));
-    assert.equal(stripTags(createHtml).includes("UNIT_FILIAL_II_400"), false);
+    const createText = stripTags(createHtml);
+    assert.ok(createText.includes("Etapa 1 de 5"));
+    assert.ok(createText.includes("1. Identificação"));
+    assert.ok(createText.includes("Matrícula interna automática"));
+    assert.equal(createText.includes("Data de admissão"), false);
+    assert.equal(createText.includes("Posto / vaga operacional"), false);
+    assert.equal(createText.includes("Endereço residencial"), false);
+    assert.equal(createText.includes("UNIT_FILIAL_II_400"), false);
 
-    // 3. Ficha individual: cabeçalho + 5 abas + nome humano do posto + sem UNIT_FILIAL_II_400
+    // 3. Ficha individual: cabeçalho + 5 abas + Visão geral consolidada sem campos de desligamento para ativo + sem UNIT_FILIAL_II_400
     const detailHtml = renderToStaticMarkup(
       createElement(EmployeeDetailPage, {
         db,
@@ -544,13 +601,48 @@ test("EMP-05 (SSR): Listagem profissional, página dedicada de cadastro e ficha 
     assert.ok(detailHtml.includes("MARIA OLIVEIRA"));
     assert.ok(detailHtml.includes("MAT-10001"));
     assert.ok(detailHtml.includes("Visão geral"));
+    assert.ok(detailHtml.includes("Alocação vigente"));
+    assert.ok(detailHtml.includes("Jornada e regra de escala vigentes"));
     assert.ok(detailHtml.includes("Dados pessoais"));
     assert.ok(detailHtml.includes("Vínculo profissional"));
     assert.ok(detailHtml.includes("Jornada e escala"));
     assert.ok(detailHtml.includes("Histórico funcional"));
     assert.ok(detailHtml.includes("Gerente — Posto 01"));
+    assert.equal(detailHtml.includes("Desligamento registrado"), false);
     assert.equal(detailHtml.includes("Central de Gestão"), false);
     assert.equal(stripTags(detailHtml).includes("UNIT_FILIAL_II_400"), false);
+
+    // 4. EMP-06: Controle LGPD na aba Dados pessoais (acesso autorizado vs bloqueado com terminologia jurídica correta)
+    const piiAllowedHtml = renderToStaticMarkup(
+      createElement(EmployeeDetailPage, {
+        db,
+        employee: db.employees[0],
+        activeReferenceDate: "2026-11-01",
+        canViewPii: true,
+        canManageEmployees: true,
+        initialTab: "personal",
+        onMutateDb: () => {},
+        onBack: () => {},
+      })
+    );
+    assert.ok(piiAllowedHtml.includes("Dados pessoais protegidos"));
+    assert.equal(piiAllowedHtml.includes("Acesso restrito a dados pessoais protegidos (LGPD)"), false);
+
+    const piiBlockedHtml = renderToStaticMarkup(
+      createElement(EmployeeDetailPage, {
+        db,
+        employee: db.employees[0],
+        activeReferenceDate: "2026-11-01",
+        canViewPii: false,
+        canManageEmployees: false,
+        initialTab: "personal",
+        onMutateDb: () => {},
+        onBack: () => {},
+      })
+    );
+    assert.ok(piiBlockedHtml.includes("Acesso restrito a dados pessoais protegidos (LGPD)"));
+    assert.ok(piiBlockedHtml.includes("dados pessoais protegidos"));
+    assert.equal(piiBlockedHtml.includes("CPF, RG, Data de nascimento"), false);
   } finally {
     await vite.close();
   }

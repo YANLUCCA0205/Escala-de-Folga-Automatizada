@@ -117,7 +117,7 @@ export const PERMISSIONS_CATALOG = [
   {
     code: "VIEW_EMPLOYEE_PII",
     category: "Gestão de Pessoas",
-    label: "Consultar e editar dados pessoais sensíveis",
+    label: "Consultar e editar dados pessoais protegidos",
     description: "Acessa CPF, RG, data de nascimento, contato e endereço dos colaboradores nas unidades autorizadas.",
     isGovernance: false,
   },
@@ -620,6 +620,31 @@ export function mergeConcurrentDatabaseStates({
 // -----------------------------------------------------------------------------
 // REPOSITÓRIO SEGURO v9 — OPERA EXCLUSIVAMENTE SOBRE SUPABASE RLS + RPC
 // -----------------------------------------------------------------------------
+function buildFriendlyEmployeeRpcError(rawError, fallbackMessage) {
+  const msg = String(rawError?.message || rawError || "");
+  const code = String(rawError?.code || "");
+  const lower = msg.toLowerCase();
+  if (
+    lower.includes("schema cache") ||
+    lower.includes("does not exist") ||
+    lower.includes("could not find the function") ||
+    code === "PGRST202" ||
+    code === "42883"
+  ) {
+    if (typeof console !== "undefined" && console.error) {
+      console.error("[ERP][RPC_MIGRATION_PENDING]", { code, message: msg });
+    }
+    const err = new Error(
+      "O serviço de colaboradores ainda não está atualizado no banco de dados. Solicite ao administrador a aplicação da migration '20261202000100_employee_registry_and_pii_security.sql' e a atualização do cache da API."
+    );
+    err.code = "RPC_SCHEMA_OUTDATED";
+    return err;
+  }
+  const err = new Error(msg || fallbackMessage);
+  if (code) err.code = code;
+  return err;
+}
+
 export class ErpRepository {
   /**
    * Carrega apenas as partições permitidas pelo RLS para o usuário autenticado.
@@ -789,7 +814,7 @@ export class ErpRepository {
       p_employee_id: employeeId,
       p_unit_id: unitId,
     });
-    if (error) throw new Error(error.message || "Falha ao gerar matrícula interna.");
+    if (error) throw buildFriendlyEmployeeRpcError(error, "Falha ao gerar matrícula interna.");
     if (!data?.ok) {
       const msgs = {
         UNAUTHENTICATED: "Sua sessão expirou. Faça login novamente.",
@@ -805,7 +830,7 @@ export class ErpRepository {
   }
 
   /**
-   * Consulta dados pessoais sensíveis protegidos por permissão VIEW_EMPLOYEE_PII e unidade.
+   * Consulta dados pessoais protegidos por permissão VIEW_EMPLOYEE_PII e unidade.
    */
   static async getEmployeePersonalData(client, { employeeId, unitId = null }) {
     if (!client) throw new Error("Serviço de dados indisponível.");
@@ -813,11 +838,12 @@ export class ErpRepository {
       p_employee_id: employeeId,
       p_unit_id: unitId,
     });
-    if (error) throw new Error(error.message || "Falha ao consultar dados pessoais.");
+    if (error) throw buildFriendlyEmployeeRpcError(error, "Falha ao consultar dados pessoais protegidos.");
     if (!data?.ok) {
       const msgs = {
         UNAUTHENTICATED: "Sua sessão expirou. Faça login novamente.",
-        FORBIDDEN: "Seu perfil não possui autorização para consultar dados pessoais sensíveis.",
+        FORBIDDEN:
+          "Seu perfil não possui autorização para consultar dados pessoais protegidos (LGPD).",
         FORBIDDEN_UNIT: "Acesso negado aos dados pessoais desta unidade.",
       };
       const err = new Error(msgs[data?.error] || `Acesso negado (${data?.error || "FORBIDDEN"}).`);
@@ -828,18 +854,19 @@ export class ErpRepository {
   }
 
   /**
-   * Grava ou atualiza dados pessoais sensíveis validando CPF, unicidade e RBAC no servidor.
+   * Grava ou atualiza dados pessoais protegidos validando CPF, unicidade e RBAC no servidor.
    */
   static async upsertEmployeePersonalData(client, payload) {
     if (!client) throw new Error("Serviço de dados indisponível.");
     const { data, error } = await client.rpc("erp_upsert_employee_personal_data", {
       p_payload: payload,
     });
-    if (error) throw new Error(error.message || "Falha ao salvar dados pessoais.");
+    if (error) throw buildFriendlyEmployeeRpcError(error, "Falha ao salvar dados pessoais.");
     if (!data?.ok) {
       const msgs = {
         UNAUTHENTICATED: "Sua sessão expirou. Faça login novamente.",
-        FORBIDDEN: "Seu perfil não possui autorização para gravar ou editar dados pessoais.",
+        FORBIDDEN:
+          "Seu perfil não possui autorização para gravar ou editar dados pessoais protegidos (LGPD).",
         FORBIDDEN_UNIT: "Você não possui acesso autorizado à unidade deste colaborador.",
         INVALID_CPF: "O CPF informado é inválido.",
         DUPLICATE_CPF: "Já existe outro colaborador cadastrado com este CPF.",
@@ -862,7 +889,7 @@ export class ErpRepository {
       p_employee_id: employeeId,
       p_unit_id: unitId,
     });
-    if (error) throw new Error(error.message || "Falha ao remover dados pessoais.");
+    if (error) throw buildFriendlyEmployeeRpcError(error, "Falha ao remover dados pessoais.");
     if (!data?.ok) {
       const err = new Error(`Exclusão administrativa recusada (${data?.error || "FORBIDDEN"}).`);
       err.code = data?.error;

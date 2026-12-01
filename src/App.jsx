@@ -287,7 +287,9 @@ export default function App() {
       afterState = null,
       updater,
     }) => {
-      if (!activeProfile) return;
+      if (!activeProfile) {
+        return Promise.reject(new Error("Sessão de operador não verificada."));
+      }
       const targetUnit = unitId || effectiveUnitId;
 
       try {
@@ -299,11 +301,25 @@ export default function App() {
         }
       } catch (permErr) {
         showToast(permErr.message, "err");
-        return;
+        const p = Promise.reject(permErr);
+        p.catch(() => {});
+        return p;
       }
 
+      let resolveMutation;
+      let rejectMutation;
+      const mutationPromise = new Promise((resolve, reject) => {
+        resolveMutation = resolve;
+        rejectMutation = reject;
+      });
+      // Evita UnhandledPromiseRejection em chamadores síncronos que não usam `await`
+      mutationPromise.catch(() => {});
+
       setDb((prevDb) => {
-        if (!prevDb) return prevDb;
+        if (!prevDb) {
+          rejectMutation(new Error("Base operacional não carregada."));
+          return prevDb;
+        }
         const nextDb = structuredClone(prevDb);
         updater(nextDb);
         nextDb.schemaRevision = Number(nextDb.schemaRevision || 1) + 1;
@@ -343,9 +359,13 @@ export default function App() {
             revisionsRef.current = saved.revisionsByKey;
             setSyncStatus("saved");
             setTimeout(() => setSyncStatus("idle"), 2000);
+            if (summary) showToast(summary, "ok");
+            resolveMutation(saved);
           })
           .catch((saveErr) => {
             setSyncStatus("error");
+            // Reverte estado otimista em memória caso a gravação falhe
+            setDb((cur) => (cur && cur.schemaRevision === nextDb.schemaRevision ? prevDb : cur));
             showToast(saveErr?.message || "Falha ao sincronizar com o servidor.", "err");
             if (saveErr?.code === "UNAUTHENTICATED") {
               setAuthState({ gate: "session_expired", profile: null, blockVariant: null });
@@ -357,11 +377,13 @@ export default function App() {
             ) {
               reloadAuthorizedDatabase();
             }
+            rejectMutation(saveErr);
           });
 
-        if (summary) showToast(summary, "ok");
         return nextDb;
       });
+
+      return mutationPromise;
     },
     [activeProfile, effectiveUnitId, supabaseClient, showToast, reloadAuthorizedDatabase]
   );
@@ -756,6 +778,7 @@ export default function App() {
               initialTab={activeParams.initialTab || "employees"}
               currentUser={activeProfile}
               permissions={visualPermissions}
+              isPreviewingRole={Boolean(previewRole)}
               availableUnits={availableUnits}
               supabaseClient={supabaseClient}
               onMutateDb={handleMutateDb}
