@@ -24,6 +24,7 @@ import {
   listDatesInYearMonth,
   getDayOfWeekISO,
   calculateEmployeeMonthlyWorkload,
+  formatShiftScheduleDisplay,
   FAIXAS_ALMOCO_DOMINGO,
 } from "./scheduleEngine.js";
 
@@ -795,7 +796,8 @@ export function buildSchedulePrintDocument({
 
       const cellSpans = buildRowCellSpans(cells);
 
-      const shiftLabel = shift ? `${shift.entryTime}–${shift.effectiveExitTime}` : "—";
+      const shiftDisplay = formatShiftScheduleDisplay(shift);
+      const shiftLabel = shiftDisplay.fullText;
       const ruleLabel = rule?.code || "—";
       const workloadLabel = workload
         ? `${workload.workedDaysCount}d · ${workload.totalEffectiveFormatted}h`
@@ -812,6 +814,9 @@ export function buildSchedulePrintDocument({
         nameLines,
         rowHeightMm,
         shiftLabel,
+        shiftBaseRange: shiftDisplay.baseRangeText,
+        shiftOvertimeText: shiftDisplay.overtimeText,
+        shiftHasOvertime: shiftDisplay.hasOvertime,
         ruleLabel,
         workloadLabel,
         cells,

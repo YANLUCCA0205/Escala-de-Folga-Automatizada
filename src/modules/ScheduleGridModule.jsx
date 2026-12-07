@@ -21,6 +21,8 @@ import {
   validateMonthlyScheduleChecklist,
   getActiveAllocationOnDate,
   calculateEmployeeMonthlyWorkload,
+  computeEmployeeRotationRanks,
+  formatShiftScheduleDisplay,
   isScheduleLockedForEditing,
   reopenPublishedSchedule,
   DIAS_SEMANA_CURTO,
@@ -234,6 +236,30 @@ export default function ScheduleGridModule({
   const isLockedPublished = isScheduleLockedForEditing(currentMonthlySchedule);
 
   // Validação e Conflitos em tempo real (Checklist de 10 níveis — Seção 12)
+  const rotationRankByEmpId = useMemo(
+    () =>
+      computeEmployeeRotationRanks({
+        employees: db.employees,
+        allocations: db.allocations,
+        workPositions: db.workPositions,
+        ruleAssignments: db.ruleAssignments || [],
+        rulesById,
+        unitId: selectedUnitId,
+        yearMonth: selectedYearMonth,
+      }),
+    [db.employees, db.allocations, db.workPositions, db.ruleAssignments, rulesById, selectedUnitId, selectedYearMonth]
+  );
+
+  const currentCycleStatesByEmpId = useMemo(
+    () =>
+      Object.fromEntries(
+        (db.cycleStates || [])
+          .filter((cs) => cs.yearMonth === selectedYearMonth)
+          .map((cs) => [cs.employeeId, cs])
+      ),
+    [db.cycleStates, selectedYearMonth]
+  );
+
   const validationChecklist = useMemo(
     () =>
       validateMonthlyScheduleChecklist({
@@ -250,7 +276,7 @@ export default function ScheduleGridModule({
         marketCalendarByDate,
         monthEntries,
         previousMonthEntries: prevMonthEntries,
-        allUnitsMonthEntries: allMonthEntries,
+        existingCycleStates: (db.cycleStates || []).filter((cs) => cs.yearMonth === selectedYearMonth),
       }),
     [
       selectedUnitId,
@@ -266,7 +292,7 @@ export default function ScheduleGridModule({
       marketCalendarByDate,
       monthEntries,
       prevMonthEntries,
-      allMonthEntries,
+      db.cycleStates,
     ]
   );
 
@@ -376,6 +402,16 @@ export default function ScheduleGridModule({
         (cs) => !(cs.yearMonth === selectedYearMonth)
       );
 
+      const draftRanks = computeEmployeeRotationRanks({
+        employees: draft.employees,
+        allocations: draft.allocations,
+        workPositions: draft.workPositions,
+        ruleAssignments: draft.ruleAssignments || [],
+        rulesById,
+        unitId: selectedUnitId,
+        yearMonth: selectedYearMonth,
+      });
+
       draft.employees.forEach((emp, empIdx) => {
         const empPrev = prevAll.filter((e) => e.employeeId === emp.id);
         const empCurManualMap = {};
@@ -406,7 +442,7 @@ export default function ScheduleGridModule({
           marketCalendarByDate,
           previousMonthEntries: empPrev,
           previousCycleState: prevCycle || null,
-          employeeRotationRank: empIdx,
+          employeeRotationRank: draftRanks[emp.id] ?? empIdx,
           existingManualEntriesByDate: empCurManualMap,
           preserveManualOverrides: shouldPreserve,
         });
@@ -582,6 +618,9 @@ export default function ScheduleGridModule({
             const empPrev = (draft.dailyEntriesByMonth[prevYearMonth] || []).filter(
               (e) => e.employeeId === emp.id
             );
+            const prevCycle = (draft.cycleStates || []).find(
+              (cs) => cs.employeeId === emp.id && cs.yearMonth === prevYearMonth
+            );
             const empCurManualMap = {};
             list
               .filter(
@@ -603,7 +642,8 @@ export default function ScheduleGridModule({
               unavailabilityEvents: draft.unavailabilityEvents,
               marketCalendarByDate,
               previousMonthEntries: empPrev,
-              employeeRotationRank: Math.max(0, empIdx),
+              previousCycleState: prevCycle || null,
+              employeeRotationRank: rotationRankByEmpId[emp.id] ?? Math.max(0, empIdx),
               existingManualEntriesByDate: empCurManualMap,
               preserveManualOverrides: true,
             });
@@ -666,6 +706,9 @@ export default function ScheduleGridModule({
           const empNextEntries = nextList.filter((e) => e.employeeId === emp.id);
           if (empNextEntries.length > 0) {
             const empUpdatedCur = list.filter((e) => e.employeeId === emp.id);
+            const curCycle = (draft.cycleStates || []).find(
+              (cs) => cs.employeeId === emp.id && cs.yearMonth === selectedYearMonth
+            );
             const impact = detectFutureScheduleImpact({
               employee: emp,
               nextYearMonth,
@@ -676,6 +719,8 @@ export default function ScheduleGridModule({
               rulesById,
               unavailabilityEvents: draft.unavailabilityEvents,
               marketCalendarByDate,
+              previousCycleState: curCycle || null,
+              employeeRotationRank: rotationRankByEmpId[emp.id] ?? 0,
             });
 
             if (impact.isImpacted) {
@@ -706,6 +751,7 @@ export default function ScheduleGridModule({
       prevYearMonth,
       nextYearMonth,
       rulesById,
+      rotationRankByEmpId,
     ]
   );
 
@@ -948,6 +994,19 @@ export default function ScheduleGridModule({
             manualNextMap[e.workDate] = e;
           });
 
+        const curCycle = (draft.cycleStates || []).find(
+          (cs) => cs.employeeId === emp.id && cs.yearMonth === selectedYearMonth
+        );
+        const nextRanks = computeEmployeeRotationRanks({
+          employees: draft.employees,
+          allocations: draft.allocations,
+          workPositions: draft.workPositions,
+          ruleAssignments: draft.ruleAssignments || [],
+          rulesById,
+          unitId: selectedUnitId,
+          yearMonth: impactReport.nextYearMonth,
+        });
+
         const res = generateEmployeeScheduleForMonth({
           employee: emp,
           yearMonth: impactReport.nextYearMonth,
@@ -957,6 +1016,8 @@ export default function ScheduleGridModule({
           unavailabilityEvents: draft.unavailabilityEvents,
           marketCalendarByDate,
           previousMonthEntries: curList,
+          previousCycleState: curCycle || null,
+          employeeRotationRank: nextRanks[emp.id] ?? rotationRankByEmpId[emp.id] ?? 0,
           preserveManualOverrides: true,
           existingManualEntriesByDate: manualNextMap,
         });
@@ -1090,6 +1151,8 @@ export default function ScheduleGridModule({
       shiftsById,
       unavailabilityEvents: db.unavailabilityEvents,
       marketCalendarByDate,
+      rotationRankByEmpId,
+      cycleStatesByEmpId: currentCycleStatesByEmpId,
     });
 
     if (!previewSwap.allowed) {
@@ -1178,7 +1241,8 @@ export default function ScheduleGridModule({
       rulesById,
       unavailabilityEvents: db.unavailabilityEvents,
       marketCalendarByDate,
-      employeeRotationRank: Math.max(0, empIdx),
+      previousCycleState: currentCycleStatesByEmpId[emp.id] || null,
+      employeeRotationRank: rotationRankByEmpId[emp.id] ?? Math.max(0, empIdx),
     });
     if (!projectedDate) return "—";
     return `FOLGA ${projectedDate.slice(8, 10)}/${projectedDate.slice(5, 7)}`;
@@ -1326,7 +1390,7 @@ export default function ScheduleGridModule({
           sector.name,
           emp.fullName,
           rule?.code || "",
-          shift ? `${shift.entryTime}-${shift.effectiveExitTime}` : "",
+          shift ? formatShiftScheduleDisplay(shift).fullText : "",
           ...dayVals,
           getNextMonthFirstRestLabel(emp),
         ].map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`);
@@ -1975,6 +2039,13 @@ export default function ScheduleGridModule({
               <strong>2</strong> (10–11h) · <strong>3</strong> (11–12h) ·{" "}
               <strong>4</strong> (12–13h)
             </span>
+            <span style={{ color: "var(--erp-ink-muted)" }}>
+              Jornada:{" "}
+              <span style={{ color: "var(--erp-ink, #0F1E36)", fontWeight: 600 }}>
+                Entrada – Saída normal
+              </span>{" "}
+              <strong style={{ color: "#92400E" }}>(Saída c/ H.E.)</strong>
+            </span>
           </div>
         )}
       </div>
@@ -2168,12 +2239,13 @@ export default function ScheduleGridModule({
                     top: 0,
                     left: 380,
                     zIndex: 30,
-                    width: viewDensity === "detailed" ? 148 : 118,
-                    minWidth: viewDensity === "detailed" ? 148 : 118,
+                    width: viewDensity === "detailed" ? 154 : 138,
+                    minWidth: viewDensity === "detailed" ? 154 : 138,
                     background: "#1B3963",
                     color: "#FFFFFF",
                     borderRight: "2px solid #2B5690",
                   }}
+                  title="Regra de jornada · Entrada – Saída normal (Saída com horas extras)"
                 >
                   Jornada · Regra
                 </th>
@@ -2426,26 +2498,54 @@ export default function ScheduleGridModule({
                               style={{
                                 ...ui.tdSticky,
                                 left: 380,
-                                width: viewDensity === "detailed" ? 148 : 118,
-                                minWidth: viewDensity === "detailed" ? 148 : 118,
+                                width: viewDensity === "detailed" ? 154 : 138,
+                                minWidth: viewDensity === "detailed" ? 154 : 138,
                                 background: stickyRowBg,
                                 textAlign: "center",
                                 fontSize: 11,
                                 borderRight: "2px solid #2B5690",
                               }}
+                              title={(() => {
+                                const sd = formatShiftScheduleDisplay(shift);
+                                if (!sd.hasShift) return rule?.name || rule?.code || "Sem jornada";
+                                return `${rule?.code || "—"} | Entrada: ${sd.entryTime} | Saída normal: ${sd.normalExitTime}${sd.hasOvertime ? ` | Saída c/ H.E.: ${sd.overtimeExitTime}` : ""}`;
+                              })()}
                             >
-                              <div style={{ fontWeight: 700, color: "#2B5690" }}>
-                                {rule?.code || "—"} ·{" "}
-                                <span style={{ color: "#475569", fontWeight: 500 }}>
-                                  {shift ? `${shift.entryTime}-${shift.effectiveExitTime}` : "—"}
-                                </span>
-                              </div>
-                              {viewDensity === "detailed" && workloadSummary && (
-                                <div style={{ fontSize: 10.5, color: "#64748B", marginTop: 1 }}>
-                                  {workloadSummary.workedDaysCount}d ·{" "}
-                                  <strong>{workloadSummary.totalEffectiveFormatted}h</strong>
-                                </div>
-                              )}
+                              {(() => {
+                                const sd = formatShiftScheduleDisplay(shift);
+                                return (
+                                  <>
+                                    <div style={{ fontWeight: 700, color: "#2B5690", lineHeight: 1.2 }}>
+                                      {rule?.code || "—"}
+                                    </div>
+                                    <div
+                                      style={{
+                                        color: "var(--erp-ink, #0F1E36)",
+                                        fontSize: 10.5,
+                                        fontWeight: 500,
+                                        lineHeight: 1.2,
+                                        whiteSpace: "nowrap",
+                                      }}
+                                    >
+                                      {sd.baseRangeText}
+                                      {sd.hasOvertime && (
+                                        <>
+                                          {" "}
+                                          <span style={{ color: "#92400E", fontWeight: 700 }}>
+                                            {sd.overtimeText}
+                                          </span>
+                                        </>
+                                      )}
+                                    </div>
+                                    {viewDensity === "detailed" && workloadSummary && (
+                                      <div style={{ fontSize: 10, color: "#64748B", marginTop: 1 }}>
+                                        {workloadSummary.workedDaysCount}d ·{" "}
+                                        <strong>{workloadSummary.totalEffectiveFormatted}h</strong>
+                                      </div>
+                                    )}
+                                  </>
+                                );
+                              })()}
                             </td>
 
                             {showPrevMonthTail &&

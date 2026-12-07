@@ -231,16 +231,6 @@ export function SchedulePrintSheet({ doc, page, idPrefix = "preview" }) {
                           <td className="erp-print-journey-cell">
                             <div
                               style={{
-                                fontSize: "5.7pt",
-                                fontWeight: 700,
-                                color: "#0F172A",
-                                lineHeight: 1.15,
-                              }}
-                            >
-                              {row.shiftLabel}
-                            </div>
-                            <div
-                              style={{
                                 fontSize: "5.0pt",
                                 fontWeight: 700,
                                 color: "#1E3A8A",
@@ -248,9 +238,25 @@ export function SchedulePrintSheet({ doc, page, idPrefix = "preview" }) {
                               }}
                             >
                               {row.ruleLabel}
-                              {row.workloadLabel
-                                ? ` · ${row.workloadLabel.split("·")[0].trim()}`
-                                : ""}
+                            </div>
+                            <div
+                              style={{
+                                fontSize: "5.2pt",
+                                fontWeight: 700,
+                                color: "#0F172A",
+                                lineHeight: 1.15,
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {row.shiftBaseRange || row.shiftLabel}
+                              {row.shiftHasOvertime && row.shiftOvertimeText && (
+                                <>
+                                  {" "}
+                                  <span style={{ color: "#92400E" }}>
+                                    {row.shiftOvertimeText}
+                                  </span>
+                                </>
+                              )}
                             </div>
                           </td>
                         )}
@@ -451,8 +457,24 @@ export function SchedulePrintSheet({ doc, page, idPrefix = "preview" }) {
           </div>
         </div>
 
-        <div style={{ fontWeight: 700, color: "#0F172A", whiteSpace: "nowrap" }}>
-          Emitido em {doc.emittedAtFormatted} · Página {page.pageNumber} de {page.totalPages}
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "flex-end",
+            gap: "0.4mm",
+            whiteSpace: "nowrap",
+          }}
+        >
+          {doc.includeJourneyDetails && (
+            <div style={{ fontSize: "4.9pt", color: "#1E293B" }}>
+              Jornada: <strong style={{ color: "#0F172A" }}>Entrada – Saída</strong>{" "}
+              <strong style={{ color: "#92400E" }}>(Saída c/ H.E.)</strong>
+            </div>
+          )}
+          <div style={{ fontWeight: 700, color: "#0F172A" }}>
+            Emitido em {doc.emittedAtFormatted} · Página {page.pageNumber} de {page.totalPages}
+          </div>
         </div>
       </footer>
     </section>

@@ -29,6 +29,9 @@ import {
   calculateEmployeeMonthlyWorkload,
   isScheduleLockedForEditing,
   reopenPublishedSchedule,
+  getEffectiveRuleForDate,
+  computeEmployeeRotationRanks,
+  formatShiftScheduleDisplay,
   STANDARD_5X2_SCHEDULE_RULES,
   ensureStandardScheduleRules,
   deriveRuleType,
@@ -2832,6 +2835,410 @@ test("Cenário 61: Validação de configuração de regras incompatíveis e deri
   for (const r of STANDARD_5X2_SCHEDULE_RULES) {
     assert.equal(validateScheduleRuleConfig(r).valid, true, `Regra padrão ${r.code} deve ser válida`);
   }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CENÁRIOS 62..64 — CONTINUIDADE DE FOLGAS CONSECUTIVAS (14 MESES, VIRADA DE ANO,
+// REGENERAÇÃO) E FORMATAÇÃO COMPACTA DOS HORÁRIOS
+// ─────────────────────────────────────────────────────────────────────────────
+function buildSequentialMonths(startYearMonth, count) {
+  const months = [];
+  let [y, m] = startYearMonth.split("-").map(Number);
+  for (let i = 0; i < count; i++) {
+    months.push(`${y}-${String(m).padStart(2, "0")}`);
+    m += 1;
+    if (m > 12) {
+      m = 1;
+      y += 1;
+    }
+  }
+  return months;
+}
+
+function collectTripleRestEvents(timelineByEmp) {
+  const events = [];
+  const empIds = Object.keys(timelineByEmp);
+  if (empIds.length === 0) return events;
+  const dates = timelineByEmp[empIds[0]].map((e) => e.workDate);
+
+  for (let i = 0; i <= dates.length - 3; i++) {
+    for (let eIdx = 0; eIdx < empIds.length; eIdx++) {
+      const empId = empIds[eIdx];
+      const e0 = timelineByEmp[empId][i];
+      const e1 = timelineByEmp[empId][i + 1];
+      const e2 = timelineByEmp[empId][i + 2];
+      if (e0.status === "F" && e1.status === "F" && e2.status === "F") {
+        const isSatSunMon =
+          getDayOfWeekISO(e0.workDate) === 6 &&
+          getDayOfWeekISO(e1.workDate) === 0 &&
+          getDayOfWeekISO(e2.workDate) === 1;
+        assert.equal(isSatSunMon, true, `Folga tripla de ${empId} em ${e0.workDate} deve ser Sáb+Dom+Seg`);
+        events.push({
+          empId,
+          empIdx: eIdx,
+          startDate: e0.workDate,
+          endDate: e2.workDate,
+        });
+      }
+    }
+  }
+  return events.sort((a, b) => a.startDate.localeCompare(b.startDate));
+}
+
+test("Cenário 62: Simulação contínua de 14 meses (incl. virada de ano 2026->2027) preserva escadinha individual e rodízio inverso completo das folgas triplas sem repetições prematuras", () => {
+  const rulesById = {
+    rule_5x2_rodizio: {
+      id: "rule_5x2_rodizio",
+      code: "5X2 RODIZIO",
+      name: "5x2 Domingo Fixo + Rodízio Seg..Sáb",
+      ruleType: "5X2",
+      workDaysInCycle: 5,
+      restDaysInCycle: 2,
+      allowedRestDows: [0, 1, 2, 3, 4, 5, 6],
+      fixedRestDows: [0],
+      fixedWeekdays: false,
+      maxConsecutiveWorkDays: 5,
+      requiresSundayLunchSlot: false,
+      closedMarketCountsAsRest: true,
+    },
+  };
+
+  const teamSize = 6;
+  const employees = [];
+  const workPositions = [];
+  const allocations = [];
+  for (let i = 0; i < teamSize; i++) {
+    const empId = `emp_rot_${i}`;
+    const posId = `pos_rot_${i}`;
+    employees.push({ id: empId, fullName: `COLAB RODIZIO ${i}`, hireDate: "2025-01-01" });
+    workPositions.push({
+      id: posId,
+      unitId: "LOJA_03",
+      sectorId: "SEC_CAIXA",
+      code: `0${i + 1}`,
+      status: "FILLED",
+    });
+    allocations.push({
+      id: `alloc_rot_${i}`,
+      employeeId: empId,
+      workPositionId: posId,
+      unitId: "LOJA_03",
+      sectorId: "SEC_CAIXA",
+      scheduleRuleId: "rule_5x2_rodizio",
+      startDate: "2025-01-01",
+      endDate: null,
+    });
+  }
+
+  const months = buildSequentialMonths("2026-10", 14); // 2026-10 .. 2027-11
+  const entriesByMonth = {};
+  const cycleByMonthEmp = {};
+  const timelineByEmp = Object.fromEntries(employees.map((e) => [e.id, []]));
+
+  for (let mIdx = 0; mIdx < months.length; mIdx++) {
+    const ym = months[mIdx];
+    const prevYm = mIdx > 0 ? months[mIdx - 1] : null;
+    const ranks = computeEmployeeRotationRanks({
+      employees,
+      allocations,
+      workPositions,
+      rulesById,
+      unitId: "LOJA_03",
+      yearMonth: ym,
+    });
+
+    entriesByMonth[ym] = [];
+    cycleByMonthEmp[ym] = {};
+    for (const emp of employees) {
+      const prevEntries = prevYm
+        ? entriesByMonth[prevYm].filter((e) => e.employeeId === emp.id)
+        : [];
+      const prevState = prevYm ? cycleByMonthEmp[prevYm][emp.id] : null;
+      const res = generateEmployeeScheduleForMonth({
+        employee: emp,
+        yearMonth: ym,
+        allocations,
+        rulesById,
+        previousMonthEntries: prevEntries,
+        previousCycleState: prevState,
+        employeeRotationRank: ranks[emp.id],
+      });
+      entriesByMonth[ym].push(...res.entries);
+      cycleByMonthEmp[ym][emp.id] = res.endCycleState;
+      timelineByEmp[emp.id].push(...res.entries);
+    }
+  }
+
+  // 1. Validação individual: maxConsecutiveWorkDays <= 5, domingo sempre F, e exatamente 2 folgas por semana completa
+  for (const emp of employees) {
+    const tl = timelineByEmp[emp.id];
+    let streak = 0;
+    for (const entry of tl) {
+      const dow = getDayOfWeekISO(entry.workDate);
+      if (dow === 0) {
+        assert.equal(entry.status, "F", `${emp.id} deve folgar no domingo ${entry.workDate}`);
+      }
+      if (entry.status === "T" || entry.status === "MEIO_EXP") {
+        streak += 1;
+        assert.ok(streak <= 5, `${emp.id} excedeu 5 dias seguidos em ${entry.workDate} (${streak})`);
+      } else {
+        streak = 0;
+      }
+    }
+
+    // Semanas completas Dom..Sáb dentro da janela de 14 meses
+    const firstSunIdx = tl.findIndex((e) => getDayOfWeekISO(e.workDate) === 0);
+    for (let i = firstSunIdx; i + 6 < tl.length; i += 7) {
+      const week = tl.slice(i, i + 7);
+      const restCount = week.filter((e) => e.status === "F").length;
+      assert.equal(
+        restCount,
+        2,
+        `${emp.id} na semana de ${week[0].workDate} teve ${restCount} folga(s) em vez de 2`
+      );
+    }
+  }
+
+  // 2. Validação coletiva: em toda semana completa (inclusive virada de mês e ano), cada um dos 6 dias úteis tem exatamente 1 folga
+  const firstSunIdx = timelineByEmp[employees[0].id].findIndex((e) => getDayOfWeekISO(e.workDate) === 0);
+  const totalDays = timelineByEmp[employees[0].id].length;
+  for (let i = firstSunIdx; i + 6 < totalDays; i += 7) {
+    const weekdayDows = [];
+    for (const emp of employees) {
+      const week = timelineByEmp[emp.id].slice(i, i + 7);
+      const varRest = week.find((e) => e.status === "F" && getDayOfWeekISO(e.workDate) !== 0);
+      assert.ok(varRest, `Semana ${week[0].workDate} sem folga variável para ${emp.id}`);
+      weekdayDows.push(getDayOfWeekISO(varRest.workDate));
+    }
+    assert.deepEqual(
+      [...weekdayDows].sort((a, b) => a - b),
+      [1, 2, 3, 4, 5, 6],
+      `Semana de ${timelineByEmp[employees[0].id][i].workDate} teve colisão na cobertura da escadinha: ${weekdayDows}`
+    );
+  }
+
+  // 3. Validação do rodízio inverso das folgas triplas (base -> topo, reiniciando pela base após concluir o ciclo)
+  const tripleEvents = collectTripleRestEvents(timelineByEmp);
+  assert.ok(
+    tripleEvents.length >= 9,
+    `14 meses devem gerar ao menos 9 ocorrências de folga tripla (observadas: ${tripleEvents.length})`
+  );
+
+  for (let k = 1; k < tripleEvents.length; k++) {
+    const prevIdx = tripleEvents[k - 1].empIdx;
+    const expectedNextIdx = (prevIdx - 1 + teamSize) % teamSize;
+    assert.equal(
+      tripleEvents[k].empIdx,
+      expectedNextIdx,
+      `Rodízio inverso violado em ${tripleEvents[k].startDate}: esperado colaborador ${expectedNextIdx} após ${prevIdx}, mas recebeu ${tripleEvents[k].empIdx}`
+    );
+  }
+
+  // Nenhum colaborador repete antes de todo o ciclo de 6 ser percorrido
+  for (let start = 0; start + teamSize <= tripleEvents.length; start += teamSize) {
+    const slice = tripleEvents.slice(start, start + teamSize).map((e) => e.empIdx);
+    assert.equal(
+      new Set(slice).size,
+      teamSize,
+      `Repetição prematura detectada no ciclo: [${slice.join(", ")}]`
+    );
+  }
+});
+
+test("Cenário 63: Regeneração de escalas (incl. após validação/publicação e transição anual) mantém continuidade determinística sem repetições prematuras", () => {
+  const rulesById = {
+    rule_5x2_rodizio: {
+      id: "rule_5x2_rodizio",
+      code: "5X2 RODIZIO",
+      name: "5x2 Domingo Fixo + Rodízio Seg..Sáb",
+      ruleType: "5X2",
+      workDaysInCycle: 5,
+      restDaysInCycle: 2,
+      allowedRestDows: [0, 1, 2, 3, 4, 5, 6],
+      fixedRestDows: [0],
+      fixedWeekdays: false,
+      maxConsecutiveWorkDays: 5,
+      requiresSundayLunchSlot: false,
+      closedMarketCountsAsRest: true,
+    },
+  };
+
+  // Equipe menor que o ciclo (4 colaboradores para 6 posições de rodízio) ao longo de 12 meses
+  const teamSize = 4;
+  const employees = Array.from({ length: teamSize }, (_, i) => ({
+    id: `emp_reg_${i}`,
+    fullName: `COLAB REGEN ${i}`,
+    hireDate: "2025-01-01",
+  }));
+  const workPositions = Array.from({ length: teamSize }, (_, i) => ({
+    id: `pos_reg_${i}`,
+    unitId: "LOJA_03",
+    sectorId: "SEC_CAIXA",
+    code: `1${i}`,
+    status: "FILLED",
+  }));
+  const allocations = Array.from({ length: teamSize }, (_, i) => ({
+    id: `al_reg_${i}`,
+    employeeId: employees[i].id,
+    workPositionId: workPositions[i].id,
+    unitId: "LOJA_03",
+    sectorId: "SEC_CAIXA",
+    scheduleRuleId: "rule_5x2_rodizio",
+    startDate: "2025-01-01",
+    endDate: null,
+  }));
+
+  const months = buildSequentialMonths("2026-10", 12);
+  const entriesByMonth = {};
+  const cycleStatesByMonth = {};
+
+  const generateMonth = (ym, prevYm, { preserveManual = true, manualByEmp = {} } = {}) => {
+    const ranks = computeEmployeeRotationRanks({
+      employees,
+      allocations,
+      workPositions,
+      rulesById,
+      unitId: "LOJA_03",
+      yearMonth: ym,
+    });
+    const outEntries = [];
+    const outStates = [];
+    for (const emp of employees) {
+      const prevEntries = prevYm ? entriesByMonth[prevYm].filter((e) => e.employeeId === emp.id) : [];
+      const prevState = prevYm
+        ? (cycleStatesByMonth[prevYm] || []).find((cs) => cs.employeeId === emp.id)
+        : null;
+      const res = generateEmployeeScheduleForMonth({
+        employee: emp,
+        yearMonth: ym,
+        allocations,
+        rulesById,
+        previousMonthEntries: prevEntries,
+        previousCycleState: prevState || null,
+        employeeRotationRank: ranks[emp.id],
+        existingManualEntriesByDate: manualByEmp[emp.id] || {},
+        preserveManualOverrides: preserveManual,
+      });
+      outEntries.push(...res.entries);
+      outStates.push({ ...res.endCycleState, yearMonth: ym });
+    }
+    return { outEntries, outStates };
+  };
+
+  for (let i = 0; i < months.length; i++) {
+    const ym = months[i];
+    const prevYm = i > 0 ? months[i - 1] : null;
+    const { outEntries, outStates } = generateMonth(ym, prevYm);
+    entriesByMonth[ym] = outEntries;
+    cycleStatesByMonth[ym] = outStates;
+
+    // Simula validação/publicação do mês via validateMonthlyScheduleChecklist preservando estado
+    const checklist = validateMonthlyScheduleChecklist({
+      unitId: "LOJA_03",
+      yearMonth: ym,
+      employees,
+      allocations,
+      rulesById,
+      sectorsById: { SEC_CAIXA: { id: "SEC_CAIXA", name: "CAIXA" } },
+      monthEntries: outEntries,
+      previousMonthEntries: prevYm ? entriesByMonth[prevYm] : [],
+      existingCycleStates: outStates,
+    });
+    assert.equal(checklist.canPublish, true, `Mês ${ym} deve validar sem bloqueios`);
+    cycleStatesByMonth[ym] = checklist.computedCycleStates;
+  }
+
+  // Regenera Dez/2026 e Jan/2027 (transição anual crítica) e verifica determinismo 100% idêntico
+  for (const [ym, prevYm] of [
+    ["2026-12", "2026-11"],
+    ["2027-01", "2026-12"],
+  ]) {
+    const regen = generateMonth(ym, prevYm, { preserveManual: false });
+    const origMap = Object.fromEntries(entriesByMonth[ym].map((e) => [`${e.employeeId}_${e.workDate}`, e.status]));
+    const regenMap = Object.fromEntries(regen.outEntries.map((e) => [`${e.employeeId}_${e.workDate}`, e.status]));
+    assert.deepEqual(regenMap, origMap, `Regeneração de ${ym} deve reproduzir exatamente a mesma escala`);
+  }
+
+  // Simula ajuste manual preservado durante regeneração de 2027-02
+  const manualFeb = {
+    emp_reg_0: {
+      "2027-02-10": {
+        employeeId: "emp_reg_0",
+        workDate: "2027-02-10",
+        status: "A",
+        origin: "MANUAL_OVERRIDE",
+      },
+    },
+  };
+  const regenWithManual = generateMonth("2027-02", "2027-01", {
+    preserveManual: true,
+    manualByEmp: manualFeb,
+  });
+  const manualCell = regenWithManual.outEntries.find(
+    (e) => e.employeeId === "emp_reg_0" && e.workDate === "2027-02-10"
+  );
+  assert.equal(manualCell.status, "A");
+  assert.equal(manualCell.origin, "MANUAL_OVERRIDE");
+
+  // Valida que em 12 meses com K=4 (menor que 6), cada colaborador só recebe folga tripla em ordem completa antes de repetir
+  const timelineByEmp = Object.fromEntries(employees.map((e) => [e.id, []]));
+  for (const ym of months) {
+    for (const emp of employees) {
+      timelineByEmp[emp.id].push(...entriesByMonth[ym].filter((e) => e.employeeId === emp.id));
+    }
+  }
+  const tripleEvents = collectTripleRestEvents(timelineByEmp);
+  assert.ok(tripleEvents.length >= 6);
+  const firstCycle = tripleEvents.slice(0, teamSize).map((e) => e.empIdx);
+  assert.equal(
+    new Set(firstCycle).size,
+    teamSize,
+    `Todos os ${teamSize} colaboradores devem receber antes da primeira repetição: [${firstCycle.join(", ")}]`
+  );
+});
+
+test("Cenário 64: formatShiftScheduleDisplay distingue entrada, saída normal e saída com horas extras (omitindo parênteses sem H.E.)", () => {
+  const withOt = formatShiftScheduleDisplay({
+    entryTime: "08:00",
+    exitBaseTime: "20:00",
+    effectiveExitTime: "20:04",
+  });
+  assert.equal(withOt.hasShift, true);
+  assert.equal(withOt.hasOvertime, true);
+  assert.equal(withOt.baseRangeText, "08:00 – 20:00");
+  assert.equal(withOt.overtimeText, "(20:04)");
+  assert.equal(withOt.fullText, "08:00 – 20:00 (20:04)");
+
+  const noOt = formatShiftScheduleDisplay({
+    entryTime: "07:00",
+    exitBaseTime: "16:20",
+    effectiveExitTime: "16:20",
+  });
+  assert.equal(noOt.hasOvertime, false);
+  assert.equal(noOt.baseRangeText, "07:00 – 16:20");
+  assert.equal(noOt.overtimeText, "");
+  assert.equal(noOt.fullText, "07:00 – 16:20");
+
+  const overnightOt = formatShiftScheduleDisplay({
+    entryTime: "15:00",
+    exitBaseTime: "23:20",
+    effectiveExitTime: "00:40",
+  });
+  assert.equal(overnightOt.hasOvertime, true);
+  assert.equal(overnightOt.baseRangeText, "15:00 – 23:20");
+  assert.equal(overnightOt.overtimeText, "(00:40)");
+
+  const legacyShift = formatShiftScheduleDisplay({
+    entryTime: "07:00",
+    effectiveExitTime: "15:20",
+  });
+  assert.equal(legacyShift.hasOvertime, false);
+  assert.equal(legacyShift.baseRangeText, "07:00 – 15:20");
+  assert.equal(legacyShift.overtimeText, "");
+
+  const empty = formatShiftScheduleDisplay(null);
+  assert.equal(empty.hasShift, false);
+  assert.equal(empty.fullText, "—");
 });
 
 

@@ -493,23 +493,50 @@ function renderSchedulePageContentStream(doc, page) {
           strokeHex: "#64748B",
           lineWidthPt: 0.42,
         });
-        drawText(cmds, pageH, row.shiftLabel, jx, cursorY + 2.9, {
+        const ruleStr = String(row.ruleLabel || "—");
+        drawText(cmds, pageH, ruleStr, jx, cursorY + 2.8, {
           font: "F2",
-          sizePt: 5.8,
-          colorHex: "#0F172A",
-          align: "center",
-          boxWidthMm: g.journeyColWidthMm,
-        });
-        const subRule = row.workloadLabel
-          ? `${row.ruleLabel} · ${row.workloadLabel.split("·")[0].trim()}`
-          : row.ruleLabel;
-        drawText(cmds, pageH, subRule, jx, cursorY + 5.3, {
-          font: "F2",
-          sizePt: 5.0,
+          sizePt: ruleStr.length > 16 ? 4.4 : 5.0,
           colorHex: "#1E3A8A",
           align: "center",
           boxWidthMm: g.journeyColWidthMm,
         });
+
+        const baseStr = String(row.shiftBaseRange || row.shiftLabel || "—");
+        if (row.shiftHasOvertime && row.shiftOvertimeText) {
+          const otStr = String(row.shiftOvertimeText);
+          const timePt = 4.9;
+          const baseW = estimateHelveticaWidthPt(baseStr, timePt, true);
+          const gapW = estimateHelveticaWidthPt(" ", timePt, false);
+          const otW = estimateHelveticaWidthPt(otStr, timePt, true);
+          const totalMm = (baseW + gapW + otW) / PT_PER_MM;
+          const startXMm = jx + Math.max(0.5, (g.journeyColWidthMm - totalMm) / 2);
+          drawText(cmds, pageH, baseStr, startXMm, cursorY + 5.2, {
+            font: "F2",
+            sizePt: timePt,
+            colorHex: "#0F172A",
+          });
+          drawText(
+            cmds,
+            pageH,
+            otStr,
+            startXMm + (baseW + gapW) / PT_PER_MM,
+            cursorY + 5.2,
+            {
+              font: "F2",
+              sizePt: timePt,
+              colorHex: "#92400E",
+            }
+          );
+        } else {
+          drawText(cmds, pageH, baseStr, jx, cursorY + 5.2, {
+            font: "F2",
+            sizePt: 5.1,
+            colorHex: "#0F172A",
+            align: "center",
+            boxWidthMm: g.journeyColWidthMm,
+          });
+        }
       }
 
       // Renderiza spans horizontais (células individuais de trabalho/folga ou faixas agrupadas de férias/afastamento)
@@ -733,6 +760,25 @@ function renderSchedulePageContentStream(doc, page) {
       colorHex: "#1E293B",
     }
   );
+
+  if (doc.includeJourneyDetails) {
+    const legPrefix = "Jornada: Entrada – Saída ";
+    const legOt = "(Saída c/ H.E.)";
+    const legPt = 4.9;
+    const wPrefixMm = estimateHelveticaWidthPt(legPrefix, legPt, false) / PT_PER_MM;
+    const wOtMm = estimateHelveticaWidthPt(legOt, legPt, true) / PT_PER_MM;
+    const legStartX = right - 2.0 - (wPrefixMm + wOtMm);
+    drawText(cmds, pageH, legPrefix, legStartX, row1Y + 2.0, {
+      font: "F1",
+      sizePt: legPt,
+      colorHex: "#1E293B",
+    });
+    drawText(cmds, pageH, legOt, legStartX + wPrefixMm, row1Y + 2.0, {
+      font: "F2",
+      sizePt: legPt,
+      colorHex: "#92400E",
+    });
+  }
 
   drawText(
     cmds,

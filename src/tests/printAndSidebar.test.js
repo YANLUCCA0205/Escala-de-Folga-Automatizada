@@ -528,3 +528,95 @@ test("SDB-01: Existe EXCLUSIVAMENTE UM controle de alternância da barra lateral
     await vite.close();
   }
 });
+
+test("PRT-06: Coluna Jornada · Regra exibe regra em azul, entrada-saída padrão e saída c/ H.E. entre parênteses em âmbar escuro na visualização, impressão e PDF (omitindo parênteses sem H.E.)", async () => {
+  const db = createFictitiousScheduleTestDb({
+    unitId: "LOJA_02",
+    yearMonth: "2026-11",
+    employeesPerSector: [2, 0, 0, 0],
+    vacantPerSector: 0,
+  });
+
+  db.workShifts = [
+    {
+      id: "SH_LIDER",
+      name: "Líder c/ H.E.",
+      shiftPeriod: "MANHÃ",
+      entryTime: "08:00",
+      exitBaseTime: "20:00",
+      extensionWorkload: "00:04",
+      effectiveExitTime: "20:04",
+    },
+    {
+      id: "SH_SEM_HE",
+      name: "Normal sem H.E.",
+      shiftPeriod: "MANHÃ",
+      entryTime: "07:00",
+      exitBaseTime: "16:20",
+      extensionWorkload: "00:00",
+      effectiveExitTime: "16:20",
+    },
+  ];
+  db.scheduleRules = [
+    { id: "RL_LIDER", code: "LÍDER", name: "Escala Líder" },
+    { id: "RL_PADRAO", code: "6X1_DOM", name: "Escala 6x1 Domingo" },
+  ];
+
+  // Emp 1 -> SH_LIDER + RL_LIDER (com H.E. 20:04)
+  // Emp 2 -> SH_SEM_HE + RL_PADRAO (sem H.E.)
+  db.allocations[0].workShiftId = "SH_LIDER";
+  db.allocations[0].scheduleRuleId = "RL_LIDER";
+  db.allocations[1].workShiftId = "SH_SEM_HE";
+  db.allocations[1].scheduleRuleId = "RL_PADRAO";
+
+  const doc = buildSchedulePrintDocument({
+    db,
+    unitId: "LOJA_02",
+    yearMonth: "2026-11",
+    includeJourneyDetails: true,
+  });
+
+  const rows = doc.pages[0].blocks[0].rows;
+  assert.equal(rows[0].ruleLabel, "LÍDER");
+  assert.equal(rows[0].shiftBaseRange, "08:00 – 20:00");
+  assert.equal(rows[0].shiftOvertimeText, "(20:04)");
+  assert.equal(rows[0].shiftHasOvertime, true);
+
+  assert.equal(rows[1].ruleLabel, "6X1_DOM");
+  assert.equal(rows[1].shiftBaseRange, "07:00 – 16:20");
+  assert.equal(rows[1].shiftOvertimeText, "");
+  assert.equal(rows[1].shiftHasOvertime, false);
+
+  const vite = await createServer({
+    cacheDir: path.join(os.tmpdir(), "uniao-erp-vite-print-journey-test"),
+    server: { middlewareMode: true, hmr: false, watch: null },
+    appType: "custom",
+    logLevel: "silent",
+  });
+  try {
+    const { SchedulePrintSheet } = await vite.ssrLoadModule(
+      "/src/modules/schedule/SchedulePrintPreviewModal.jsx"
+    );
+    const sheetHtml = renderToStaticMarkup(
+      createElement(SchedulePrintSheet, { doc, page: doc.pages[0] })
+    );
+    assert.ok(sheetHtml.includes("LÍDER"));
+    assert.ok(sheetHtml.includes("08:00 – 20:00"));
+    assert.ok(sheetHtml.includes("(20:04)"));
+    assert.ok(sheetHtml.includes("color:#92400E") || sheetHtml.includes("color:#92400e"));
+    assert.ok(sheetHtml.includes("color:#1E3A8A") || sheetHtml.includes("color:#1e3a8a"));
+    assert.ok(sheetHtml.includes("07:00 – 16:20"));
+    assert.equal(sheetHtml.includes("(16:20)"), false, "Sem H.E. não deve exibir parênteses");
+    assert.ok(sheetHtml.includes("(Saída c/ H.E.)"), "Legenda discreta de jornada deve aparecer");
+  } finally {
+    await vite.close();
+  }
+
+  const pdfBytes = generateSchedulePdfBytes(doc);
+  const pdfLatin1 = Buffer.from(pdfBytes).toString("latin1");
+  assert.ok(pdfLatin1.startsWith("%PDF-1.4\n"));
+  assert.ok(pdfLatin1.includes("0.573 0.251 0.055 rg"), "PDF usa âmbar escuro #92400E para H.E.");
+  assert.ok(pdfLatin1.includes("(\\(20:04\\)) Tj"), "PDF renderiza saída c/ H.E. entre parênteses");
+  assert.ok(pdfLatin1.includes("(07:00 \\226 16:20) Tj"), "PDF renderiza faixa normal quando não há H.E.");
+  assert.equal(pdfLatin1.includes("(\\(16:20\\))"), false, "PDF omite parênteses quando não há H.E.");
+});

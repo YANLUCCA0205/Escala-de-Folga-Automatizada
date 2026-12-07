@@ -359,6 +359,64 @@ export function calculateEmployeeMonthlyWorkload({
   };
 }
 
+/**
+ * Formata os horários de uma jornada para exibição compacta na escala:
+ * Entrada – Saída normal (Saída com horas extras), omitindo os parênteses
+ * quando não houver horas extras planejadas.
+ */
+export function formatShiftScheduleDisplay(shift) {
+  if (!shift) {
+    return {
+      hasShift: false,
+      entryTime: "",
+      normalExitTime: "",
+      overtimeExitTime: "",
+      hasOvertime: false,
+      baseRangeText: "—",
+      overtimeText: "",
+      fullText: "—",
+    };
+  }
+
+  const entryTime = String(shift.entryTime || "").trim();
+  const exitBase = String(shift.exitBaseTime || "").trim();
+  const effectiveExit = String(shift.effectiveExitTime || "").trim();
+  const normalExitTime = exitBase || effectiveExit;
+  const overtimeExitTime = effectiveExit || exitBase;
+  const hasOvertime = Boolean(
+    exitBase && effectiveExit && exitBase !== effectiveExit
+  );
+
+  if (!entryTime || !normalExitTime) {
+    const fallback = entryTime || normalExitTime || "—";
+    return {
+      hasShift: Boolean(entryTime || normalExitTime),
+      entryTime,
+      normalExitTime,
+      overtimeExitTime,
+      hasOvertime: false,
+      baseRangeText: fallback,
+      overtimeText: "",
+      fullText: fallback,
+    };
+  }
+
+  const baseRangeText = `${entryTime} – ${normalExitTime}`;
+  const overtimeText = hasOvertime ? `(${overtimeExitTime})` : "";
+  const fullText = hasOvertime ? `${baseRangeText} ${overtimeText}` : baseRangeText;
+
+  return {
+    hasShift: true,
+    entryTime,
+    normalExitTime,
+    overtimeExitTime,
+    hasOvertime,
+    baseRangeText,
+    overtimeText,
+    fullText,
+  };
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 2. CRIAÇÃO AUTOMÁTICA DE POSTOS DE TRABALHO SEQUENCIAIS (Módulo B / Seção 5)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -486,6 +544,10 @@ export function computeCycleStateFromEntries({
   entriesUpToDate, // array de { workDate, status, lunchSlot } ordenado por workDate ASC
   lastFlexRotationIndex = 0,
   unavailabilityEvents = [],
+  allocations = [],
+  ruleAssignments = [],
+  rulesById = null,
+  previousCycleState = null,
 }) {
   const sorted = [...(entriesUpToDate || [])].sort((a, b) =>
     a.workDate.localeCompare(b.workDate)
@@ -500,11 +562,33 @@ export function computeCycleStateFromEntries({
     const st = entry.status;
     const dow = getDayOfWeekISO(entry.workDate);
 
-    if (st === "F" || st === "A" || st === "FECHADO") {
+    if (st === "F" || st === "A") {
       lastRestDate = entry.workDate;
       consecutiveWorkDays = 0;
       consecutiveRestDays += 1;
       if (dow === 0) sundaysWorkedStreak = 0;
+    } else if (st === "FECHADO") {
+      let countsClosedAsRest = true;
+      if (rulesById && employee?.id) {
+        const dayRule = getEffectiveRuleForDate({
+          employeeId: employee.id,
+          isoDate: entry.workDate,
+          allocations,
+          ruleAssignments,
+          rulesById,
+        });
+        if (dayRule && dayRule.closedMarketCountsAsRest === false) {
+          countsClosedAsRest = false;
+        }
+      }
+      if (countsClosedAsRest) {
+        lastRestDate = entry.workDate;
+        consecutiveWorkDays = 0;
+        consecutiveRestDays += 1;
+        if (dow === 0) sundaysWorkedStreak = 0;
+      } else {
+        consecutiveRestDays = 0;
+      }
     } else if (st === "T" || st === "MEIO_EXP") {
       consecutiveWorkDays += 1;
       consecutiveRestDays = 0;
@@ -527,6 +611,60 @@ export function computeCycleStateFromEntries({
     }
   }
 
+  let lastWeeklyRestAnchor = previousCycleState?.lastWeeklyRestAnchor || null;
+  if (rulesById && employee?.id && sorted.length > 0) {
+    const entriesByDate = Object.fromEntries(sorted.map((e) => [e.workDate, e]));
+    const lastDate = sorted[sorted.length - 1].workDate;
+    const lastWeekStart = addDaysISO(lastDate, -getDayOfWeekISO(lastDate));
+    for (let w = 0; w < 6; w++) {
+      const candWeekStart = addDaysISO(lastWeekStart, -7 * w);
+      const weekDates = [0, 1, 2, 3, 4, 5, 6].map((d) => addDaysISO(candWeekStart, d));
+      const weekEntries = weekDates.map((dt) => entriesByDate[dt]);
+      if (
+        weekEntries.some(
+          (e) =>
+            !e ||
+            ["V", "LM", "INSS", "ADM", "DEM", "EMPTY"].includes(e.status)
+        )
+      ) {
+        continue;
+      }
+      const candRuleRaw = getEffectiveRuleForDate({
+        employeeId: employee.id,
+        isoDate: candWeekStart,
+        allocations,
+        ruleAssignments,
+        rulesById,
+      });
+      const candRule = normalizeScheduleRule(candRuleRaw);
+      if (!candRule || candRule.allowedRestDows.length === 0) continue;
+      const isWeeklyConstrained =
+        candRule.ruleType === "5X2" ||
+        (candRule.ruleType === "CUSTOM" &&
+          candRule.workDaysInCycle + candRule.restDaysInCycle === 7 &&
+          candRule.restDaysInCycle >= 2);
+      if (!isWeeklyConstrained) continue;
+
+      const canonicalCombos = buildCanonicalWeeklyCombos(candRule);
+      if (canonicalCombos.length === 0) continue;
+      const restDows = weekEntries
+        .map((e, d) => (e.status === "F" ? d : -1))
+        .filter((d) => d >= 0)
+        .sort((a, b) => a - b);
+      const restKey = restDows.join(",");
+      const comboIdx = canonicalCombos.findIndex((c) => c.join(",") === restKey);
+      if (comboIdx >= 0) {
+        lastWeeklyRestAnchor = {
+          weekStartISO: candWeekStart,
+          comboIdx,
+          comboCount: canonicalCombos.length,
+          ruleId: candRule.id,
+        };
+        break;
+      }
+    }
+  }
+
   return {
     employeeId: employee.id,
     lastRestDate,
@@ -535,6 +673,7 @@ export function computeCycleStateFromEntries({
     flexRotationIndex: lastFlexRotationIndex,
     sundaysWorkedStreak,
     lastLunchSlot,
+    lastWeeklyRestAnchor,
   };
 }
 
@@ -824,6 +963,198 @@ function posMod(n, m) {
   return ((n % m) + m) % m;
 }
 
+function buildCanonicalWeeklyCombos(normRule) {
+  if (!normRule || !Array.isArray(normRule.allowedRestDows) || normRule.allowedRestDows.length === 0) {
+    return [];
+  }
+  const allowedSorted = [...normRule.allowedRestDows].sort((a, b) => a - b);
+  const fixedSorted = [...(normRule.fixedRestDows || [])]
+    .filter((d) => allowedSorted.includes(d))
+    .sort((a, b) => a - b);
+  const targetRestCount = normRule.restDaysInCycle || 1;
+  const maxConsec = normRule.maxConsecutiveWorkDays || 5;
+
+  if (fixedSorted.length > targetRestCount || allowedSorted.length < targetRestCount) {
+    return [];
+  }
+
+  const varPool = allowedSorted.filter((d) => !fixedSorted.includes(d));
+  const rawCombos = buildDowCombinations(varPool, targetRestCount - fixedSorted.length).map((c) =>
+    [...fixedSorted, ...c].sort((a, b) => a - b)
+  );
+
+  const minDaysUntilNextFixed = fixedSorted.length > 0 ? Math.min(...fixedSorted) : 0;
+  const validWithin = [];
+  const validRollover = [];
+  for (const combo of rawCombos) {
+    const restSet = new Set(combo);
+    let streak = 0;
+    let ok = true;
+    for (let d = 0; d < 7; d++) {
+      if (restSet.has(d)) streak = 0;
+      else {
+        streak += 1;
+        if (streak > maxConsec) {
+          ok = false;
+          break;
+        }
+      }
+    }
+    if (!ok) continue;
+    validWithin.push(combo);
+    if (streak + minDaysUntilNextFixed <= maxConsec) {
+      validRollover.push(combo);
+    }
+  }
+  return validRollover.length > 0 ? validRollover : validWithin;
+}
+
+function findPreviousWeeklyComboAnchor({
+  employee,
+  weekStartISO,
+  baseRule,
+  canonicalCombos,
+  priorEntriesByDate,
+  allocations,
+  ruleAssignments,
+  rulesById,
+  previousCycleState,
+}) {
+  if (!canonicalCombos || canonicalCombos.length === 0) return null;
+
+  for (let wBack = 1; wBack <= 8; wBack++) {
+    const candWeekStart = addDaysISO(weekStartISO, -7 * wBack);
+    const weekEntries = [0, 1, 2, 3, 4, 5, 6].map((d) => priorEntriesByDate[addDaysISO(candWeekStart, d)]);
+    if (
+      weekEntries.some(
+        (e) =>
+          !e ||
+          ["V", "LM", "INSS", "ADM", "DEM", "EMPTY"].includes(e.status)
+      )
+    ) {
+      continue;
+    }
+
+    const candRuleRaw = getEffectiveRuleForDate({
+      employeeId: employee.id,
+      isoDate: candWeekStart,
+      allocations,
+      ruleAssignments,
+      rulesById,
+    });
+    const candRule = normalizeScheduleRule(candRuleRaw);
+    if (!candRule || candRule.id !== baseRule.id) {
+      continue;
+    }
+
+    const restDows = weekEntries
+      .map((e, d) => (e.status === "F" ? d : -1))
+      .filter((d) => d >= 0)
+      .sort((a, b) => a - b);
+    const restKey = restDows.join(",");
+    const comboIdx = canonicalCombos.findIndex((c) => c.join(",") === restKey);
+    if (comboIdx >= 0) {
+      return { weekStartISO: candWeekStart, comboIdx };
+    }
+  }
+
+  const savedAnchor = previousCycleState?.lastWeeklyRestAnchor;
+  if (
+    savedAnchor &&
+    savedAnchor.ruleId === baseRule.id &&
+    savedAnchor.comboCount === canonicalCombos.length &&
+    savedAnchor.weekStartISO &&
+    savedAnchor.weekStartISO < weekStartISO
+  ) {
+    return {
+      weekStartISO: savedAnchor.weekStartISO,
+      comboIdx: savedAnchor.comboIdx,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Calcula ranks sequenciais determinísticos (0, 1, 2, ...) por setor e regra de jornada
+ * respeitando a ordem visual dos postos/colaboradores na competência.
+ */
+export function computeEmployeeRotationRanks({
+  employees = [],
+  allocations = [],
+  workPositions = [],
+  ruleAssignments = [],
+  rulesById = {},
+  unitId = null,
+  yearMonth,
+}) {
+  const monthDates = yearMonth ? listDatesInYearMonth(yearMonth) : [];
+  const firstDay = monthDates[0] || "2026-01-01";
+  const lastDay = monthDates[monthDates.length - 1] || "2026-12-31";
+  const employeesById = Object.fromEntries((employees || []).map((e) => [e.id, e]));
+  const orderedEmployees = [];
+  const seenEmpIds = new Set();
+
+  if (Array.isArray(workPositions) && workPositions.length > 0) {
+    const visiblePositions = workPositions.filter((pos) => {
+      if (!pos || pos.status === "DEACTIVATED") return false;
+      if (!unitId) return true;
+      if (pos.unitId === unitId) return true;
+      if (!pos.isSharedRateio) return false;
+      return (
+        !Array.isArray(pos.authorizedUnitIds) ||
+        pos.authorizedUnitIds.length === 0 ||
+        pos.authorizedUnitIds.includes(unitId)
+      );
+    });
+    for (const pos of visiblePositions) {
+      const alloc = (allocations || []).find(
+        (a) =>
+          a.workPositionId === pos.id &&
+          a.startDate <= lastDay &&
+          (!a.endDate || a.endDate >= firstDay)
+      );
+      if (alloc && employeesById[alloc.employeeId] && !seenEmpIds.has(alloc.employeeId)) {
+        seenEmpIds.add(alloc.employeeId);
+        orderedEmployees.push({ emp: employeesById[alloc.employeeId], alloc });
+      }
+    }
+  }
+
+  for (const emp of employees || []) {
+    if (!emp?.id || seenEmpIds.has(emp.id)) continue;
+    const alloc = (allocations || []).find(
+      (a) =>
+        a.employeeId === emp.id &&
+        (!unitId || a.unitId === unitId) &&
+        a.startDate <= lastDay &&
+        (!a.endDate || a.endDate >= firstDay)
+    );
+    seenEmpIds.add(emp.id);
+    orderedEmployees.push({ emp, alloc: alloc || null });
+  }
+
+  const groupCounters = {};
+  const rankByEmpId = {};
+  for (const { emp, alloc } of orderedEmployees) {
+    const refDate = alloc?.startDate && alloc.startDate > firstDay ? alloc.startDate : firstDay;
+    const effectiveRule =
+      getEffectiveRuleForDate({
+        employeeId: emp.id,
+        isoDate: refDate,
+        allocations,
+        ruleAssignments,
+        rulesById,
+      }) || (alloc?.scheduleRuleId ? rulesById[alloc.scheduleRuleId] : null);
+    const groupKey = `${alloc?.sectorId || "GLOBAL"}__${effectiveRule?.id || "DEFAULT"}`;
+    const rank = groupCounters[groupKey] || 0;
+    groupCounters[groupKey] = rank + 1;
+    rankByEmpId[emp.id] = rank;
+  }
+
+  return rankByEmpId;
+}
+
 function solveConstrainedWeeklyRestDows({
   employee,
   weekStartISO,
@@ -839,6 +1170,7 @@ function solveConstrainedWeeklyRestDows({
   existingManualEntriesByDate,
   preserveManualOverrides,
   priorEntriesByDate,
+  previousCycleState,
   employeeRotationRank,
   warnings,
 }) {
@@ -985,6 +1317,68 @@ function solveConstrainedWeeklyRestDows({
     }
   }
 
+  const canonicalCombos = buildCanonicalWeeklyCombos(baseRule);
+  const hasAnyPriorInWeek =
+    currentDow > 0 &&
+    weekDates.slice(0, currentDow).some((dt) => Boolean(priorEntriesByDate[dt]));
+
+  const computeDesiredCanonicalIdx = () => {
+    if (canonicalCombos.length === 0) return null;
+    const anchor = findPreviousWeeklyComboAnchor({
+      employee,
+      weekStartISO,
+      baseRule,
+      canonicalCombos,
+      priorEntriesByDate,
+      allocations,
+      ruleAssignments,
+      rulesById,
+      previousCycleState,
+    });
+    if (anchor) {
+      const weeksElapsed = Math.round(diffDaysISO(weekStartISO, anchor.weekStartISO) / 7);
+      return posMod(anchor.comboIdx + weeksElapsed, canonicalCombos.length);
+    }
+    const weekNumber = Math.floor(diffDaysISO(weekStartISO, "2026-01-04") / 7);
+    return posMod((employeeRotationRank || 0) + weekNumber, canonicalCombos.length);
+  };
+
+  if (currentDow > 0 && !hasAnyPriorInWeek && canonicalCombos.length > 0) {
+    const desiredIdx = computeDesiredCanonicalIdx();
+    const canonicalCombo = canonicalCombos[desiredIdx];
+    const expectedOpenDows = canonicalCombo
+      .filter(
+        (d) =>
+          d >= currentDow &&
+          ((dayKinds[d] === "OPEN" && openAllowedDows.includes(d)) || dayKinds[d] === "OPEN_FUTURE")
+      )
+      .sort((a, b) => a - b);
+
+    let streak = consecutiveWorkAtCurrentDate;
+    let ok = true;
+    const chosenSet = new Set(expectedOpenDows);
+    for (let d = currentDow; d < 7; d++) {
+      const kind = dayKinds[d];
+      if (
+        kind === "REST" ||
+        kind === "CLOSED_REST" ||
+        kind === "NEUTRAL_RESET" ||
+        chosenSet.has(d)
+      ) {
+        streak = 0;
+      } else if (kind !== "NEUTRAL_PRESERVE") {
+        streak += 1;
+        if (streak > maxConsec) {
+          ok = false;
+          break;
+        }
+      }
+    }
+    if (ok) {
+      return new Set(expectedOpenDows.filter((d) => openAllowedDows.includes(d)));
+    }
+  }
+
   const openFutureAllowedDows = [];
   for (let d = currentDow; d < 7; d++) {
     if (dayKinds[d] === "OPEN_FUTURE" && baseRule.allowedRestDows.includes(d)) {
@@ -1060,8 +1454,75 @@ function solveConstrainedWeeklyRestDows({
 
   const poolToPick = validWithRollover.length > 0 ? validWithRollover : validWithinWeek;
   if (poolToPick.length > 0) {
-    const weekNumber = Math.floor(diffDaysISO(weekStartISO, "2026-01-04") / 7);
-    const picked = poolToPick[posMod((employeeRotationRank || 0) + weekNumber, poolToPick.length)];
+    let desiredCanonicalIdx = null;
+    if (canonicalCombos.length > 0) {
+      const anchor = findPreviousWeeklyComboAnchor({
+        employee,
+        weekStartISO,
+        baseRule,
+        canonicalCombos,
+        priorEntriesByDate,
+        allocations,
+        ruleAssignments,
+        rulesById,
+        previousCycleState,
+      });
+      if (anchor) {
+        const weeksElapsed = Math.round(diffDaysISO(weekStartISO, anchor.weekStartISO) / 7);
+        desiredCanonicalIdx = posMod(anchor.comboIdx + weeksElapsed, canonicalCombos.length);
+      } else {
+        const weekNumber = Math.floor(diffDaysISO(weekStartISO, "2026-01-04") / 7);
+        desiredCanonicalIdx = posMod((employeeRotationRank || 0) + weekNumber, canonicalCombos.length);
+      }
+    }
+
+    let picked = null;
+    if (desiredCanonicalIdx !== null && canonicalCombos[desiredCanonicalIdx]) {
+      const canonicalCombo = canonicalCombos[desiredCanonicalIdx];
+      const expectedOpenDows = canonicalCombo
+        .filter(
+          (d) =>
+            d >= currentDow &&
+            (dayKinds[d] === "OPEN" || dayKinds[d] === "OPEN_FUTURE")
+        )
+        .sort((a, b) => a - b);
+      const expectedKey = expectedOpenDows.join(",");
+      picked =
+        poolToPick.find((c) => [...c].sort((a, b) => a - b).join(",") === expectedKey) || null;
+
+      if (!picked) {
+        const closedFixedDows = dayKinds
+          .map((kind, d) =>
+            kind === "CLOSED_REST" && baseRule.fixedRestDows.includes(d) ? d : -1
+          )
+          .filter((d) => d >= 0);
+        let bestDist = Infinity;
+        for (const candidate of poolToPick) {
+          const fullWeekDows = [
+            ...new Set([...existingRestDows, ...closedFixedDows, ...candidate]),
+          ].sort((a, b) => a - b);
+          const fullKey = fullWeekDows.join(",");
+          const cIdx = canonicalCombos.findIndex((cc) => cc.join(",") === fullKey);
+          if (cIdx >= 0) {
+            const dist = posMod(cIdx - desiredCanonicalIdx, canonicalCombos.length);
+            if (dist < bestDist) {
+              bestDist = dist;
+              picked = candidate;
+            }
+          }
+        }
+      }
+    }
+
+    if (!picked) {
+      const weekNumber = Math.floor(diffDaysISO(weekStartISO, "2026-01-04") / 7);
+      const fallbackIdx =
+        desiredCanonicalIdx !== null
+          ? posMod(desiredCanonicalIdx, poolToPick.length)
+          : posMod((employeeRotationRank || 0) + weekNumber, poolToPick.length);
+      picked = poolToPick[fallbackIdx];
+    }
+
     return new Set(picked.filter((d) => openAllowedDows.includes(d)));
   }
 
@@ -1101,6 +1562,16 @@ export function generateEmployeeScheduleForMonth({
   const dates = listDatesInYearMonth(yearMonth);
   const warnings = [];
 
+  const firstDayRule = dates[0]
+    ? getEffectiveRuleForDate({
+        employeeId: employee.id,
+        isoDate: dates[0],
+        allocations,
+        ruleAssignments,
+        rulesById,
+      })
+    : null;
+
   // Determina o estado inicial do ciclo na virada do mês anterior -> mês atual
   let state;
   if (previousMonthEntries && previousMonthEntries.length > 0) {
@@ -1109,6 +1580,10 @@ export function generateEmployeeScheduleForMonth({
       entriesUpToDate: previousMonthEntries,
       lastFlexRotationIndex: previousCycleState?.flexRotationIndex ?? employeeRotationRank,
       unavailabilityEvents,
+      allocations,
+      ruleAssignments,
+      rulesById,
+      previousCycleState,
     });
   } else if (previousCycleState) {
     state = { ...previousCycleState };
@@ -1132,10 +1607,12 @@ export function generateEmployeeScheduleForMonth({
       employeeName: employee.fullName,
       message: `Colaborador ${employee.fullName} não possui escala do mês anterior nem data-âncora de última folga configurada. Defina a data da última folga ou estado inicial antes de publicar.`,
     });
+    const firstRuleType = firstDayRule?.ruleType;
+    const usesConsecutiveStagger = !firstRuleType || firstRuleType === "5X1" || firstRuleType === "CUSTOM";
     state = {
       employeeId: employee.id,
       lastRestDate: null,
-      consecutiveWorkDays: employeeRotationRank % 5,
+      consecutiveWorkDays: usesConsecutiveStagger ? employeeRotationRank % 5 : 0,
       flexRotationIndex: employeeRotationRank,
       sundaysWorkedStreak: 0,
       lastLunchSlot: null,
@@ -1145,15 +1622,6 @@ export function generateEmployeeScheduleForMonth({
   let consecutiveWork = state.consecutiveWorkDays;
   let lastRestDate = state.lastRestDate;
   let flexWeekIndex = state.flexRotationIndex ?? employeeRotationRank;
-  const firstDayRule = dates[0]
-    ? getEffectiveRuleForDate({
-        employeeId: employee.id,
-        isoDate: dates[0],
-        allocations,
-        ruleAssignments,
-        rulesById,
-      })
-    : null;
   const targetRestInCycle = firstDayRule?.restDaysInCycle || 1;
   let restDaysRemainingInCycle =
     (state.consecutiveRestDays || 0) > 0 && (state.consecutiveRestDays || 0) < targetRestInCycle
@@ -1349,6 +1817,7 @@ export function generateEmployeeScheduleForMonth({
             existingManualEntriesByDate,
             preserveManualOverrides,
             priorEntriesByDate,
+            previousCycleState: state,
             employeeRotationRank,
             warnings,
           });
@@ -1443,6 +1912,10 @@ export function generateEmployeeScheduleForMonth({
     entriesUpToDate: [...(previousMonthEntries || []), ...generatedEntries],
     lastFlexRotationIndex: flexWeekIndex,
     unavailabilityEvents,
+    allocations,
+    ruleAssignments,
+    rulesById,
+    previousCycleState: state,
   });
 
   return {
@@ -1529,6 +2002,7 @@ export function projectNextMonthFirstRestDate({
   rulesById = {},
   unavailabilityEvents = [],
   marketCalendarByDate = {},
+  previousCycleState = null,
   employeeRotationRank = 0,
 }) {
   if (!employee || !nextYearMonth) return null;
@@ -1553,6 +2027,7 @@ export function projectNextMonthFirstRestDate({
     unavailabilityEvents,
     marketCalendarByDate,
     previousMonthEntries: empCur,
+    previousCycleState,
     employeeRotationRank,
     preserveManualOverrides: false,
   });
@@ -1670,6 +2145,8 @@ export function evaluateBilateralRestSwap({
   shiftsById = {},
   unavailabilityEvents = [],
   marketCalendarByDate = {},
+  rotationRankByEmpId = {},
+  cycleStatesByEmpId = {},
 }) {
   const checkTargetWork = validateManualCellEdit({
     employee: targetEmp,
@@ -1766,6 +2243,8 @@ export function evaluateBilateralRestSwap({
             rulesById,
             unavailabilityEvents,
             marketCalendarByDate,
+            previousCycleState: cycleStatesByEmpId[emp.id] || null,
+            employeeRotationRank: rotationRankByEmpId[emp.id] ?? 0,
           })
         );
       }
@@ -1796,6 +2275,7 @@ export function detectFutureScheduleImpact({
   rulesById,
   unavailabilityEvents = [],
   marketCalendarByDate = {},
+  previousCycleState = null,
   employeeRotationRank = 0,
 }) {
   const { entries: projectedEntries } = generateEmployeeScheduleForMonth({
@@ -1807,6 +2287,7 @@ export function detectFutureScheduleImpact({
     unavailabilityEvents,
     marketCalendarByDate,
     previousMonthEntries: updatedCurrentMonthEntries,
+    previousCycleState,
     employeeRotationRank,
     preserveManualOverrides: false,
   });
@@ -2250,6 +2731,7 @@ export function validateMonthlyScheduleChecklist({
   marketCalendarByDate = {},
   monthEntries = [],
   previousMonthEntries = [],
+  existingCycleStates = [],
 }) {
   const allConflicts = verifyScheduleConflicts({
     unitId,
@@ -2271,6 +2753,11 @@ export function validateMonthlyScheduleChecklist({
   const operationalWarnings = allConflicts.filter((c) => !c.blocking);
 
   // Consolida cycleStates ao final do mês para alimentar o próximo mês com continuidade exata
+  const existingCycleByEmp = Object.fromEntries(
+    (existingCycleStates || [])
+      .filter((cs) => !cs.yearMonth || cs.yearMonth === yearMonth)
+      .map((cs) => [cs.employeeId, cs])
+  );
   const computedCycleStates = [];
   employees.forEach((emp, idx) => {
     const empEntries = monthEntries.filter(
@@ -2280,11 +2767,17 @@ export function validateMonthlyScheduleChecklist({
       const prevEmpEntries = previousMonthEntries.filter(
         (e) => e.employeeId === emp.id && (!e.unitId || e.unitId === unitId)
       );
+      const existingState = existingCycleByEmp[emp.id] || null;
       const cs = computeCycleStateFromEntries({
         employee: emp,
         entriesUpToDate: [...prevEmpEntries, ...empEntries],
-        lastFlexRotationIndex: emp.anchorCycleOffset ?? idx,
+        lastFlexRotationIndex:
+          existingState?.flexRotationIndex ?? emp.anchorCycleOffset ?? idx,
         unavailabilityEvents,
+        allocations,
+        ruleAssignments,
+        rulesById,
+        previousCycleState: existingState,
       });
       computedCycleStates.push({
         ...cs,
