@@ -245,6 +245,79 @@ test("UI-01..03: Telas de autenticação corporativa e AppShell renderizam via V
       })
     );
     assert.ok(selfProfileHtml.includes("Meus Dados"));
+
+    // 6. Regressão RBAC V2: AdminAndAuditModule (Perfis e permissões + demais telas admin)
+    //    com ROLE_FORBIDDEN_PERMISSIONS em formato Set (produção) — previne TypeError .includes
+    const { default: AdminAndAuditModule } = await vite.ssrLoadModule(
+      "/src/modules/AdminAndAuditModule.jsx"
+    );
+    const {
+      PERMISSIONS_BY_ROLE,
+      ROLE_FORBIDDEN_PERMISSIONS,
+      isPermissionForbiddenForRole,
+    } = await vite.ssrLoadModule("/src/services/erpRepository.js");
+
+    assert.ok(ROLE_FORBIDDEN_PERMISSIONS.MASTER instanceof Set);
+    assert.equal(isPermissionForbiddenForRole("MASTER", "TOGGLE_SWAP_SUGGESTIONS"), true);
+    assert.equal(isPermissionForbiddenForRole("MANAGER", "EDIT_SCHEDULE"), true);
+    assert.equal(isPermissionForbiddenForRole("ADMIN", "EDIT_SCHEDULE"), true);
+
+    const masterPerms = PERMISSIONS_BY_ROLE.MASTER;
+    const masterUser = {
+      id: "m1",
+      email: "master@exemplo.invalid",
+      fullName: "Master Sintético",
+      role: "MASTER",
+      scopeType: "GLOBAL",
+      roleMigrationStatus: "CONFIRMED",
+      status: "ACTIVE",
+    };
+
+    const rolesHtml = renderToStaticMarkup(
+      createElement(AdminAndAuditModule, {
+        section: "admin_roles",
+        currentUser: masterUser,
+        permissions: masterPerms,
+        previewRole: null,
+        onChangePreviewRole: () => {},
+      })
+    );
+    assert.ok(rolesHtml.includes("Perfis e permissões"));
+    assert.ok(rolesHtml.includes("Autorizado"));
+    assert.ok(rolesHtml.includes("Restrito"));
+    assert.ok(rolesHtml.includes("HR_DIRECTOR"));
+    assert.ok(rolesHtml.includes("SECTOR_LEADER"));
+
+    const usersHtml = renderToStaticMarkup(
+      createElement(AdminAndAuditModule, {
+        section: "admin_users",
+        units: fictDb.units,
+        sectors: fictDb.sectors,
+        employees: fictDb.employees,
+        currentUser: masterUser,
+        permissions: masterPerms,
+      })
+    );
+    assert.ok(usersHtml.includes("Usuários e acessos"));
+
+    const settingsHtml = renderToStaticMarkup(
+      createElement(AdminAndAuditModule, {
+        section: "admin_settings",
+        currentUser: masterUser,
+        permissions: masterPerms,
+        settings: { maintenance_mode: { enabled: true, message: "Manutenção" } },
+      })
+    );
+    assert.ok(settingsHtml.includes("Modo de manutenção operacional"));
+
+    const backupHtml = renderToStaticMarkup(
+      createElement(AdminAndAuditModule, {
+        section: "admin_backup",
+        currentUser: masterUser,
+        permissions: masterPerms,
+      })
+    );
+    assert.ok(backupHtml.includes("Backup e recuperação"));
   } finally {
     await vite.close();
   }

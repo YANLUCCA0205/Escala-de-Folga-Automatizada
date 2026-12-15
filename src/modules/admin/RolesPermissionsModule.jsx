@@ -9,9 +9,9 @@ import { useState, useMemo } from "react";
 import {
   ROLE_HIERARCHY,
   ROLE_METADATA,
-  ROLE_FORBIDDEN_PERMISSIONS,
   PERMISSIONS_CATALOG,
   PERMISSIONS_BY_ROLE,
+  isPermissionForbiddenForRole,
   canSimulateRbacRole,
 } from "../../services/erpRepository.js";
 import {
@@ -227,7 +227,7 @@ function FragmentCategoryRows({ category, perms, showTechnicalCodes }) {
           </td>
           {ROLE_HIERARCHY.map((r) => {
             const allowed = (PERMISSIONS_BY_ROLE[r] || []).includes(p.code);
-            const forbidden = (ROLE_FORBIDDEN_PERMISSIONS[r] || []).includes(p.code);
+            const forbidden = isPermissionForbiddenForRole(r, p.code);
             return (
               <td key={r} style={{ textAlign: "center" }}>
                 {allowed ? (

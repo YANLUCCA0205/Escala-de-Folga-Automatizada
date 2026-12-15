@@ -9,6 +9,7 @@ import {
   LEGACY_ROLES,
   ROLE_METADATA,
   ROLE_FORBIDDEN_PERMISSIONS,
+  isPermissionForbiddenForRole,
   PERMISSIONS_CATALOG,
   PERMISSIONS_BY_ROLE,
   resolveDefaultScopeForRole,
@@ -1042,7 +1043,7 @@ export default function UsersAccessModule({
                     const isDefault = roleDefaultPerms.has(p.code);
                     const isExtra = extraPerms.includes(p.code);
                     const isDenied = deniedPerms.includes(p.code);
-                    const isForbidden = (ROLE_FORBIDDEN_PERMISSIONS[role] || []).includes(p.code);
+                    const isForbidden = isPermissionForbiddenForRole(role, p.code);
                     return (
                       <div
                         key={p.code}
