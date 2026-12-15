@@ -189,7 +189,7 @@ export default function BackupRecoveryModule({
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <PageHeader
         title="Backup e recuperação"
-        subtitle="Operações críticas isoladas, protegidas por MFA recente, confirmação formal e geração automática de ponto de retorno antes de qualquer restauração."
+        subtitle="Operações críticas isoladas e auditadas, com suporte a verificação MFA adicional quando habilitada em produção e geração automática de ponto de retorno antes de qualquer restauração."
         actions={
           <Button variant="secondary" icon="refresh" onClick={loadBackups} loading={loading}>
             Atualizar lista
@@ -338,8 +338,8 @@ export default function BackupRecoveryModule({
       >
         <form onSubmit={handleStepUpVerify} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <p style={{ margin: 0, fontSize: "var(--erp-text-sm)", color: "var(--erp-ink-secondary)" }}>
-            Exportações completas e restaurações exigem validação TOTP realizada nos últimos 10
-            minutos. Informe o código atual de 6 dígitos do autenticador:
+            Exportações completas e restaurações podem exigir validação TOTP (últimos 10
+            minutos) conforme política ativa em produção. Informe o código atual de 6 dígitos do autenticador:
           </p>
           {reauthError && <Alert tone="danger">{reauthError}</Alert>}
           <Field label="Código TOTP (6 dígitos)" required>

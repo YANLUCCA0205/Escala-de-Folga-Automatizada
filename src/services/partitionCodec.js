@@ -96,6 +96,7 @@ export function splitDatabaseIntoPartitions(db) {
     data: {
       workShifts: db.workShifts || [],
       scheduleRules: db.scheduleRules || [],
+      deletedRuleEntityIds: db.deletedRuleEntityIds || [],
     },
   });
 
@@ -131,6 +132,9 @@ export function splitDatabaseIntoPartitions(db) {
       data: {
         workPositions: unitPositions,
         unitSectors,
+        ...(db.deletedIdsByPartition?.[`${unitId}|positions`]?.length
+          ? { deletedIds: db.deletedIdsByPartition[`${unitId}|positions`] }
+          : {}),
       },
     });
 
@@ -150,6 +154,9 @@ export function splitDatabaseIntoPartitions(db) {
       data: {
         employees: unitEmployees,
         allocations: unitAllocations,
+        ...(db.deletedIdsByPartition?.[`${unitId}|employees`]?.length
+          ? { deletedIds: db.deletedIdsByPartition[`${unitId}|employees`] }
+          : {}),
       },
     });
 
@@ -164,6 +171,9 @@ export function splitDatabaseIntoPartitions(db) {
       period: "",
       data: {
         unavailabilityEvents: unitUnavailability,
+        ...(db.deletedIdsByPartition?.[`${unitId}|availability`]?.length
+          ? { deletedIds: db.deletedIdsByPartition[`${unitId}|availability`] }
+          : {}),
       },
     });
 
@@ -176,6 +186,9 @@ export function splitDatabaseIntoPartitions(db) {
       period: "",
       data: {
         marketCalendarDays: unitCalendar,
+        ...(db.deletedIdsByPartition?.[`${unitId}|calendar`]?.length
+          ? { deletedIds: db.deletedIdsByPartition[`${unitId}|calendar`] }
+          : {}),
       },
     });
 
@@ -189,6 +202,9 @@ export function splitDatabaseIntoPartitions(db) {
       period: "",
       data: {
         ruleAssignments: unitRuleAssignments,
+        ...(db.deletedIdsByPartition?.[`${unitId}|rule_assignments`]?.length
+          ? { deletedIds: db.deletedIdsByPartition[`${unitId}|rule_assignments`] }
+          : {}),
       },
     });
   }
@@ -309,6 +325,8 @@ export function assembleDatabaseFromPartitions(rows = []) {
     dailyEntriesByMonth: {},
     cycleStates: [],
     deletedEntityIds: [],
+    deletedRuleEntityIds: [],
+    deletedIdsByPartition: {},
     userProfiles: [],
     auditLogs: [],
   };
@@ -346,18 +364,34 @@ export function assembleDatabaseFromPartitions(rows = []) {
     } else if (row.scope === "GLOBAL" && row.kind === "rules") {
       db.workShifts = d.workShifts || [];
       db.scheduleRules = d.scheduleRules || [];
+      db.deletedRuleEntityIds = d.deletedRuleEntityIds || [];
     } else if (row.kind === "positions") {
       rawPositions.push(...(d.workPositions || []));
       rawUnitSectors.push(...(d.unitSectors || []));
+      if (Array.isArray(d.deletedIds) && d.deletedIds.length > 0) {
+        db.deletedIdsByPartition[`${row.scope}|positions`] = d.deletedIds;
+      }
     } else if (row.kind === "employees") {
       rawEmployees.push(...(d.employees || []));
       rawAllocations.push(...(d.allocations || []));
+      if (Array.isArray(d.deletedIds) && d.deletedIds.length > 0) {
+        db.deletedIdsByPartition[`${row.scope}|employees`] = d.deletedIds;
+      }
     } else if (row.kind === "availability") {
       rawUnavailability.push(...(d.unavailabilityEvents || []));
+      if (Array.isArray(d.deletedIds) && d.deletedIds.length > 0) {
+        db.deletedIdsByPartition[`${row.scope}|availability`] = d.deletedIds;
+      }
     } else if (row.kind === "calendar") {
       rawCalendar.push(...(d.marketCalendarDays || []));
+      if (Array.isArray(d.deletedIds) && d.deletedIds.length > 0) {
+        db.deletedIdsByPartition[`${row.scope}|calendar`] = d.deletedIds;
+      }
     } else if (row.kind === "rule_assignments") {
       rawRuleAssignments.push(...(d.ruleAssignments || []));
+      if (Array.isArray(d.deletedIds) && d.deletedIds.length > 0) {
+        db.deletedIdsByPartition[`${row.scope}|rule_assignments`] = d.deletedIds;
+      }
     } else if (row.kind === "schedule" && row.period) {
       if (d.monthlySchedule) rawMonthlySchedules.push(d.monthlySchedule);
       if (!db.dailyEntriesByMonth[row.period]) db.dailyEntriesByMonth[row.period] = [];

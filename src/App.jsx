@@ -20,6 +20,9 @@ import {
   assertPermission,
   assertUnitAccess,
   canSimulateRbacRole,
+  getAuthorizedUnitIdsForProfile,
+  hasPermission,
+  resolveUserScopeType,
 } from "./services/erpRepository.js";
 import {
   APP_ENV_LABEL,
@@ -61,6 +64,11 @@ const RulesShiftsAndCalendarModule = lazy(() =>
   import("./modules/RulesShiftsAndCalendarModule.jsx")
 );
 const AdminAndAuditModule = lazy(() => import("./modules/AdminAndAuditModule.jsx"));
+const SwapRequestsCenterModule = lazy(() => import("./modules/SwapRequestsCenterModule.jsx"));
+const MySwapRequestsModule = lazy(() => import("./modules/MySwapRequestsModule.jsx"));
+const EmployeeSelfProfileModule = lazy(() =>
+  import("./modules/EmployeeSelfProfileModule.jsx")
+);
 import { Spinner, Alert } from "./ui/index.jsx";
 
 export default function App() {
@@ -96,6 +104,10 @@ export default function App() {
   const [previewRole, setPreviewRole] = useState(null); // estritamente visual (exclusivo MASTER)
   const [syncStatus, setSyncStatus] = useState("idle");
   const [toastMsg, setToastMsg] = useState(null);
+  const [serverNotifications, setServerNotifications] = useState([]);
+  const [unreadNotifCount, setUnreadNotifCount] = useState(0);
+  const [pendingSwapCount, setPendingSwapCount] = useState(0);
+  const [pendingSwapsList, setPendingSwapsList] = useState([]);
 
   useEffect(() => {
     applyUniaoThemeVariables(themeId);
@@ -207,14 +219,51 @@ export default function App() {
 
   const activeProfile = authState.profile;
 
-  // Unidades estritamente permitidas ao operador autenticado (vazio = nenhuma loja!)
+  const refreshServerNotifications = useCallback(async () => {
+    if (!supabaseClient || authState.gate !== "authenticated" || !activeProfile) return;
+    try {
+      const notifRes = await ErpRepository.listNotifications(supabaseClient, 50);
+      setServerNotifications(notifRes.notifications || []);
+      setUnreadNotifCount(Number(notifRes.unreadCount || 0));
+      setPendingSwapCount(Number(notifRes.pendingSwapCount || 0));
+      if (hasPermission(activeProfile.permissions || [], "REVIEW_SCHEDULE_SWAPS")) {
+        const reqs = await ErpRepository.listSwapRequests(supabaseClient, {});
+        setPendingSwapsList(
+          (reqs || []).filter((r) => r.status === "PENDING" || r.status === "IN_REVIEW")
+        );
+      } else {
+        setPendingSwapsList([]);
+      }
+    } catch {
+      // Silencia erro de telemetria secundária
+    }
+  }, [supabaseClient, authState.gate, activeProfile]);
+
+  useEffect(() => {
+    if (authState.gate !== "authenticated" || !activeProfile) return;
+    Promise.resolve().then(() => {
+      refreshServerNotifications();
+    });
+    const timer = setInterval(refreshServerNotifications, 30000);
+    return () => clearInterval(timer);
+  }, [authState.gate, activeProfile, refreshServerNotifications]);
+
+  // Unidades estritamente permitidas ao operador autenticado (GLOBAL / UNIT / SECTOR / SELF)
   const availableUnits = useMemo(() => {
     if (!db?.units || !activeProfile) return [];
     const activeList = db.units.filter((u) => u.active !== false);
-    if (activeProfile.role === "MASTER") return activeList;
-    const allowedIds = Array.isArray(activeProfile.authorizedUnits)
-      ? activeProfile.authorizedUnits
-      : [];
+    const scopeType = resolveUserScopeType(activeProfile);
+    if (scopeType === "GLOBAL") return activeList;
+    if (scopeType === "SELF") {
+      const empId = activeProfile.linkedEmployeeId;
+      if (!empId) return [];
+      const emp = (db.employees || []).find((e) => e.id === empId);
+      const empUnitIds = new Set(
+        [emp?.homeUnitId, ...(emp?.authorizedUnitIds || [])].filter(Boolean)
+      );
+      return activeList.filter((u) => empUnitIds.has(u.id));
+    }
+    const allowedIds = getAuthorizedUnitIdsForProfile(activeProfile) || [];
     return activeList.filter((u) => allowedIds.includes(u.id));
   }, [db, activeProfile]);
 
@@ -233,9 +282,14 @@ export default function App() {
     return activeProfile.permissions || [];
   }, [activeProfile, previewRole]);
 
+  const swapSuggestionsEnabled = Boolean(settings?.allow_swap_suggestions?.enabled);
+
   const authorizedNavGroups = useMemo(
-    () => filterNavGroupsByPermissions(NAV_GROUPS, visualPermissions),
-    [visualPermissions]
+    () =>
+      filterNavGroupsByPermissions(NAV_GROUPS, visualPermissions, {
+        allowSwapSuggestions: swapSuggestionsEnabled,
+      }),
+    [visualPermissions, swapSuggestionsEnabled]
   );
 
   // Garante que o módulo ativo seja permitido pelas permissões visuais atuais
@@ -245,14 +299,29 @@ export default function App() {
     return authorizedNavGroups[0]?.items?.[0] || null;
   }, [activeNavId, authorizedNavGroups]);
 
-  // Notificações operacionais relevantes da unidade selecionada
+  // Notificações operacionais relevantes + notificações de solicitações de troca
   const notifications = useMemo(() => {
-    if (!db || !effectiveUnitId) return [];
     const list = [];
+    for (const sn of serverNotifications || []) {
+      list.push({
+        id: `srv_${sn.id}`,
+        serverNotificationId: sn.id,
+        isRead: Boolean(sn.isRead),
+        title: sn.title,
+        description: sn.body,
+        targetItemId: hasPermission(visualPermissions, "REVIEW_SCHEDULE_SWAPS")
+          ? "swap_center"
+          : hasPermission(visualPermissions, "SUGGEST_SCHEDULE_SWAP")
+            ? "my_swap_requests"
+            : null,
+      });
+    }
+    if (!db || !effectiveUnitId) return list;
     for (const ms of db.monthlySchedules || []) {
       if (ms.unitId === effectiveUnitId && ms.status === "IMPACTED_BY_PAST_CHANGE") {
         list.push({
           id: `imp_${ms.yearMonth}`,
+          isRead: false,
           title: `Projeção impactada em ${ms.yearMonth}`,
           description: ms.impactWarning || "Edições em competência anterior exigem revisão.",
           targetItemId: "schedules",
@@ -262,16 +331,27 @@ export default function App() {
     const vacantUrgent = (db.workPositions || []).filter(
       (p) => p.unitId === effectiveUnitId && p.status === "OPEN_AUTHORIZED"
     ).length;
-    if (vacantUrgent > 0) {
+    if (vacantUrgent > 0 && hasPermission(visualPermissions, "CREATE_POSITIONS")) {
       list.push({
         id: "open_pos",
+        isRead: false,
         title: `${vacantUrgent} posto(s) autorizado(s) em aberto`,
         description: "Consulte o quadro de postos e vagas da unidade ativa.",
         targetItemId: "positions",
       });
     }
     return list;
-  }, [db, effectiveUnitId]);
+  }, [db, effectiveUnitId, serverNotifications, visualPermissions]);
+
+  const notificationBadgeCount = useMemo(() => {
+    if (hasPermission(visualPermissions, "REVIEW_SCHEDULE_SWAPS")) {
+      return pendingSwapCount > 0 ? pendingSwapCount : unreadNotifCount;
+    }
+    if (hasPermission(visualPermissions, "SUGGEST_SCHEDULE_SWAP")) {
+      return unreadNotifCount;
+    }
+    return notifications.filter((n) => !n.isRead).length;
+  }, [visualPermissions, pendingSwapCount, unreadNotifCount, notifications]);
 
   // Mutação centralizada: valida no cliente (defesa em profundidade) e grava via RPC `erp_save_batch`
   const handleMutateDb = useCallback(
@@ -285,6 +365,8 @@ export default function App() {
       summary,
       beforeState = null,
       afterState = null,
+      atomicMode = null,
+      personalData = null,
       updater,
     }) => {
       if (!activeProfile) {
@@ -328,32 +410,76 @@ export default function App() {
           entityId &&
           (String(action || "").includes("EXCLUIR") || String(action || "").includes("REMOVER"))
         ) {
-          const tombstones = new Set(nextDb.deletedEntityIds || []);
-          tombstones.add(String(entityId));
-          nextDb.deletedEntityIds = Array.from(tombstones);
+          // INC-02: grava tombstones na partição de domínio correspondente (nunca em GLOBAL/structure para operações de unidade)
+          if (module === "ESTRUTURA_ORGANIZACIONAL") {
+            const tombstones = new Set(nextDb.deletedEntityIds || []);
+            tombstones.add(String(entityId));
+            nextDb.deletedEntityIds = Array.from(tombstones);
+          } else if (module === "MOTOR_DE_REGRAS") {
+            const ruleTombs = new Set(nextDb.deletedRuleEntityIds || []);
+            ruleTombs.add(String(entityId));
+            nextDb.deletedRuleEntityIds = Array.from(ruleTombs);
+          } else if (targetUnit) {
+            const kindMap = {
+              QUADRO_DE_VAGAS: "positions",
+              COLABORADORES: "employees",
+              DISPONIBILIDADE_FERIAS: "availability",
+              CALENDARIO_MERCADO: "calendar",
+            };
+            const partKind = kindMap[module];
+            if (partKind) {
+              const partKey = `${targetUnit}|${partKind}`;
+              if (!nextDb.deletedIdsByPartition) nextDb.deletedIdsByPartition = {};
+              const curTombs = new Set(nextDb.deletedIdsByPartition[partKey] || []);
+              curTombs.add(String(entityId));
+              nextDb.deletedIdsByPartition[partKey] = Array.from(curTombs);
+            }
+          }
         }
 
         setSyncStatus("saving");
         saveQueueRef.current = saveQueueRef.current
           .catch(() => {})
-          .then(() =>
-            ErpRepository.saveMutation({
+          .then(() => {
+            const auditPayload = {
+              module,
+              action,
+              entityType,
+              entityId,
+              unitId: targetUnit || null,
+              summary,
+              beforeState,
+              afterState,
+            };
+            if (atomicMode === "admit") {
+              return ErpRepository.admitEmployeeAtomic({
+                client: supabaseClient,
+                personalData,
+                prevPartitionsMap: partitionsRef.current,
+                nextDb,
+                revisionsByKey: revisionsRef.current,
+                auditPayload,
+              });
+            }
+            if (atomicMode === "delete" && entityId) {
+              return ErpRepository.deleteEmployeeAtomic({
+                client: supabaseClient,
+                employeeId: String(entityId),
+                unitId: targetUnit || "",
+                prevPartitionsMap: partitionsRef.current,
+                nextDb,
+                revisionsByKey: revisionsRef.current,
+                auditPayload,
+              });
+            }
+            return ErpRepository.saveMutation({
               client: supabaseClient,
               prevPartitionsMap: partitionsRef.current,
               nextDb,
               revisionsByKey: revisionsRef.current,
-              auditPayload: {
-                module,
-                action,
-                entityType,
-                entityId,
-                unitId: targetUnit || null,
-                summary,
-                beforeState,
-                afterState,
-              },
-            })
-          )
+              auditPayload,
+            });
+          })
           .then((saved) => {
             partitionsRef.current = saved.partitionsMap;
             revisionsRef.current = saved.revisionsByKey;
@@ -605,12 +731,12 @@ export default function App() {
   // ---------------------------------------------------------------------------
   const activeModuleKey = effectiveNavItem?.moduleKey || "schedules";
   const activeParams = effectiveNavItem?.params || {};
-  const canManageStructure =
-    activeProfile?.role === "MASTER" || visualPermissions.includes("MANAGE_STRUCTURE");
+  const canManageStructure = visualPermissions.includes("MANAGE_STRUCTURE");
   const isUnitIndependentModule =
     activeModuleKey.startsWith("admin_") ||
     activeModuleKey === "organization" ||
-    activeModuleKey === "rules_shifts";
+    activeModuleKey === "rules_shifts" ||
+    activeModuleKey === "swap_center";
   const isEmptyEnvironmentWithoutUnits = (db?.units || []).filter((u) => u.active !== false).length === 0;
 
   return (
@@ -627,6 +753,15 @@ export default function App() {
       onClearPreviewRole={() => setPreviewRole(null)}
       syncStatus={syncStatus}
       notifications={notifications}
+      notificationBadgeCount={notificationBadgeCount}
+      onMarkNotificationRead={async (notifId) => {
+        await ErpRepository.markNotificationRead(supabaseClient, notifId);
+        await refreshServerNotifications();
+      }}
+      onMarkAllNotificationsRead={async () => {
+        await ErpRepository.markNotificationRead(supabaseClient, null);
+        await refreshServerNotifications();
+      }}
       themeId={themeId}
       onChangeTheme={setThemeId}
       density={density}
@@ -747,12 +882,62 @@ export default function App() {
               selectedUnitId={effectiveUnitId}
               selectedYearMonth={selectedYearMonth}
               setSelectedYearMonth={setSelectedYearMonth}
+              currentUser={activeProfile}
               currentUserRole={previewRole || activeProfile.role}
               currentUserEmail={activeProfile.email}
+              permissions={visualPermissions}
+              isPreviewingRole={Boolean(previewRole)}
+              swapSuggestionsEnabled={swapSuggestionsEnabled}
+              pendingSwapRequests={pendingSwapsList}
+              supabaseClient={supabaseClient}
               syncStatus={syncStatus}
               onMutateDb={handleMutateDb}
+              onSwapRequestCreated={refreshServerNotifications}
               onNavigate={setActiveNavId}
               onNotify={showToast}
+            />
+          )}
+
+          {activeModuleKey === "swap_center" && (
+            <SwapRequestsCenterModule
+              db={db}
+              currentUser={activeProfile}
+              effectiveRole={previewRole || activeProfile.role}
+              permissions={visualPermissions}
+              settings={settings}
+              onSettingsUpdated={setSettings}
+              supabaseClient={supabaseClient}
+              onReloadDatabase={async () => {
+                await reloadAuthorizedDatabase();
+                await refreshServerNotifications();
+              }}
+              onRefreshNotifications={refreshServerNotifications}
+              onSelectUnitAndMonth={(unitId, ym) => {
+                if (unitId) setSelectedUnitId(unitId);
+                if (ym) setSelectedYearMonth(ym);
+                setActiveNavId("schedules");
+              }}
+              onNotify={showToast}
+            />
+          )}
+
+          {activeModuleKey === "my_swap_requests" && (
+            <MySwapRequestsModule
+              db={db}
+              currentUser={activeProfile}
+              swapSuggestionsEnabled={swapSuggestionsEnabled}
+              supabaseClient={supabaseClient}
+              onNavigate={setActiveNavId}
+              onNotify={showToast}
+            />
+          )}
+
+          {activeModuleKey === "my_profile_info" && (
+            <EmployeeSelfProfileModule
+              db={db}
+              currentUser={activeProfile}
+              selectedYearMonth={selectedYearMonth}
+              supabaseClient={supabaseClient}
             />
           )}
 
@@ -765,7 +950,10 @@ export default function App() {
               selectedYearMonth={selectedYearMonth}
               initialTab={activeParams.initialTab || "positions"}
               initialSection={activeParams.section || null}
+              currentUser={activeProfile}
+              permissions={visualPermissions}
               onMutateDb={handleMutateDb}
+              onNotify={showToast}
             />
           )}
 
@@ -792,14 +980,20 @@ export default function App() {
               db={db}
               selectedUnitId={effectiveUnitId}
               initialTab={activeParams.initialTab || "rules"}
+              currentUser={activeProfile}
+              permissions={visualPermissions}
               onMutateDb={handleMutateDb}
+              onNotify={showToast}
             />
           )}
 
           {activeModuleKey.startsWith("admin_") && (
             <AdminAndAuditModule
               section={activeModuleKey}
-              units={db.units || []}
+              units={availableUnits}
+              allUnits={db.units || []}
+              sectors={db.sectors || []}
+              employees={db.employees || []}
               currentUser={activeProfile}
               permissions={activeProfile.permissions || []}
               previewRole={previewRole}

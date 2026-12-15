@@ -16,7 +16,7 @@ import {
   resolveSectorName,
   resolveUnitName,
 } from "../domain/employeeDomain.js";
-import { ErpRepository, hasPermission } from "../services/erpRepository.js";
+import { hasPermission } from "../services/erpRepository.js";
 import {
   PageHeader,
   Tabs,
@@ -73,27 +73,47 @@ export default function EmployeesAndAvailabilityModule({
     if (currentUser?.permissions) return currentUser.permissions;
     return [
       "VIEW_BI",
-      "MANAGE_EMPLOYEES",
+      "VIEW_EMPLOYEES",
+      "MANAGE_EMPLOYEES_BASIC",
+      "MANAGE_EMPLOYEES_CONTRACT",
       "VIEW_EMPLOYEE_PII",
+      "EDIT_EMPLOYEE_PII",
       "TRANSFER_EMPLOYEES",
+      "ASSIGN_EMPLOYEE_RULES",
       "MANAGE_UNAVAILABILITY",
     ];
   }, [permissions, currentUser]);
 
   const isMasterUnrestricted = currentUser?.role === "MASTER" && !isPreviewingRole;
 
-  const canManageEmployees =
-    isMasterUnrestricted || hasPermission(effectivePerms, "MANAGE_EMPLOYEES");
+  const canManageBasic =
+    isMasterUnrestricted ||
+    hasPermission(effectivePerms, "MANAGE_EMPLOYEES_BASIC") ||
+    hasPermission(effectivePerms, "MANAGE_EMPLOYEES");
+  const canManageContract =
+    isMasterUnrestricted ||
+    hasPermission(effectivePerms, "MANAGE_EMPLOYEES_CONTRACT") ||
+    hasPermission(effectivePerms, "MANAGE_EMPLOYEES");
+  const canManageEmployees = canManageBasic || canManageContract;
   const canTransferEmployees =
     isMasterUnrestricted || hasPermission(effectivePerms, "TRANSFER_EMPLOYEES");
+  const canAssignRules =
+    isMasterUnrestricted ||
+    hasPermission(effectivePerms, "ASSIGN_EMPLOYEE_RULES") ||
+    hasPermission(effectivePerms, "MANAGE_RULES_SHIFTS");
+  const canCreatePositions =
+    isMasterUnrestricted || hasPermission(effectivePerms, "CREATE_POSITIONS");
   const canManageUnavailability =
     isMasterUnrestricted || hasPermission(effectivePerms, "MANAGE_UNAVAILABILITY");
   const canViewPii =
     isMasterUnrestricted || hasPermission(effectivePerms, "VIEW_EMPLOYEE_PII");
-  const canAdminDelete =
+  const canEditPii =
     isMasterUnrestricted ||
-    (currentUser?.role === "ADMIN" && canManageEmployees) ||
-    (!currentUser && canManageEmployees);
+    hasPermission(effectivePerms, "EDIT_EMPLOYEE_PII") ||
+    (!currentUser && hasPermission(effectivePerms, "VIEW_EMPLOYEE_PII"));
+  const canAdminDelete =
+    hasPermission(effectivePerms, "DELETE_EMPLOYEES") ||
+    (!currentUser && canManageContract);
 
   const authorizedUnitsList = useMemo(() => {
     if (Array.isArray(availableUnits) && availableUnits.length > 0) {
@@ -389,19 +409,15 @@ export default function EmployeesAndAvailabilityModule({
     const emp = empPendingDelete;
     if (!emp) return;
     try {
-      if (supabaseClient) {
-        await ErpRepository.deleteEmployeePersonalData(supabaseClient, {
-          employeeId: emp.id,
-          unitId: emp.homeUnitId || selectedUnitId,
-        });
-      }
+      const targetUnit = emp.homeUnitId || selectedUnitId;
       await onMutateDb({
-        permission: "MANAGE_EMPLOYEES",
+        permission: "DELETE_EMPLOYEES",
         module: "COLABORADORES",
         action: "EXCLUIR_COLABORADOR",
         entityType: "EMPLOYEE",
         entityId: emp.id,
-        unitId: emp.homeUnitId || selectedUnitId,
+        unitId: targetUnit,
+        atomicMode: supabaseClient ? "delete" : null,
         summary: `Exclusão administrativa de ${emp.fullName} (${emp.registrationCode}). Matrícula mantida sem reutilização.`,
         updater: (draft) => {
           const occupiedPosIds = new Set(
@@ -442,90 +458,127 @@ export default function EmployeesAndAvailabilityModule({
     }
   };
 
-  const handleSaveUnavailability = (e) => {
+  const handleSaveUnavailability = async (e) => {
     e.preventDefault();
-    if (!unavEmpId || !unavStart || !unavEnd || unavStart > unavEnd) return;
+    if (!canManageUnavailability || !unavEmpId || !unavStart || !unavEnd || unavStart > unavEnd) return;
     const emp = (db.employees || []).find((x) => x.id === unavEmpId);
 
-    onMutateDb({
-      permission: "MANAGE_UNAVAILABILITY",
-      module: "DISPONIBILIDADE_FERIAS",
-      action: editingUnavId ? "EDITAR_INDISPONIBILIDADE" : "REGISTRAR_INDISPONIBILIDADE",
-      entityType: "UNAVAILABILITY_EVENT",
-      entityId: editingUnavId || `${unavEmpId}_${unavStart}`,
-      unitId: emp?.homeUnitId || selectedUnitId,
-      summary: `${editingUnavId ? "Atualizado" : "Registrado"} evento ${UNAVAILABILITY_TYPE_LABELS[unavType] || unavType} para ${emp?.fullName} (${formatDateBR(unavStart)} até ${formatDateBR(unavEnd)}).`,
-      updater: (draft) => {
-        if (editingUnavId) {
-          const idx = draft.unavailabilityEvents.findIndex((x) => x.id === editingUnavId);
-          if (idx >= 0) {
-            draft.unavailabilityEvents[idx] = {
-              ...draft.unavailabilityEvents[idx],
+    try {
+      await onMutateDb({
+        permission: "MANAGE_UNAVAILABILITY",
+        module: "DISPONIBILIDADE_FERIAS",
+        action: editingUnavId ? "EDITAR_INDISPONIBILIDADE" : "REGISTRAR_INDISPONIBILIDADE",
+        entityType: "UNAVAILABILITY_EVENT",
+        entityId: editingUnavId || `${unavEmpId}_${unavStart}`,
+        unitId: emp?.homeUnitId || selectedUnitId,
+        summary: `${editingUnavId ? "Atualizado" : "Registrado"} evento ${UNAVAILABILITY_TYPE_LABELS[unavType] || unavType} para ${emp?.fullName} (${formatDateBR(unavStart)} até ${formatDateBR(unavEnd)}).`,
+        updater: (draft) => {
+          if (editingUnavId) {
+            const idx = draft.unavailabilityEvents.findIndex((x) => x.id === editingUnavId);
+            if (idx >= 0) {
+              draft.unavailabilityEvents[idx] = {
+                ...draft.unavailabilityEvents[idx],
+                employeeId: unavEmpId,
+                eventType: unavType,
+                startDate: unavStart,
+                endDate: unavEnd,
+                notes: unavNotes || "",
+              };
+            }
+          } else {
+            draft.unavailabilityEvents.push({
+              id: `UNAV_${unavEmpId}_${Date.now()}`,
               employeeId: unavEmpId,
               eventType: unavType,
               startDate: unavStart,
               endDate: unavEnd,
+              cycleBehavior: "RESET_ON_RETURN",
               notes: unavNotes || "",
-            };
+            });
           }
-        } else {
-          draft.unavailabilityEvents.push({
-            id: `UNAV_${unavEmpId}_${Date.now()}`,
-            employeeId: unavEmpId,
-            eventType: unavType,
-            startDate: unavStart,
-            endDate: unavEnd,
-            cycleBehavior: "RESET_ON_RETURN",
-            notes: unavNotes || "",
-          });
-        }
 
-        draft.employees.forEach((empItem) => {
-          if (unavType === "NOTICE_PERIOD" && empItem.id === unavEmpId) {
-            empItem.noticePeriodEndDate = unavEnd;
-            empItem.terminationDate = unavEnd;
-          }
-          empItem.employmentStatus = computeDynamicEmploymentStatus({
-            employee: empItem,
-            unavailabilityEvents: draft.unavailabilityEvents,
-            referenceDate: activeReferenceDate,
+          draft.employees.forEach((empItem) => {
+            if (unavType === "NOTICE_PERIOD" && empItem.id === unavEmpId) {
+              empItem.noticePeriodEndDate = unavEnd;
+              empItem.terminationDate = unavEnd;
+            }
+            empItem.employmentStatus = computeDynamicEmploymentStatus({
+              employee: empItem,
+              unavailabilityEvents: draft.unavailabilityEvents,
+              referenceDate: activeReferenceDate,
+            });
           });
-        });
-      },
-    });
+        },
+      });
 
-    setEditingUnavId(null);
-    setUnavNotes("");
+      setEditingUnavId(null);
+      setUnavNotes("");
+    } catch (err) {
+      onNotify?.(err?.message || "Erro ao salvar afastamento.", "err");
+    }
   };
 
-  const handleRemoveUnavailability = (evId) => {
+  const handleRemoveUnavailability = async (evId) => {
+    if (!canManageUnavailability) return;
     const targetEv = (db.unavailabilityEvents || []).find((x) => x.id === evId);
     const emp = (db.employees || []).find((x) => x.id === targetEv?.employeeId);
 
-    onMutateDb({
-      permission: "MANAGE_UNAVAILABILITY",
-      module: "DISPONIBILIDADE_FERIAS",
-      action: "EXCLUIR_INDISPONIBILIDADE",
-      entityType: "UNAVAILABILITY_EVENT",
-      entityId: evId,
-      unitId: emp?.homeUnitId || selectedUnitId,
-      summary: `Excluído evento de indisponibilidade de ${emp?.fullName || "colaborador"} e recalculado status funcional.`,
-      updater: (draft) => {
-        draft.unavailabilityEvents = draft.unavailabilityEvents.filter((x) => x.id !== evId);
-        draft.employees.forEach((empItem) => {
-          if (targetEv?.eventType === "NOTICE_PERIOD" && empItem.id === targetEv.employeeId) {
-            empItem.noticePeriodEndDate = null;
-            empItem.terminationDate = null;
-          }
-          empItem.employmentStatus = computeDynamicEmploymentStatus({
-            employee: empItem,
-            unavailabilityEvents: draft.unavailabilityEvents,
-            referenceDate: activeReferenceDate,
+    try {
+      await onMutateDb({
+        permission: "MANAGE_UNAVAILABILITY",
+        module: "DISPONIBILIDADE_FERIAS",
+        action: "EXCLUIR_INDISPONIBILIDADE",
+        entityType: "UNAVAILABILITY_EVENT",
+        entityId: evId,
+        unitId: emp?.homeUnitId || selectedUnitId,
+        summary: `Excluído evento de indisponibilidade de ${emp?.fullName || "colaborador"} e recalculado status funcional.`,
+        updater: (draft) => {
+          draft.unavailabilityEvents = draft.unavailabilityEvents.filter((x) => x.id !== evId);
+          draft.employees.forEach((empItem) => {
+            if (targetEv?.eventType === "NOTICE_PERIOD" && empItem.id === targetEv.employeeId) {
+              empItem.noticePeriodEndDate = null;
+              empItem.terminationDate = null;
+            }
+            empItem.employmentStatus = computeDynamicEmploymentStatus({
+              employee: empItem,
+              unavailabilityEvents: draft.unavailabilityEvents,
+              referenceDate: activeReferenceDate,
+            });
           });
-        });
-      },
-    });
+        },
+      });
+    } catch (err) {
+      onNotify?.(err?.message || "Erro ao excluir afastamento.", "err");
+    }
   };
+
+  const unitScopedEmployeesForAvailability = useMemo(() => {
+    const targetUnit = selectedUnitId || authorizedUnitsList[0]?.id || "";
+    const rateioIdsForSelected = new Set(
+      (db.workPositions || [])
+        .filter(
+          (p) =>
+            p.isSharedRateio &&
+            p.status !== "DEACTIVATED" &&
+            (!Array.isArray(p.authorizedUnitIds) ||
+              p.authorizedUnitIds.length === 0 ||
+              p.authorizedUnitIds.includes(targetUnit))
+        )
+        .flatMap((p) =>
+          (db.allocations || [])
+            .filter((a) => a.workPositionId === p.id && !a.endDate)
+            .map((a) => a.employeeId)
+        )
+    );
+    return (db.employees || [])
+      .filter((e) => !targetUnit || e.homeUnitId === targetUnit || rateioIdsForSelected.has(e.id))
+      .sort((a, b) => String(a.fullName || "").localeCompare(String(b.fullName || ""), "pt-BR"));
+  }, [db.employees, db.workPositions, db.allocations, selectedUnitId, authorizedUnitsList]);
+
+  const unitScopedUnavailabilityEvents = useMemo(() => {
+    const allowedEmpIds = new Set(unitScopedEmployeesForAvailability.map((e) => e.id));
+    return (db.unavailabilityEvents || []).filter((ev) => allowedEmpIds.has(ev.employeeId));
+  }, [db.unavailabilityEvents, unitScopedEmployeesForAvailability]);
 
   // Subview dedicada: Cadastro Progressivo
   if (subTab === "employees" && viewMode === "create") {
@@ -534,6 +587,8 @@ export default function EmployeesAndAvailabilityModule({
         db={db}
         selectedUnitId={selectedUnitId}
         availableUnits={authorizedUnitsList}
+        canEditPii={canEditPii}
+        canCreatePositions={canCreatePositions}
         supabaseClient={supabaseClient}
         onMutateDb={onMutateDb}
         onCancel={() => setViewMode("list")}
@@ -552,10 +607,14 @@ export default function EmployeesAndAvailabilityModule({
         employee={detailEmployee}
         activeReferenceDate={activeReferenceDate}
         availableUnits={authorizedUnitsList}
-        canManageEmployees={canManageEmployees}
+        canManageEmployees={canManageBasic}
+        canManageContract={canManageContract}
         canTransferEmployees={canTransferEmployees}
+        canAssignRules={canAssignRules}
+        canCreatePositions={canCreatePositions}
         canManageUnavailability={canManageUnavailability}
         canViewPii={canViewPii}
+        canEditPii={canEditPii}
         canAdminDelete={canAdminDelete}
         supabaseClient={supabaseClient}
         onMutateDb={onMutateDb}
@@ -799,7 +858,7 @@ export default function EmployeesAndAvailabilityModule({
                 title="Nenhum colaborador encontrado"
                 description="Ajuste os filtros de busca ou cadastre um novo colaborador para esta unidade."
                 action={
-                  canManageEmployees && (
+                  canManageContract && (
                     <Button variant="primary" icon="plus" onClick={() => setViewMode("create")}>
                       Cadastrar colaborador
                     </Button>
@@ -1004,10 +1063,10 @@ export default function EmployeesAndAvailabilityModule({
                     {(id) => (
                       <Select
                         id={id}
-                        value={unavEmpId}
+                        value={unitScopedEmployeesForAvailability.some((e) => e.id === unavEmpId) ? unavEmpId : unitScopedEmployeesForAvailability[0]?.id || ""}
                         onChange={(e) => setUnavEmpId(e.target.value)}
                       >
-                        {(db.employees || []).map((e) => (
+                        {unitScopedEmployeesForAvailability.map((e) => (
                           <option key={e.id} value={e.id}>
                             {e.fullName} ({e.registrationCode})
                           </option>
@@ -1088,11 +1147,11 @@ export default function EmployeesAndAvailabilityModule({
           )}
 
           <div className="erp-table-wrap">
-            {(db.unavailabilityEvents || []).length === 0 ? (
+            {unitScopedUnavailabilityEvents.length === 0 ? (
               <EmptyState
                 icon="calendarClock"
-                title="Nenhum evento registrado"
-                description="Não há férias, licenças ou afastamentos programados no momento."
+                title="Nenhum evento registrado nesta unidade"
+                description="Não há férias, licenças ou afastamentos programados para a unidade selecionada."
               />
             ) : (
               <table className="erp-table">
@@ -1106,7 +1165,7 @@ export default function EmployeesAndAvailabilityModule({
                   </tr>
                 </thead>
                 <tbody>
-                  {(db.unavailabilityEvents || []).map((ev) => {
+                  {unitScopedUnavailabilityEvents.map((ev) => {
                     const emp = (db.employees || []).find((x) => x.id === ev.employeeId);
                     return (
                       <tr key={ev.id}>

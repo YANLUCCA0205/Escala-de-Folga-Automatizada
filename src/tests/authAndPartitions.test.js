@@ -47,7 +47,8 @@ function makeFakeJwt(payload) {
 test("SEC-01: Política de senhas impõe >= 8 caracteres, classes, bloqueio de dados pessoais e senhas comuns", () => {
   const ctx = { email: "marcos.silva@exemplo.invalid", fullName: "Marcos Silva" };
 
-  assert.equal(evaluatePassword("Curta@123", ctx).valid, false, "< 8 caracteres");
+  assert.equal(evaluatePassword("Curta@123", ctx).valid, false, "< 12 caracteres");
+  assert.equal(evaluatePassword("Abc123!@xyZ", ctx).valid, false, "11 caracteres (< 12)");
   assert.equal(evaluatePassword("uniao@2026!!", ctx).valid, false, "sem maiúscula + lista comum");
   assert.equal(evaluatePassword("Uniao@2026!!", ctx).valid, false, "variação institucional óbvia");
   assert.equal(evaluatePassword("Senh@1234567", ctx).valid, false, "leet de senha comum");
@@ -81,34 +82,51 @@ test("SEC-02: Cadastro público e fallback local de senha estão permanentemente
   );
 });
 
-test("SEC-03: Hierarquia RBAC aplica menor privilégio e impede escalonamento ou acesso default a todas as lojas", () => {
-  assert.deepEqual(ROLE_HIERARCHY, ["MASTER", "ADMIN", "MANAGER", "OPERATOR", "VIEWER"]);
+test("SEC-03: Matriz RBAC V2 aplica menor privilégio, escopos e restrições não escaláveis", () => {
+  assert.deepEqual(ROLE_HIERARCHY, [
+    "MASTER",
+    "HR_DIRECTOR",
+    "HR",
+    "DP",
+    "DP_ASSISTANT",
+    "MANAGER",
+    "SECTOR_LEADER",
+    "EMPLOYEE",
+  ]);
 
-  // ADMIN não detém governança de contas, backups ou configurações críticas
+  // Nenhum perfil fora de MASTER detém governança técnica de contas, backups ou configurações do sistema
   for (const gov of ["MANAGE_USERS", "MANAGE_ACCESS", "MANAGE_BACKUP", "MANAGE_SYSTEM_SETTINGS"]) {
     assert.ok(PERMISSIONS_BY_ROLE.MASTER.includes(gov));
-    assert.ok(!PERMISSIONS_BY_ROLE.ADMIN.includes(gov));
-    assert.throws(() => assertPermission("ADMIN", gov), /Acesso negado/);
+    for (const nonMaster of ["HR_DIRECTOR", "HR", "DP", "DP_ASSISTANT", "MANAGER", "SECTOR_LEADER", "EMPLOYEE"]) {
+      assert.ok(!PERMISSIONS_BY_ROLE[nonMaster].includes(gov));
+      assert.throws(() => assertPermission(nonMaster, gov), /Acesso negado/);
+    }
   }
 
-  // Elevação individual de permissão de governança em perfil não-MASTER é ignorada
-  const effOp = computeEffectivePermissions("OPERATOR", ["MANAGE_USERS", "MANAGE_MARKET_CALENDAR"], ["EDIT_SCHEDULE"]);
-  assert.ok(!effOp.includes("MANAGE_USERS"), "governança nunca é concedida a OPERATOR");
-  assert.ok(effOp.includes("MANAGE_MARKET_CALENDAR"));
-  assert.ok(!effOp.includes("EDIT_SCHEDULE"));
+  // Restrições obrigatórias por perfil nunca podem ser contornadas por extraPermissions
+  const effDp = computeEffectivePermissions("DP", ["EDIT_SCHEDULE", "MANAGE_USERS", "PUBLISH_REOPEN_SCHEDULE"], []);
+  assert.ok(!effDp.includes("EDIT_SCHEDULE"), "DP nunca edita escalas mesmo via override");
+  assert.ok(!effDp.includes("MANAGE_USERS"), "governança nunca é concedida a DP");
+  assert.ok(!effDp.includes("PUBLISH_REOPEN_SCHEDULE"), "publicação nunca é concedida a DP");
 
-  // Isolamento por unidade vale também para ADMIN; lista vazia NUNCA libera todas as unidades
+  // MASTER respeita deniedPermissions e exclusividade do toggle de sugestões da Diretoria de RH
+  const effMaster = computeEffectivePermissions("MASTER", ["TOGGLE_SWAP_SUGGESTIONS"], ["EXPORT_SCHEDULE"]);
+  assert.ok(!effMaster.includes("TOGGLE_SWAP_SUGGESTIONS"), "toggle de sugestões é exclusivo da Diretoria de RH");
+  assert.ok(!effMaster.includes("EXPORT_SCHEDULE"), "deniedPermissions individual também restringe MASTER");
+
+  // Isolamento por unidade vale para perfis unitários; lista vazia NUNCA libera unidade em escopo UNIT
   assert.throws(
-    () => assertUnitAccess({ email: "adm@x.invalid", role: "ADMIN", authorizedUnits: ["LOJA_03"] }, "LOJA_01"),
+    () => assertUnitAccess({ email: "mgr@x.invalid", role: "MANAGER", scopeType: "UNIT", authorizedUnits: ["LOJA_03"] }, "LOJA_01"),
     /Acesso negado à unidade/
   );
   assert.throws(
-    () => assertUnitAccess({ email: "op@x.invalid", role: "OPERATOR", authorizedUnits: [] }, "LOJA_03"),
+    () => assertUnitAccess({ email: "mgr2@x.invalid", role: "MANAGER", scopeType: "UNIT", authorizedUnits: [] }, "LOJA_03"),
     /Acesso negado à unidade/
   );
   assert.equal(assertUnitAccess({ email: "m@x.invalid", role: "MASTER", authorizedUnits: [] }, "LOJA_01"), true);
 
   // Pré-visualização de perfil restrita a MASTER
+  assert.equal(canSimulateRbacRole({ role: "HR_DIRECTOR" }), false);
   assert.equal(canSimulateRbacRole({ role: "ADMIN" }), false);
   assert.equal(canSimulateRbacRole({ role: "MASTER" }), true);
 
@@ -357,9 +375,9 @@ test("SEC-06: Edge Function admin-users exige MASTER em aal2 e provisiona convit
     bearerToken: makeFakeJwt({ sub: "actor-uuid", aal: "aal2" }),
     body: {
       action: "invite",
-      email: "op@x.invalid",
-      fullName: "Operador Fictício",
-      role: "OPERATOR",
+      email: "mgr@x.invalid",
+      fullName: "Gerente Fictício",
+      role: "MANAGER",
       authorizedUnits: ["LOJA_03"],
       deliveryMode: "temp_password",
     },

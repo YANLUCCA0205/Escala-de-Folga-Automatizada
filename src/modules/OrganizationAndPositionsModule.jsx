@@ -8,6 +8,7 @@ import {
   createSequentialPositions,
   STATUS_VAGA_META,
 } from "../domain/scheduleEngine.js";
+import { hasPermission } from "../services/erpRepository.js";
 import { createUniaoModuleUi } from "../theme/uniaoTheme.js";
 import { Tabs, PageHeader, Alert } from "../ui/index.jsx";
 
@@ -18,8 +19,18 @@ export default function OrganizationAndPositionsModule({
   selectedYearMonth,
   initialTab = "positions",
   initialSection = null,
+  currentUser = null,
+  permissions = null,
   onMutateDb,
+  onNotify = null,
 }) {
+  const effectivePerms = Array.isArray(permissions)
+    ? permissions
+    : currentUser?.permissions || null;
+  const canManageStructure =
+    effectivePerms === null ? true : hasPermission(effectivePerms, "MANAGE_STRUCTURE");
+  const canManagePositions =
+    effectivePerms === null ? true : hasPermission(effectivePerms, "CREATE_POSITIONS");
   const activeReferenceDate = selectedYearMonth
     ? `${selectedYearMonth}-01`
     : new Date().toISOString().slice(0, 10);
@@ -47,14 +58,11 @@ export default function OrganizationAndPositionsModule({
 
   const units = db.units || [];
   const sectors = db.sectors || [];
-  const unitSectors = db.unitSectors || [];
   const functionalCategories = db.functionalCategories || [];
   const roles = db.roles || [];
   const workShifts = db.workShifts || [];
   const scheduleRules = db.scheduleRules || [];
   const workPositions = db.workPositions || [];
-  const allocations = db.allocations || [];
-  const employees = db.employees || [];
 
   // Cadastro / Edição de Unidades (Lojas)
   const [editingUnitId, setEditingUnitId] = useState(null);
@@ -138,14 +146,16 @@ export default function OrganizationAndPositionsModule({
 
   // Sincronização dinâmica dos seletores quando os registros do banco forem carregados ou alterados
   useEffect(() => {
-    if (!editingRoleId) {
-      if (!categoriesById[newRoleCatId]) {
-        setNewRoleCatId(functionalCategories[0]?.id || "");
+    Promise.resolve().then(() => {
+      if (!editingRoleId) {
+        if (!categoriesById[newRoleCatId]) {
+          setNewRoleCatId(functionalCategories[0]?.id || "");
+        }
+        if (!sectorsById[newRoleSecId]) {
+          setNewRoleSecId(sectors[0]?.id || "");
+        }
       }
-      if (!sectorsById[newRoleSecId]) {
-        setNewRoleSecId(sectors[0]?.id || "");
-      }
-    }
+    });
   }, [
     editingRoleId,
     categoriesById,
@@ -157,9 +167,11 @@ export default function OrganizationAndPositionsModule({
   ]);
 
   useEffect(() => {
-    if (!sectorsById[genSectorId]) {
-      setGenSectorId(sectors[0]?.id || "");
-    }
+    Promise.resolve().then(() => {
+      if (!sectorsById[genSectorId]) {
+        setGenSectorId(sectors[0]?.id || "");
+      }
+    });
   }, [sectorsById, genSectorId, sectors]);
 
   const filteredGenRoles = useMemo(
@@ -168,25 +180,31 @@ export default function OrganizationAndPositionsModule({
   );
 
   useEffect(() => {
-    if (!filteredGenRoles.some((r) => r.id === genRoleId)) {
-      setGenRoleId(filteredGenRoles[0]?.id || "");
-    }
+    Promise.resolve().then(() => {
+      if (!filteredGenRoles.some((r) => r.id === genRoleId)) {
+        setGenRoleId(filteredGenRoles[0]?.id || "");
+      }
+    });
   }, [filteredGenRoles, genRoleId]);
 
   useEffect(() => {
-    if (!shiftsById[genShiftId]) {
-      setGenShiftId(
-        workShifts.find((s) => s.active !== false)?.id || workShifts[0]?.id || ""
-      );
-    }
+    Promise.resolve().then(() => {
+      if (!shiftsById[genShiftId]) {
+        setGenShiftId(
+          workShifts.find((s) => s.active !== false)?.id || workShifts[0]?.id || ""
+        );
+      }
+    });
   }, [shiftsById, genShiftId, workShifts]);
 
   useEffect(() => {
-    if (!rulesById[genRuleId]) {
-      setGenRuleId(
-        scheduleRules.find((r) => r.active !== false)?.id || scheduleRules[0]?.id || ""
-      );
-    }
+    Promise.resolve().then(() => {
+      if (!rulesById[genRuleId]) {
+        setGenRuleId(
+          scheduleRules.find((r) => r.active !== false)?.id || scheduleRules[0]?.id || ""
+        );
+      }
+    });
   }, [rulesById, genRuleId, scheduleRules]);
 
   const rolesWithInvalidRefs = useMemo(
@@ -248,71 +266,94 @@ export default function OrganizationAndPositionsModule({
   ]);
 
   // Salvar Dados da Empresa
-  const handleSaveCompany = (e) => {
+  const handleSaveCompany = async (e) => {
     e.preventDefault();
-    if (!compLegalName.trim()) return;
-    onMutateDb({
-      permission: "MANAGE_STRUCTURE",
-      module: "ESTRUTURA_ORGANIZACIONAL",
-      action: "ATUALIZAR_CADASTRO_EMPRESA",
-      entityType: "COMPANY",
-      entityId: company.id,
-      summary: `Atualizado cadastro corporativo da empresa: Razão Social "${compLegalName.trim()}", Nome Fantasia "${compTradeName.trim()}", CNPJ "${compCnpj.trim()}".`,
-      updater: (draft) => {
-        if (!draft.companies || draft.companies.length === 0) {
-          draft.companies = [
-            {
-              id: "comp_default",
-              legalName: compLegalName.trim(),
-              tradeName: compTradeName.trim(),
-              cnpj: compCnpj.trim(),
-              active: true,
-            },
-          ];
-        } else {
-          draft.companies[0].legalName = compLegalName.trim();
-          draft.companies[0].tradeName = compTradeName.trim();
-          draft.companies[0].cnpj = compCnpj.trim();
-        }
-      },
-    });
+    if (!canManageStructure || !compLegalName.trim()) return;
+    try {
+      await onMutateDb({
+        permission: "MANAGE_STRUCTURE",
+        module: "ESTRUTURA_ORGANIZACIONAL",
+        action: "ATUALIZAR_CADASTRO_EMPRESA",
+        entityType: "COMPANY",
+        entityId: company.id,
+        summary: `Atualizado cadastro corporativo da empresa: Razão Social "${compLegalName.trim()}", Nome Fantasia "${compTradeName.trim()}", CNPJ "${compCnpj.trim()}".`,
+        updater: (draft) => {
+          if (!draft.companies || draft.companies.length === 0) {
+            draft.companies = [
+              {
+                id: "comp_default",
+                legalName: compLegalName.trim(),
+                tradeName: compTradeName.trim(),
+                cnpj: compCnpj.trim(),
+                active: true,
+              },
+            ];
+          } else {
+            draft.companies[0].legalName = compLegalName.trim();
+            draft.companies[0].tradeName = compTradeName.trim();
+            draft.companies[0].cnpj = compCnpj.trim();
+          }
+        },
+      });
+    } catch (err) {
+      onNotify?.(err?.message || "Não foi possível salvar os dados da empresa.", "err");
+    }
   };
 
   // Criar ou Editar Unidade (Loja)
-  const handleSaveUnit = (e) => {
+  const handleSaveUnit = async (e) => {
     e.preventDefault();
-    if (!unitCode.trim() || !unitName.trim()) return;
+    if (!canManageStructure || !unitCode.trim() || !unitName.trim()) return;
     const cleanCode = unitCode.trim().toUpperCase();
     const cleanName = unitName.trim().toUpperCase();
     const createdUnitId = editingUnitId
       ? null
       : `UNIT_${cleanCode}_${Date.now().toString().slice(-3)}`;
 
-    onMutateDb({
-      permission: "MANAGE_STRUCTURE",
-      module: "ESTRUTURA_ORGANIZACIONAL",
-      action: editingUnitId ? "EDITAR_UNIDADE" : "CRIAR_UNIDADE",
-      entityType: "UNIT",
-      entityId: editingUnitId || createdUnitId,
-      summary: `${editingUnitId ? "Atualizada" : "Criada"} unidade operacional "${cleanName}" (${cleanCode}).`,
-      updater: (draft) => {
-        if (!Array.isArray(draft.units)) draft.units = [];
-        if (!Array.isArray(draft.companies) || draft.companies.length === 0) {
-          draft.companies = [
-            {
-              id: "comp_default",
-              legalName: compLegalName.trim() || "União Supermercados",
-              tradeName: compTradeName.trim() || "União Supermercados",
-              cnpj: compCnpj.trim() || "",
-              active: true,
-            },
-          ];
-        }
-        if (editingUnitId) {
-          const idx = draft.units.findIndex((u) => u.id === editingUnitId);
-          if (idx >= 0) {
-            draft.units[idx] = {
-              ...draft.units[idx],
+    try {
+      await onMutateDb({
+        permission: "MANAGE_STRUCTURE",
+        module: "ESTRUTURA_ORGANIZACIONAL",
+        action: editingUnitId ? "EDITAR_UNIDADE" : "CRIAR_UNIDADE",
+        entityType: "UNIT",
+        entityId: editingUnitId || createdUnitId,
+        summary: `${editingUnitId ? "Atualizada" : "Criada"} unidade operacional "${cleanName}" (${cleanCode}).`,
+        updater: (draft) => {
+          if (!Array.isArray(draft.units)) draft.units = [];
+          if (!Array.isArray(draft.companies) || draft.companies.length === 0) {
+            draft.companies = [
+              {
+                id: "comp_default",
+                legalName: compLegalName.trim() || "União Supermercados",
+                tradeName: compTradeName.trim() || "União Supermercados",
+                cnpj: compCnpj.trim() || "",
+                active: true,
+              },
+            ];
+          }
+          if (editingUnitId) {
+            const idx = draft.units.findIndex((u) => u.id === editingUnitId);
+            if (idx >= 0) {
+              draft.units[idx] = {
+                ...draft.units[idx],
+                code: cleanCode,
+                name: cleanName,
+                legalName: unitLegalName.trim(),
+                cnpj: unitCnpj.trim(),
+                establishmentType: unitEstablishmentType || "FILIAL",
+                zipCode: unitZipCode.trim(),
+                street: unitStreet.trim(),
+                number: unitNumber.trim(),
+                complement: unitComplement.trim(),
+                neighborhood: unitNeighborhood.trim(),
+                city: unitCity.trim(),
+                state: unitState.trim().toUpperCase(),
+              };
+            }
+          } else {
+            draft.units.push({
+              id: createdUnitId,
+              companyId: draft.companies[0]?.id || "comp_default",
               code: cleanCode,
               name: cleanName,
               legalName: unitLegalName.trim(),
@@ -325,118 +366,108 @@ export default function OrganizationAndPositionsModule({
               neighborhood: unitNeighborhood.trim(),
               city: unitCity.trim(),
               state: unitState.trim().toUpperCase(),
-            };
+              active: true,
+            });
           }
-        } else {
-          draft.units.push({
-            id: createdUnitId,
-            companyId: draft.companies[0]?.id || "comp_default",
-            code: cleanCode,
-            name: cleanName,
-            legalName: unitLegalName.trim(),
-            cnpj: unitCnpj.trim(),
-            establishmentType: unitEstablishmentType || "FILIAL",
-            zipCode: unitZipCode.trim(),
-            street: unitStreet.trim(),
-            number: unitNumber.trim(),
-            complement: unitComplement.trim(),
-            neighborhood: unitNeighborhood.trim(),
-            city: unitCity.trim(),
-            state: unitState.trim().toUpperCase(),
-            active: true,
-          });
-        }
-      },
-    });
-    if (createdUnitId && setSelectedUnitId) {
-      setSelectedUnitId(createdUnitId);
+        },
+      });
+      if (createdUnitId && setSelectedUnitId) {
+        setSelectedUnitId(createdUnitId);
+      }
+      setEditingUnitId(null);
+      setUnitCode("");
+      setUnitName("");
+      setUnitLegalName("");
+      setUnitCnpj("");
+      setUnitEstablishmentType("FILIAL");
+      setUnitZipCode("");
+      setUnitStreet("");
+      setUnitNumber("");
+      setUnitComplement("");
+      setUnitNeighborhood("");
+      setUnitCity("");
+      setUnitState("");
+    } catch (err) {
+      onNotify?.(err?.message || "Não foi possível salvar a unidade.", "err");
     }
-    setEditingUnitId(null);
-    setUnitCode("");
-    setUnitName("");
-    setUnitLegalName("");
-    setUnitCnpj("");
-    setUnitEstablishmentType("FILIAL");
-    setUnitZipCode("");
-    setUnitStreet("");
-    setUnitNumber("");
-    setUnitComplement("");
-    setUnitNeighborhood("");
-    setUnitCity("");
-    setUnitState("");
   };
 
   // Criar ou Editar Setor
-  const handleSaveSector = (e) => {
+  const handleSaveSector = async (e) => {
     e.preventDefault();
-    if (!newSectorName.trim() || !newSectorCode.trim()) return;
+    if (!canManageStructure || !newSectorName.trim() || !newSectorCode.trim()) return;
     const minWeekday = Number(newSectorMinCov) || 0;
     const minSun = Number(newSectorSunCov) || 0;
 
-    onMutateDb({
-      permission: "MANAGE_STRUCTURE",
-      module: "ESTRUTURA_ORGANIZACIONAL",
-      action: editingSectorId ? "EDITAR_SETOR" : "CRIAR_SETOR",
-      entityType: "SECTOR",
-      entityId: editingSectorId || newSectorCode.trim().toUpperCase(),
-      summary: `${editingSectorId ? "Atualizado" : "Criado"} setor "${newSectorName.trim().toUpperCase()}" (Mín. Dia Útil: ${minWeekday}, Mín. Dom: ${minSun}).`,
-      updater: (draft) => {
-        if (editingSectorId) {
-          const sec = draft.sectors.find((s) => s.id === editingSectorId);
-          if (sec) {
-            sec.name = newSectorName.trim().toUpperCase();
-            sec.code = newSectorCode.trim().toUpperCase();
-            sec.minDailyCoverage = minWeekday;
-          }
-          let us = selectedUnitId
-            ? draft.unitSectors.find(
-                (u) => u.unitId === selectedUnitId && u.sectorId === editingSectorId
-              )
-            : null;
-          if (us) {
-            us.minDailyCoverage = minWeekday;
-            us.minSundayCoverage = minSun;
-          } else if (selectedUnitId) {
-            draft.unitSectors.push({
-              id: `us_${selectedUnitId}_${editingSectorId}`,
-              unitId: selectedUnitId,
-              sectorId: editingSectorId,
+    try {
+      await onMutateDb({
+        permission: "MANAGE_STRUCTURE",
+        module: "ESTRUTURA_ORGANIZACIONAL",
+        action: editingSectorId ? "EDITAR_SETOR" : "CRIAR_SETOR",
+        entityType: "SECTOR",
+        entityId: editingSectorId || newSectorCode.trim().toUpperCase(),
+        summary: `${editingSectorId ? "Atualizado" : "Criado"} setor "${newSectorName.trim().toUpperCase()}" (Mín. Dia Útil: ${minWeekday}, Mín. Dom: ${minSun}).`,
+        updater: (draft) => {
+          if (editingSectorId) {
+            const sec = draft.sectors.find((s) => s.id === editingSectorId);
+            if (sec) {
+              sec.name = newSectorName.trim().toUpperCase();
+              sec.code = newSectorCode.trim().toUpperCase();
+              sec.minDailyCoverage = minWeekday;
+            }
+            let us = selectedUnitId
+              ? draft.unitSectors.find(
+                  (u) => u.unitId === selectedUnitId && u.sectorId === editingSectorId
+                )
+              : null;
+            if (us) {
+              us.minDailyCoverage = minWeekday;
+              us.minSundayCoverage = minSun;
+            } else if (selectedUnitId) {
+              draft.unitSectors.push({
+                id: `us_${selectedUnitId}_${editingSectorId}`,
+                unitId: selectedUnitId,
+                sectorId: editingSectorId,
+                minDailyCoverage: minWeekday,
+                minSundayCoverage: minSun,
+                active: true,
+              });
+            }
+          } else {
+            const secObj = {
+              id: `SEC_${newSectorCode.trim().toUpperCase()}_${Date.now()}`,
+              code: newSectorCode.trim().toUpperCase(),
+              name: newSectorName.trim().toUpperCase(),
+              displayOrder: draft.sectors.length + 1,
               minDailyCoverage: minWeekday,
-              minSundayCoverage: minSun,
               active: true,
-            });
+            };
+            draft.sectors.push(secObj);
+            if (selectedUnitId) {
+              draft.unitSectors.push({
+                id: `us_${selectedUnitId}_${secObj.id}`,
+                unitId: selectedUnitId,
+                sectorId: secObj.id,
+                minDailyCoverage: minWeekday,
+                minSundayCoverage: minSun,
+                active: true,
+              });
+            }
           }
-        } else {
-          const secObj = {
-            id: `SEC_${newSectorCode.trim().toUpperCase()}_${Date.now()}`,
-            code: newSectorCode.trim().toUpperCase(),
-            name: newSectorName.trim().toUpperCase(),
-            displayOrder: draft.sectors.length + 1,
-            minDailyCoverage: minWeekday,
-            active: true,
-          };
-          draft.sectors.push(secObj);
-          if (selectedUnitId) {
-            draft.unitSectors.push({
-              id: `us_${selectedUnitId}_${secObj.id}`,
-              unitId: selectedUnitId,
-              sectorId: secObj.id,
-              minDailyCoverage: minWeekday,
-              minSundayCoverage: minSun,
-              active: true,
-            });
-          }
-        }
-      },
-    });
-    setEditingSectorId(null);
-    setNewSectorName("");
-    setNewSectorCode("");
+        },
+      });
+      setEditingSectorId(null);
+      setNewSectorName("");
+      setNewSectorCode("");
+    } catch (err) {
+      onNotify?.(err?.message || "Não foi possível salvar o setor.", "err");
+    }
   };
 
   // Criar ou Editar Categoria Funcional
-  const handleSaveCategory = (e) => {
+  const handleSaveCategory = async (e) => {
     e.preventDefault();
+    if (!canManageStructure) return;
     const cleanCode = newCatCode.trim().toUpperCase();
     const cleanName = newCatName.trim();
     if (!cleanCode || !cleanName) {
@@ -460,45 +491,52 @@ export default function OrganizationAndPositionsModule({
 
     const createdCatId = editingCatId ? null : `CAT_${cleanCode}_${Date.now()}`;
 
-    onMutateDb({
-      permission: "MANAGE_STRUCTURE",
-      module: "ESTRUTURA_ORGANIZACIONAL",
-      action: editingCatId ? "EDITAR_CATEGORIA_FUNCIONAL" : "CRIAR_CATEGORIA_FUNCIONAL",
-      entityType: "FUNCTIONAL_CATEGORY",
-      entityId: editingCatId || createdCatId,
-      summary: `${editingCatId ? "Atualizada" : "Cadastrada"} categoria funcional "${cleanName}" (${cleanCode}).`,
-      updater: (draft) => {
-        if (!Array.isArray(draft.functionalCategories)) draft.functionalCategories = [];
-        if (editingCatId) {
-          const cat = draft.functionalCategories.find((c) => c.id === editingCatId);
-          if (cat) {
-            cat.code = cleanCode;
-            cat.name = cleanName;
+    try {
+      await onMutateDb({
+        permission: "MANAGE_STRUCTURE",
+        module: "ESTRUTURA_ORGANIZACIONAL",
+        action: editingCatId ? "EDITAR_CATEGORIA_FUNCIONAL" : "CRIAR_CATEGORIA_FUNCIONAL",
+        entityType: "FUNCTIONAL_CATEGORY",
+        entityId: editingCatId || createdCatId,
+        summary: `${editingCatId ? "Atualizada" : "Cadastrada"} categoria funcional "${cleanName}" (${cleanCode}).`,
+        updater: (draft) => {
+          if (!Array.isArray(draft.functionalCategories)) draft.functionalCategories = [];
+          if (editingCatId) {
+            const cat = draft.functionalCategories.find((c) => c.id === editingCatId);
+            if (cat) {
+              cat.code = cleanCode;
+              cat.name = cleanName;
+            }
+          } else {
+            draft.functionalCategories.push({
+              id: createdCatId,
+              code: cleanCode,
+              name: cleanName,
+              hierarchyLevel: draft.functionalCategories.length + 1,
+              active: true,
+            });
           }
-        } else {
-          draft.functionalCategories.push({
-            id: createdCatId,
-            code: cleanCode,
-            name: cleanName,
-            hierarchyLevel: draft.functionalCategories.length + 1,
-            active: true,
-          });
-        }
-      },
-    });
+        },
+      });
 
-    setCatFeedback({
-      tone: "success",
-      text: `Categoria "${cleanName}" (${cleanCode}) ${editingCatId ? "atualizada" : "cadastrada"} com sucesso.`,
-    });
-    setEditingCatId(null);
-    setNewCatCode("");
-    setNewCatName("");
+      setCatFeedback({
+        tone: "success",
+        text: `Categoria "${cleanName}" (${cleanCode}) ${editingCatId ? "atualizada" : "cadastrada"} com sucesso.`,
+      });
+      setEditingCatId(null);
+      setNewCatCode("");
+      setNewCatName("");
+    } catch (err) {
+      setCatFeedback({
+        tone: "danger",
+        text: err?.message || "Erro ao gravar categoria funcional.",
+      });
+    }
   };
 
   // Excluir Categoria Funcional (bloqueada quando houver funções vinculadas)
-  const handleDeleteCategory = (cat) => {
-    if (!cat) return;
+  const handleDeleteCategory = async (cat) => {
+    if (!cat || !canManageStructure) return;
     const linkedRoles = roles.filter((r) => r.categoryId === cat.id);
     if (linkedRoles.length > 0) {
       setCatFeedback({
@@ -508,34 +546,42 @@ export default function OrganizationAndPositionsModule({
       return;
     }
 
-    onMutateDb({
-      permission: "MANAGE_STRUCTURE",
-      module: "ESTRUTURA_ORGANIZACIONAL",
-      action: "EXCLUIR_CATEGORIA_FUNCIONAL",
-      entityType: "FUNCTIONAL_CATEGORY",
-      entityId: cat.id,
-      summary: `Excluída categoria funcional "${cat.name}" (${cat.code}).`,
-      updater: (draft) => {
-        draft.functionalCategories = (draft.functionalCategories || []).filter(
-          (c) => c.id !== cat.id
-        );
-      },
-    });
+    try {
+      await onMutateDb({
+        permission: "MANAGE_STRUCTURE",
+        module: "ESTRUTURA_ORGANIZACIONAL",
+        action: "EXCLUIR_CATEGORIA_FUNCIONAL",
+        entityType: "FUNCTIONAL_CATEGORY",
+        entityId: cat.id,
+        summary: `Excluída categoria funcional "${cat.name}" (${cat.code}).`,
+        updater: (draft) => {
+          draft.functionalCategories = (draft.functionalCategories || []).filter(
+            (c) => c.id !== cat.id
+          );
+        },
+      });
 
-    setCatFeedback({
-      tone: "success",
-      text: `Categoria "${cat.name}" excluída.`,
-    });
-    if (editingCatId === cat.id) {
-      setEditingCatId(null);
-      setNewCatCode("");
-      setNewCatName("");
+      setCatFeedback({
+        tone: "success",
+        text: `Categoria "${cat.name}" excluída.`,
+      });
+      if (editingCatId === cat.id) {
+        setEditingCatId(null);
+        setNewCatCode("");
+        setNewCatName("");
+      }
+    } catch (err) {
+      setCatFeedback({
+        tone: "danger",
+        text: err?.message || "Não foi possível excluir a categoria.",
+      });
     }
   };
 
   // Criar ou Editar Função (Role)
-  const handleSaveRole = (e) => {
+  const handleSaveRole = async (e) => {
     e.preventDefault();
+    if (!canManageStructure) return;
     const cleanCode = newRoleCode.trim().toUpperCase();
     const cleanName = newRoleName.trim().toUpperCase();
     if (!cleanName || !cleanCode) {
@@ -563,51 +609,59 @@ export default function OrganizationAndPositionsModule({
     const costVal = newRoleCost ? Number(newRoleCost) : null;
     const createdRoleId = editingRoleId ? null : `R_${cleanCode}_${Date.now()}`;
 
-    onMutateDb({
-      permission: "MANAGE_STRUCTURE",
-      module: "ESTRUTURA_ORGANIZACIONAL",
-      action: editingRoleId ? "EDITAR_FUNCAO" : "CRIAR_FUNCAO",
-      entityType: "ROLE",
-      entityId: editingRoleId || createdRoleId,
-      summary: `${editingRoleId ? "Atualizada" : "Cadastrada"} função "${cleanName}" (${cleanCode}).`,
-      updater: (draft) => {
-        if (!Array.isArray(draft.roles)) draft.roles = [];
-        if (editingRoleId) {
-          const r = draft.roles.find((x) => x.id === editingRoleId);
-          if (r) {
-            r.name = cleanName;
-            r.code = cleanCode;
-            r.categoryId = newRoleCatId;
-            r.defaultSectorId = newRoleSecId;
-            r.projectedMonthlyCost = costVal;
+    try {
+      await onMutateDb({
+        permission: "MANAGE_STRUCTURE",
+        module: "ESTRUTURA_ORGANIZACIONAL",
+        action: editingRoleId ? "EDITAR_FUNCAO" : "CRIAR_FUNCAO",
+        entityType: "ROLE",
+        entityId: editingRoleId || createdRoleId,
+        summary: `${editingRoleId ? "Atualizada" : "Cadastrada"} função "${cleanName}" (${cleanCode}).`,
+        updater: (draft) => {
+          if (!Array.isArray(draft.roles)) draft.roles = [];
+          if (editingRoleId) {
+            const r = draft.roles.find((x) => x.id === editingRoleId);
+            if (r) {
+              r.name = cleanName;
+              r.code = cleanCode;
+              r.categoryId = newRoleCatId;
+              r.defaultSectorId = newRoleSecId;
+              r.projectedMonthlyCost = costVal;
+            }
+          } else {
+            draft.roles.push({
+              id: createdRoleId,
+              categoryId: newRoleCatId,
+              defaultSectorId: newRoleSecId,
+              code: cleanCode,
+              name: cleanName,
+              hierarchyRank: 20,
+              projectedMonthlyCost: costVal,
+              active: true,
+            });
           }
-        } else {
-          draft.roles.push({
-            id: createdRoleId,
-            categoryId: newRoleCatId,
-            defaultSectorId: newRoleSecId,
-            code: cleanCode,
-            name: cleanName,
-            hierarchyRank: 20,
-            projectedMonthlyCost: costVal,
-            active: true,
-          });
-        }
-      },
-    });
-    setRoleFeedback({
-      tone: "success",
-      text: `Função "${cleanName}" (${cleanCode}) ${editingRoleId ? "atualizada" : "cadastrada"} com sucesso.`,
-    });
-    setEditingRoleId(null);
-    setNewRoleName("");
-    setNewRoleCode("");
-    setNewRoleCost("");
+        },
+      });
+      setRoleFeedback({
+        tone: "success",
+        text: `Função "${cleanName}" (${cleanCode}) ${editingRoleId ? "atualizada" : "cadastrada"} com sucesso.`,
+      });
+      setEditingRoleId(null);
+      setNewRoleName("");
+      setNewRoleCode("");
+      setNewRoleCost("");
+    } catch (err) {
+      setRoleFeedback({
+        tone: "danger",
+        text: err?.message || "Erro ao gravar função.",
+      });
+    }
   };
 
   // Geração automática de N postos numerados
-  const handleCreateBatchPositions = (e) => {
+  const handleCreateBatchPositions = async (e) => {
     e.preventDefault();
+    if (!canManagePositions) return;
     if (!selectedUnitId || !unitsById[selectedUnitId]) {
       setBatchFeedback({
         tone: "danger",
@@ -682,29 +736,36 @@ export default function OrganizationAndPositionsModule({
       estimatedMonthlyCost: costVal,
     });
 
-    onMutateDb({
-      permission: "CREATE_POSITIONS",
-      module: "QUADRO_DE_VAGAS",
-      action: "GERAR_POSTOS_SEQUENCIAIS",
-      entityType: "WORK_POSITION",
-      entityId: newPositions.map((p) => p.code).join(","),
-      unitId: selectedUnitId,
-      summary: `Criados automaticamente ${newPositions.length} posto(s) para a função ${role.name} (${newPositions[0].title} até ${newPositions[newPositions.length - 1].title}) na unidade ${selectedUnitLabel}.`,
-      updater: (draft) => {
-        if (!Array.isArray(draft.workPositions)) draft.workPositions = [];
-        draft.workPositions.push(...newPositions);
-      },
-    });
-    setBatchFeedback({
-      tone: "success",
-      text: `${newPositions.length} posto(s) de "${role.name}" gerado(s) com sucesso em ${selectedUnitLabel}.`,
-    });
+    try {
+      await onMutateDb({
+        permission: "CREATE_POSITIONS",
+        module: "QUADRO_DE_VAGAS",
+        action: "GERAR_POSTOS_SEQUENCIAIS",
+        entityType: "WORK_POSITION",
+        entityId: newPositions.map((p) => p.code).join(","),
+        unitId: selectedUnitId,
+        summary: `Criados automaticamente ${newPositions.length} posto(s) para a função ${role.name} (${newPositions[0].title} até ${newPositions[newPositions.length - 1].title}) na unidade ${selectedUnitLabel}.`,
+        updater: (draft) => {
+          if (!Array.isArray(draft.workPositions)) draft.workPositions = [];
+          draft.workPositions.push(...newPositions);
+        },
+      });
+      setBatchFeedback({
+        tone: "success",
+        text: `${newPositions.length} posto(s) de "${role.name}" gerado(s) com sucesso em ${selectedUnitLabel}.`,
+      });
+    } catch (err) {
+      setBatchFeedback({
+        tone: "danger",
+        text: err?.message || "Erro ao gerar postos.",
+      });
+    }
   };
 
   // Salvar Edição Completa de um Posto de Trabalho (Seção 16)
-  const handleSaveEditedPosition = (e) => {
+  const handleSaveEditedPosition = async (e) => {
     e.preventDefault();
-    if (!editingPos) return;
+    if (!canManagePositions || !editingPos) return;
     const editedRole = rolesById[editingPos.roleId];
     if (!editedRole || editedRole.defaultSectorId !== editingPos.sectorId) {
       setBatchFeedback({
@@ -714,149 +775,173 @@ export default function OrganizationAndPositionsModule({
       return;
     }
 
-    onMutateDb({
-      permission: "CREATE_POSITIONS",
-      module: "QUADRO_DE_VAGAS",
-      action: "EDITAR_POSTO_TRABALHO",
-      entityType: "WORK_POSITION",
-      entityId: editingPos.id,
-      summary: `Atualizado posto [${editingPos.code}] "${editingPos.title}" (Setor: ${sectorsById[editingPos.sectorId]?.name}, Status: ${editingPos.status}).`,
-      updater: (draft) => {
-        const idx = draft.workPositions.findIndex((p) => p.id === editingPos.id);
-        if (idx >= 0) {
-          draft.workPositions[idx] = {
-            ...draft.workPositions[idx],
-            ...editingPos,
-            estimatedMonthlyCost:
-              editingPos.estimatedMonthlyCost === "" || editingPos.estimatedMonthlyCost === null
-                ? null
-                : Number(editingPos.estimatedMonthlyCost),
-          };
-        }
-      },
-    });
-    setEditingPos(null);
+    try {
+      await onMutateDb({
+        permission: "CREATE_POSITIONS",
+        module: "QUADRO_DE_VAGAS",
+        action: "EDITAR_POSTO_TRABALHO",
+        entityType: "WORK_POSITION",
+        entityId: editingPos.id,
+        unitId: editingPos.unitId || selectedUnitId,
+        summary: `Atualizado posto [${editingPos.code}] "${editingPos.title}" (Setor: ${sectorsById[editingPos.sectorId]?.name}, Status: ${editingPos.status}).`,
+        updater: (draft) => {
+          const idx = draft.workPositions.findIndex((p) => p.id === editingPos.id);
+          if (idx >= 0) {
+            draft.workPositions[idx] = {
+              ...draft.workPositions[idx],
+              ...editingPos,
+              estimatedMonthlyCost:
+                editingPos.estimatedMonthlyCost === "" || editingPos.estimatedMonthlyCost === null
+                  ? null
+                  : Number(editingPos.estimatedMonthlyCost),
+            };
+          }
+        },
+      });
+      setEditingPos(null);
+    } catch (err) {
+      setBatchFeedback({
+        tone: "danger",
+        text: err?.message || "Erro ao salvar posto.",
+      });
+    }
   };
 
   // Excluir Unidade (Loja)
-  const handleDeleteUnit = (unit) => {
-    if (!unit || (db.units || []).length <= 1) return;
+  const handleDeleteUnit = async (unit) => {
+    if (!canManageStructure || !unit || (db.units || []).length <= 1) return;
     const nextActiveUnit = (db.units || []).find((u) => u.id !== unit.id);
 
-    onMutateDb({
-      permission: "MANAGE_STRUCTURE",
-      module: "ESTRUTURA_ORGANIZACIONAL",
-      action: "EXCLUIR_UNIDADE",
-      entityType: "UNIT",
-      entityId: unit.id,
-      unitId: unit.id,
-      summary: `Excluída unidade operacional "${unit.name}" (${unit.code}) e seus vínculos locais.`,
-      updater: (draft) => {
-        draft.units = (draft.units || []).filter((u) => u.id !== unit.id);
-        draft.unitSectors = (draft.unitSectors || []).filter((us) => us.unitId !== unit.id);
-        draft.workPositions = (draft.workPositions || []).filter((p) => p.unitId !== unit.id);
-        draft.allocations = (draft.allocations || []).filter((a) => a.unitId !== unit.id);
-        draft.marketCalendarDays = (draft.marketCalendarDays || []).filter(
-          (c) => c.unitId !== unit.id
-        );
-        draft.monthlySchedules = (draft.monthlySchedules || []).filter(
-          (ms) => ms.unitId !== unit.id
-        );
-      },
-    });
+    try {
+      await onMutateDb({
+        permission: "MANAGE_STRUCTURE",
+        module: "ESTRUTURA_ORGANIZACIONAL",
+        action: "EXCLUIR_UNIDADE",
+        entityType: "UNIT",
+        entityId: unit.id,
+        unitId: unit.id,
+        summary: `Excluída unidade operacional "${unit.name}" (${unit.code}) e seus vínculos locais.`,
+        updater: (draft) => {
+          draft.units = (draft.units || []).filter((u) => u.id !== unit.id);
+          draft.unitSectors = (draft.unitSectors || []).filter((us) => us.unitId !== unit.id);
+          draft.workPositions = (draft.workPositions || []).filter((p) => p.unitId !== unit.id);
+          draft.allocations = (draft.allocations || []).filter((a) => a.unitId !== unit.id);
+          draft.marketCalendarDays = (draft.marketCalendarDays || []).filter(
+            (c) => c.unitId !== unit.id
+          );
+          draft.monthlySchedules = (draft.monthlySchedules || []).filter(
+            (ms) => ms.unitId !== unit.id
+          );
+        },
+      });
 
-    if (selectedUnitId === unit.id && nextActiveUnit && setSelectedUnitId) {
-      setSelectedUnitId(nextActiveUnit.id);
-    }
-    if (editingUnitId === unit.id) {
-      setEditingUnitId(null);
-      setUnitCode("");
-      setUnitName("");
+      if (selectedUnitId === unit.id && nextActiveUnit && setSelectedUnitId) {
+        setSelectedUnitId(nextActiveUnit.id);
+      }
+      if (editingUnitId === unit.id) {
+        setEditingUnitId(null);
+        setUnitCode("");
+        setUnitName("");
+      }
+    } catch (err) {
+      onNotify?.(err?.message || "Não foi possível excluir a unidade.", "err");
     }
   };
 
   // Excluir Setor Operacional
-  const handleDeleteSector = (sec) => {
-    if (!sec) return;
-    onMutateDb({
-      permission: "MANAGE_STRUCTURE",
-      module: "ESTRUTURA_ORGANIZACIONAL",
-      action: "EXCLUIR_SETOR",
-      entityType: "SECTOR",
-      entityId: sec.id,
-      summary: `Excluído setor operacional "${sec.name}" (${sec.code}).`,
-      updater: (draft) => {
-        const posIdsInSec = new Set(
-          (draft.workPositions || []).filter((p) => p.sectorId === sec.id).map((p) => p.id)
-        );
-        draft.sectors = (draft.sectors || []).filter((s) => s.id !== sec.id);
-        draft.unitSectors = (draft.unitSectors || []).filter((us) => us.sectorId !== sec.id);
-        draft.workPositions = (draft.workPositions || []).filter((p) => p.sectorId !== sec.id);
-        draft.allocations = (draft.allocations || []).filter(
-          (a) => a.sectorId !== sec.id && !posIdsInSec.has(a.workPositionId)
-        );
-      },
-    });
-    if (editingSectorId === sec.id) {
-      setEditingSectorId(null);
-      setNewSectorCode("");
-      setNewSectorName("");
+  const handleDeleteSector = async (sec) => {
+    if (!canManageStructure || !sec) return;
+    try {
+      await onMutateDb({
+        permission: "MANAGE_STRUCTURE",
+        module: "ESTRUTURA_ORGANIZACIONAL",
+        action: "EXCLUIR_SETOR",
+        entityType: "SECTOR",
+        entityId: sec.id,
+        summary: `Excluído setor operacional "${sec.name}" (${sec.code}).`,
+        updater: (draft) => {
+          const posIdsInSec = new Set(
+            (draft.workPositions || []).filter((p) => p.sectorId === sec.id).map((p) => p.id)
+          );
+          draft.sectors = (draft.sectors || []).filter((s) => s.id !== sec.id);
+          draft.unitSectors = (draft.unitSectors || []).filter((us) => us.sectorId !== sec.id);
+          draft.workPositions = (draft.workPositions || []).filter((p) => p.sectorId !== sec.id);
+          draft.allocations = (draft.allocations || []).filter(
+            (a) => a.sectorId !== sec.id && !posIdsInSec.has(a.workPositionId)
+          );
+        },
+      });
+      if (editingSectorId === sec.id) {
+        setEditingSectorId(null);
+        setNewSectorCode("");
+        setNewSectorName("");
+      }
+    } catch (err) {
+      onNotify?.(err?.message || "Não foi possível excluir o setor.", "err");
     }
   };
 
   // Excluir Função / Cargo
-  const handleDeleteRole = (role) => {
-    if (!role) return;
-    onMutateDb({
-      permission: "MANAGE_STRUCTURE",
-      module: "ESTRUTURA_ORGANIZACIONAL",
-      action: "EXCLUIR_FUNCAO",
-      entityType: "ROLE",
-      entityId: role.id,
-      summary: `Excluída função/cargo "${role.name}" (${role.code}).`,
-      updater: (draft) => {
-        const posIdsInRole = new Set(
-          (draft.workPositions || []).filter((p) => p.roleId === role.id).map((p) => p.id)
-        );
-        draft.roles = (draft.roles || []).filter((r) => r.id !== role.id);
-        draft.workPositions = (draft.workPositions || []).filter((p) => p.roleId !== role.id);
-        draft.allocations = (draft.allocations || []).filter(
-          (a) => a.roleId !== role.id && !posIdsInRole.has(a.workPositionId)
-        );
-      },
-    });
-    if (editingRoleId === role.id) {
-      setEditingRoleId(null);
-      setNewRoleCode("");
-      setNewRoleName("");
+  const handleDeleteRole = async (role) => {
+    if (!canManageStructure || !role) return;
+    try {
+      await onMutateDb({
+        permission: "MANAGE_STRUCTURE",
+        module: "ESTRUTURA_ORGANIZACIONAL",
+        action: "EXCLUIR_FUNCAO",
+        entityType: "ROLE",
+        entityId: role.id,
+        summary: `Excluída função/cargo "${role.name}" (${role.code}).`,
+        updater: (draft) => {
+          const posIdsInRole = new Set(
+            (draft.workPositions || []).filter((p) => p.roleId === role.id).map((p) => p.id)
+          );
+          draft.roles = (draft.roles || []).filter((r) => r.id !== role.id);
+          draft.workPositions = (draft.workPositions || []).filter((p) => p.roleId !== role.id);
+          draft.allocations = (draft.allocations || []).filter(
+            (a) => a.roleId !== role.id && !posIdsInRole.has(a.workPositionId)
+          );
+        },
+      });
+      if (editingRoleId === role.id) {
+        setEditingRoleId(null);
+        setNewRoleCode("");
+        setNewRoleName("");
+      }
+    } catch (err) {
+      onNotify?.(err?.message || "Não foi possível excluir a função.", "err");
     }
   };
 
   // Excluir Posto de Trabalho / Vaga
-  const handleDeletePosition = (pos) => {
-    if (!pos) return;
-    onMutateDb({
-      permission: "CREATE_POSITIONS",
-      module: "QUADRO_DE_VAGAS",
-      action: "EXCLUIR_POSTO_TRABALHO",
-      entityType: "WORK_POSITION",
-      entityId: pos.id,
-      unitId: pos.unitId,
-      summary: `Excluído posto de trabalho [${pos.code}] "${pos.title}" da unidade ${pos.unitId}.`,
-      updater: (draft) => {
-        draft.workPositions = (draft.workPositions || []).filter((p) => p.id !== pos.id);
-        draft.allocations = (draft.allocations || []).filter(
-          (a) => a.workPositionId !== pos.id
-        );
-        Object.keys(draft.dailyEntriesByMonth || {}).forEach((ym) => {
-          draft.dailyEntriesByMonth[ym] = (draft.dailyEntriesByMonth[ym] || []).filter(
-            (e) => e.workPositionId !== pos.id
+  const handleDeletePosition = async (pos) => {
+    if (!canManagePositions || !pos) return;
+    try {
+      await onMutateDb({
+        permission: "CREATE_POSITIONS",
+        module: "QUADRO_DE_VAGAS",
+        action: "EXCLUIR_POSTO_TRABALHO",
+        entityType: "WORK_POSITION",
+        entityId: pos.id,
+        unitId: pos.unitId,
+        summary: `Excluído posto de trabalho [${pos.code}] "${pos.title}" da unidade ${pos.unitId}.`,
+        updater: (draft) => {
+          draft.workPositions = (draft.workPositions || []).filter((p) => p.id !== pos.id);
+          draft.allocations = (draft.allocations || []).filter(
+            (a) => a.workPositionId !== pos.id
           );
-        });
-      },
-    });
-    if (editingPos?.id === pos.id) {
-      setEditingPos(null);
+          Object.keys(draft.dailyEntriesByMonth || {}).forEach((ym) => {
+            draft.dailyEntriesByMonth[ym] = (draft.dailyEntriesByMonth[ym] || []).filter(
+              (e) => e.workPositionId !== pos.id
+            );
+          });
+        },
+      });
+      if (editingPos?.id === pos.id) {
+        setEditingPos(null);
+      }
+    } catch (err) {
+      onNotify?.(err?.message || "Não foi possível excluir o posto.", "err");
     }
   };
 
@@ -911,6 +996,7 @@ export default function OrganizationAndPositionsModule({
                 value={compLegalName}
                 onChange={(e) => setCompLegalName(e.target.value)}
                 style={ui.input}
+                disabled={!canManageStructure}
                 required
               />
             </div>
@@ -922,6 +1008,7 @@ export default function OrganizationAndPositionsModule({
                   value={compTradeName}
                   onChange={(e) => setCompTradeName(e.target.value)}
                   style={ui.input}
+                  disabled={!canManageStructure}
                 />
               </div>
               <div>
@@ -931,14 +1018,17 @@ export default function OrganizationAndPositionsModule({
                   value={compCnpj}
                   onChange={(e) => setCompCnpj(e.target.value)}
                   style={ui.input}
+                  disabled={!canManageStructure}
                 />
               </div>
             </div>
-            <div>
-              <button type="submit" style={ui.btnPrimary}>
-                Salvar cadastro da empresa
-              </button>
-            </div>
+            {canManageStructure && (
+              <div>
+                <button type="submit" style={ui.btnPrimary}>
+                  Salvar cadastro da empresa
+                </button>
+              </div>
+            )}
           </form>
         </div>
       )}
@@ -946,6 +1036,7 @@ export default function OrganizationAndPositionsModule({
       {activeSection === "units" && (
         <div style={ui.card}>
           <div style={ui.cardTitle}>Unidades operacionais (Matriz e Filiais)</div>
+          {canManageStructure && (
           <form
             onSubmit={handleSaveUnit}
             style={{
@@ -1098,6 +1189,7 @@ export default function OrganizationAndPositionsModule({
               )}
             </div>
           </form>
+          )}
 
           <table style={ui.table}>
             <thead>
@@ -1107,7 +1199,7 @@ export default function OrganizationAndPositionsModule({
                 <th style={ui.th}>Dados Fiscais (Razão Social / CNPJ)</th>
                 <th style={ui.th}>Endereço / Cidade · UF</th>
                 <th style={{ ...ui.th, textAlign: "center" }}>Postos</th>
-                <th style={{ ...ui.th, textAlign: "right" }}>Ações</th>
+                {canManageStructure && <th style={{ ...ui.th, textAlign: "right" }}>Ações</th>}
               </tr>
             </thead>
             <tbody>
@@ -1164,6 +1256,7 @@ export default function OrganizationAndPositionsModule({
                       </div>
                     </td>
                     <td style={{ ...ui.td, textAlign: "center" }}>{posCount}</td>
+                    {canManageStructure && (
                     <td style={{ ...ui.td, textAlign: "right" }}>
                       <div style={{ display: "inline-flex", gap: 6 }}>
                         <button
@@ -1198,6 +1291,7 @@ export default function OrganizationAndPositionsModule({
                         )}
                       </div>
                     </td>
+                    )}
                   </tr>
                 );
               })}
@@ -1211,6 +1305,7 @@ export default function OrganizationAndPositionsModule({
           <div style={ui.cardTitle}>
             Setores operacionais e cobertura mínima — {selectedUnitLabel}
           </div>
+          {canManageStructure && (
           <form
             onSubmit={handleSaveSector}
             style={{
@@ -1267,6 +1362,7 @@ export default function OrganizationAndPositionsModule({
               {editingSectorId ? "Salvar setor" : "Adicionar setor"}
             </button>
           </form>
+          )}
 
           <table style={ui.table}>
             <thead>
@@ -1275,7 +1371,7 @@ export default function OrganizationAndPositionsModule({
                 <th style={{ ...ui.th, textAlign: "center" }}>Mín. Dia Útil</th>
                 <th style={{ ...ui.th, textAlign: "center" }}>Mín. Domingo</th>
                 <th style={{ ...ui.th, textAlign: "center" }}>Postos — {selectedUnitLabel}</th>
-                <th style={{ ...ui.th, textAlign: "right" }}>Ações</th>
+                {canManageStructure && <th style={{ ...ui.th, textAlign: "right" }}>Ações</th>}
               </tr>
             </thead>
             <tbody>
@@ -1294,6 +1390,7 @@ export default function OrganizationAndPositionsModule({
                     <td style={{ ...ui.td, textAlign: "center" }}>{minW}</td>
                     <td style={{ ...ui.td, textAlign: "center" }}>{minSun}</td>
                     <td style={{ ...ui.td, textAlign: "center" }}>{count}</td>
+                    {canManageStructure && (
                     <td style={{ ...ui.td, textAlign: "right" }}>
                       <div style={{ display: "inline-flex", gap: 6 }}>
                         <button
@@ -1318,6 +1415,7 @@ export default function OrganizationAndPositionsModule({
                         </button>
                       </div>
                     </td>
+                    )}
                   </tr>
                 );
               })}
@@ -1339,6 +1437,7 @@ export default function OrganizationAndPositionsModule({
             </div>
           )}
 
+          {canManageStructure && (
           <form
             onSubmit={handleSaveCategory}
             style={{
@@ -1393,10 +1492,11 @@ export default function OrganizationAndPositionsModule({
               </button>
             )}
           </form>
+          )}
 
           {functionalCategories.length === 0 ? (
             <div style={{ fontSize: 13, color: "var(--erp-ink-muted)", padding: "8px 0" }}>
-              Nenhuma categoria funcional cadastrada ainda. Utilize o formulário acima para cadastrar.
+              Nenhuma categoria funcional cadastrada ainda.
             </div>
           ) : (
             <table style={ui.table}>
@@ -1405,7 +1505,7 @@ export default function OrganizationAndPositionsModule({
                   <th style={ui.th}>Código</th>
                   <th style={ui.th}>Categoria</th>
                   <th style={{ ...ui.th, textAlign: "center" }}>Funções vinculadas</th>
-                  <th style={{ ...ui.th, textAlign: "right" }}>Ações</th>
+                  {canManageStructure && <th style={{ ...ui.th, textAlign: "right" }}>Ações</th>}
                 </tr>
               </thead>
               <tbody>
@@ -1416,6 +1516,7 @@ export default function OrganizationAndPositionsModule({
                       <td style={{ ...ui.td, fontWeight: 700 }}>{c.code}</td>
                       <td style={{ ...ui.td, fontWeight: 600 }}>{c.name}</td>
                       <td style={{ ...ui.td, textAlign: "center" }}>{linkedCount}</td>
+                      {canManageStructure && (
                       <td style={{ ...ui.td, textAlign: "right" }}>
                         <div style={{ display: "inline-flex", gap: 6 }}>
                           <button
@@ -1448,6 +1549,7 @@ export default function OrganizationAndPositionsModule({
                           </button>
                         </div>
                       </td>
+                      )}
                     </tr>
                   );
                 })}
@@ -1477,6 +1579,7 @@ export default function OrganizationAndPositionsModule({
             </div>
           )}
 
+          {canManageStructure && (
           <form
             onSubmit={handleSaveRole}
             style={{
@@ -1594,6 +1697,7 @@ export default function OrganizationAndPositionsModule({
               )}
             </div>
           </form>
+          )}
 
           <table style={ui.table}>
             <thead>
@@ -1602,7 +1706,7 @@ export default function OrganizationAndPositionsModule({
                 <th style={ui.th}>Categoria</th>
                 <th style={ui.th}>Setor Padrão</th>
                 <th style={{ ...ui.th, textAlign: "center" }}>Postos — {selectedUnitLabel}</th>
-                <th style={{ ...ui.th, textAlign: "right" }}>Ações</th>
+                {canManageStructure && <th style={{ ...ui.th, textAlign: "right" }}>Ações</th>}
               </tr>
             </thead>
             <tbody>
@@ -1652,6 +1756,7 @@ export default function OrganizationAndPositionsModule({
                       )}
                     </td>
                     <td style={{ ...ui.td, textAlign: "center" }}>{count}</td>
+                    {canManageStructure && (
                     <td style={{ ...ui.td, textAlign: "right" }}>
                       <div style={{ display: "inline-flex", gap: 6 }}>
                         <button
@@ -1678,6 +1783,7 @@ export default function OrganizationAndPositionsModule({
                         </button>
                       </div>
                     </td>
+                    )}
                   </tr>
                 );
               })}
@@ -1713,6 +1819,7 @@ export default function OrganizationAndPositionsModule({
 
       {activeSection === "positions" && Boolean(selectedUnitId) && (
         <>
+          {canManagePositions && (
           <div style={ui.card}>
             <div style={ui.cardTitle}>
               Criação de postos de trabalho em lote ({selectedUnitLabel})
@@ -1908,6 +2015,7 @@ export default function OrganizationAndPositionsModule({
               </button>
             </form>
           </div>
+          )}
 
           {/* Listagem e Edição Completa do Quadro de Postos (Seção 16) */}
           <div style={ui.card}>
@@ -1970,7 +2078,7 @@ export default function OrganizationAndPositionsModule({
                     <th style={{ ...ui.th, textAlign: "left" }}>Ocupante Atual</th>
                     <th style={ui.th}>Situação da Vaga</th>
                     <th style={{ ...ui.th, textAlign: "left" }}>Observações</th>
-                    <th style={ui.th}>Ações</th>
+                    {canManagePositions && <th style={ui.th}>Ações</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -2049,22 +2157,26 @@ export default function OrganizationAndPositionsModule({
                         <td style={{ ...ui.td, fontSize: 11, color: "#475569", maxWidth: 220 }}>
                           {pos.notes || "—"}
                         </td>
+                        {canManagePositions && (
                         <td style={{ ...ui.td, textAlign: "center" }}>
                           <div style={{ display: "flex", gap: 5, justifyContent: "center", flexWrap: "wrap" }}>
                             <button
+                              type="button"
                               onClick={() => setEditingPos({ ...pos })}
                               style={ui.btnSmall}
                             >
-                              ✏️ Editar
+                              Editar
                             </button>
                             <button
+                              type="button"
                               onClick={() => handleDeletePosition(pos)}
                               style={{ ...ui.btnSmall, color: "#991b1b", borderColor: "#fca5a5" }}
                             >
-                              🗑️ Excluir
+                              Excluir
                             </button>
                           </div>
                         </td>
+                        )}
                       </tr>
                     );
                   })}
@@ -2239,13 +2351,15 @@ export default function OrganizationAndPositionsModule({
                   marginTop: 6,
                 }}
               >
-                <button
-                  type="button"
-                  onClick={() => handleDeletePosition(editingPos)}
-                  style={{ ...ui.btnSmall, color: "#991b1b", borderColor: "#fca5a5" }}
-                >
-                  🗑️ Excluir Este Posto
-                </button>
+                {canManagePositions && (
+                  <button
+                    type="button"
+                    onClick={() => handleDeletePosition(editingPos)}
+                    style={{ ...ui.btnSmall, color: "#991b1b", borderColor: "#fca5a5" }}
+                  >
+                    Excluir este posto
+                  </button>
+                )}
                 <div style={{ display: "flex", gap: 8 }}>
                   <button
                     type="button"

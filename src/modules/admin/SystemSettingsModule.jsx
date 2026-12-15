@@ -111,7 +111,7 @@ export default function SystemSettingsModule({
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 13 }}>
           <SecurityRow label="Cadastro público de contas" status="Desabilitado (GoTrue + RLS)" />
-          <SecurityRow label="Autenticação multifator (TOTP) para MASTER" status="Obrigatória (aal2)" />
+          <SecurityRow label="Autenticação multifator (TOTP) para MASTER" status="Opcional (configurável em produção)" />
           <SecurityRow label="Isolamento de dados entre unidades" status="Partições por filial + RLS" />
           <SecurityRow label="Cache operacional e senhas em localStorage" status="Eliminados e expurgados" />
           <SecurityRow label="Trilha de auditoria" status="Imutável (append-only no PostgreSQL)" />

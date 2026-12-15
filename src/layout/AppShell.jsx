@@ -39,6 +39,9 @@ export default function AppShell({
   onClearPreviewRole,
   syncStatus = "idle",
   notifications = [],
+  notificationBadgeCount = null,
+  onMarkNotificationRead = null,
+  onMarkAllNotificationsRead = null,
   themeId,
   onChangeTheme,
   density = "comfortable",
@@ -100,8 +103,12 @@ export default function AppShell({
 
   const activeTheme = UNIAO_THEMES[themeId] || UNIAO_THEMES.uniao_institucional;
   const breadcrumb = getBreadcrumb(activeItemId, navGroups);
-  const realRoleMeta = ROLE_METADATA[user?.role] || ROLE_METADATA.VIEWER;
+  const realRoleMeta = ROLE_METADATA[user?.role] || ROLE_METADATA.EMPLOYEE;
   const activeUnit = units.find((u) => u.id === selectedUnitId) || units[0] || null;
+  const badgeCount =
+    notificationBadgeCount !== null && notificationBadgeCount !== undefined
+      ? Number(notificationBadgeCount)
+      : notifications.filter((n) => !n.isRead).length;
 
   return (
     <>
@@ -265,30 +272,38 @@ export default function AppShell({
                 <button
                   type="button"
                   onClick={() => setNotifOpen((v) => !v)}
-                  aria-label={`Notificações (${notifications.length})`}
-                  title="Notificações operacionais"
+                  aria-label={`Notificações (${badgeCount})`}
+                  title="Central de notificações"
                   className="erp-icon-btn erp-icon-btn--sm"
                   style={{ position: "relative" }}
                 >
                   <Icon name="bell" size={16} />
-                  {notifications.length > 0 && (
+                  {badgeCount > 0 && (
                     <span
                       style={{
                         position: "absolute",
-                        top: 3,
-                        right: 3,
-                        width: 7,
-                        height: 7,
-                        borderRadius: "50%",
+                        top: -3,
+                        right: -4,
+                        minWidth: 16,
+                        height: 16,
+                        padding: "0 4px",
+                        borderRadius: 999,
                         background: "var(--erp-brand-red)",
+                        color: "#FFFFFF",
+                        fontSize: 10,
+                        fontWeight: 700,
+                        lineHeight: "16px",
+                        textAlign: "center",
                       }}
-                    />
+                    >
+                      {badgeCount > 99 ? "99+" : badgeCount}
+                    </span>
                   )}
                 </button>
                 {notifOpen && (
                   <div
                     className="erp-popover"
-                    style={{ width: 320, padding: 10 }}
+                    style={{ width: 360, padding: 10, maxHeight: 440, overflowY: "auto" }}
                     role="region"
                     aria-label="Notificações"
                   >
@@ -300,17 +315,30 @@ export default function AppShell({
                         paddingBottom: 8,
                         borderBottom: "1px solid var(--erp-border)",
                         marginBottom: 8,
+                        gap: 8,
                       }}
                     >
                       <strong style={{ fontSize: "var(--erp-text-xs)" }}>
-                        Alertas operacionais ({notifications.length})
+                        Notificações ({notifications.length})
                       </strong>
-                      <IconButton
-                        icon="x"
-                        label="Fechar alertas"
-                        size="sm"
-                        onClick={() => setNotifOpen(false)}
-                      />
+                      <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                        {onMarkAllNotificationsRead && notifications.some((n) => n.serverNotificationId && !n.isRead) && (
+                          <button
+                            type="button"
+                            className="erp-btn erp-btn--tertiary erp-btn--sm"
+                            style={{ fontSize: 11, padding: "2px 6px" }}
+                            onClick={() => onMarkAllNotificationsRead()}
+                          >
+                            Marcar todas lidas
+                          </button>
+                        )}
+                        <IconButton
+                          icon="x"
+                          label="Fechar alertas"
+                          size="sm"
+                          onClick={() => setNotifOpen(false)}
+                        />
+                      </div>
                     </div>
                     {notifications.length === 0 ? (
                       <div
@@ -321,35 +349,80 @@ export default function AppShell({
                           textAlign: "center",
                         }}
                       >
-                        Nenhuma pendência crítica para a unidade selecionada.
+                        Nenhuma notificação ou pendência no momento.
                       </div>
                     ) : (
                       <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                         {notifications.map((n) => (
-                          <button
+                          <div
                             key={n.id}
-                            type="button"
-                            onClick={() => {
-                              setNotifOpen(false);
-                              if (n.targetItemId) onNavigate(n.targetItemId);
+                            style={{
+                              display: "flex",
+                              alignItems: "flex-start",
+                              justifyContent: "space-between",
+                              gap: 6,
+                              padding: "6px 8px",
+                              borderRadius: 6,
+                              background: n.isRead ? "transparent" : "var(--erp-surface-subtle)",
+                              border: "1px solid var(--erp-border-subtle)",
                             }}
-                            className="erp-menu-item"
-                            style={{ alignItems: "flex-start", flexDirection: "column", gap: 2 }}
                           >
-                            <span style={{ fontWeight: 600, fontSize: "var(--erp-text-xs)" }}>
-                              {n.title}
-                            </span>
-                            {n.description && (
-                              <span
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setNotifOpen(false);
+                                if (n.serverNotificationId && !n.isRead && onMarkNotificationRead) {
+                                  onMarkNotificationRead(n.serverNotificationId);
+                                }
+                                if (n.targetItemId) onNavigate(n.targetItemId);
+                              }}
+                              className="erp-menu-item"
+                              style={{
+                                alignItems: "flex-start",
+                                flexDirection: "column",
+                                gap: 2,
+                                padding: 0,
+                                background: "transparent",
+                                flex: 1,
+                              }}
+                            >
+                              <span style={{ fontWeight: n.isRead ? 500 : 700, fontSize: "var(--erp-text-xs)" }}>
+                                {n.title}
+                              </span>
+                              {n.description && (
+                                <span
+                                  style={{
+                                    fontSize: "var(--erp-text-xs)",
+                                    color: "var(--erp-ink-muted)",
+                                    textAlign: "left",
+                                  }}
+                                >
+                                  {n.description}
+                                </span>
+                              )}
+                            </button>
+                            {n.serverNotificationId && !n.isRead && onMarkNotificationRead && (
+                              <button
+                                type="button"
+                                title="Marcar como lida"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onMarkNotificationRead(n.serverNotificationId);
+                                }}
                                 style={{
-                                  fontSize: "var(--erp-text-xs)",
-                                  color: "var(--erp-ink-muted)",
+                                  border: "none",
+                                  background: "transparent",
+                                  color: "var(--erp-brand-blue)",
+                                  fontSize: 11,
+                                  cursor: "pointer",
+                                  padding: "2px 4px",
+                                  flexShrink: 0,
                                 }}
                               >
-                                {n.description}
-                              </span>
+                                Lida
+                              </button>
                             )}
-                          </button>
+                          </div>
                         ))}
                       </div>
                     )}

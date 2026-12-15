@@ -104,13 +104,13 @@ test("UI-01..03: Telas de autenticação corporativa e AppShell renderizam via V
     );
     assert.ok(unavailableHtml.includes("Serviço de autenticação indisponível"));
 
-    // 3. AppShell para OPERATOR: oculta Administração, exibe seletor único de unidade e sem pílulas de tema
-    const operatorNav = filterNavGroupsByPermissions(NAV_GROUPS, "OPERATOR");
+    // 3. AppShell para HR: oculta Administração do MASTER, exibe Planejamento e Central de Trocas
+    const hrNav = filterNavGroupsByPermissions(NAV_GROUPS, "HR");
     const shellHtml = renderToStaticMarkup(
       createElement(
         AppShell,
         {
-          navGroups: operatorNav,
+          navGroups: hrNav,
           activeItemId: "schedules",
           onNavigate: () => { },
           units: [
@@ -120,7 +120,7 @@ test("UI-01..03: Telas de autenticação corporativa e AppShell renderizam via V
           selectedUnitId: "LOJA_03",
           onSelectUnit: () => { },
           selectedYearMonth: "2026-11",
-          user: { fullName: "Operador Fictício", email: "op@exemplo.invalid", role: "OPERATOR" },
+          user: { fullName: "Analista RH Fictício", email: "rh@exemplo.invalid", role: "HR" },
           themeId: "uniao_institucional",
           onSignOut: () => { },
         },
@@ -133,6 +133,7 @@ test("UI-01..03: Telas de autenticação corporativa e AppShell renderizam via V
     assert.ok(shellHtml.includes("Planejamento operacional"));
     assert.ok(shellHtml.includes("Escalas mensais"));
     assert.ok(shellHtml.includes("Quadro de postos e vagas"));
+    assert.ok(shellHtml.includes("Solicitações de troca"));
     assert.equal(shellHtml.includes("Usuários e acessos"), false);
     assert.equal(shellHtml.includes("Backup e recuperação"), false);
     assert.equal(shellHtml.includes("Alvorada Claro"), false);
@@ -204,6 +205,46 @@ test("UI-01..03: Telas de autenticação corporativa e AppShell renderizam via V
       })
     );
     assert.ok(calendarHtml.includes("Calendário operacional"));
+
+    // 5. Render SSR dos novos módulos V2 (Central de Trocas, Minhas Solicitações, Meu Perfil)
+    const { default: SwapRequestsCenterModule } = await vite.ssrLoadModule(
+      "/src/modules/SwapRequestsCenterModule.jsx"
+    );
+    const { default: MySwapRequestsModule } = await vite.ssrLoadModule(
+      "/src/modules/MySwapRequestsModule.jsx"
+    );
+    const { default: EmployeeSelfProfileModule } = await vite.ssrLoadModule(
+      "/src/modules/EmployeeSelfProfileModule.jsx"
+    );
+    const swapCenterHtml = renderToStaticMarkup(
+      createElement(SwapRequestsCenterModule, {
+        db: fictDb,
+        currentUser: { id: "u1", role: "HR_DIRECTOR" },
+        effectiveRole: "HR_DIRECTOR",
+        permissions: ["REVIEW_SCHEDULE_SWAPS", "TOGGLE_SWAP_SUGGESTIONS"],
+        settings: { allow_swap_suggestions: false },
+      })
+    );
+    assert.ok(swapCenterHtml.includes("Permitir sugestões de troca de folgas"));
+    assert.ok(swapCenterHtml.includes("Habilitar sugestões"));
+
+    const mySwapsHtml = renderToStaticMarkup(
+      createElement(MySwapRequestsModule, {
+        db: fictDb,
+        currentUser: { id: "u2", role: "MANAGER" },
+        swapSuggestionsEnabled: false,
+      })
+    );
+    assert.ok(mySwapsHtml.includes("Minhas Solicitações"));
+
+    const selfProfileHtml = renderToStaticMarkup(
+      createElement(EmployeeSelfProfileModule, {
+        db: fictDb,
+        currentUser: { id: "u3", role: "EMPLOYEE", linkedEmployeeId: fictDb.employees[0]?.id },
+        selectedYearMonth: "2026-11",
+      })
+    );
+    assert.ok(selfProfileHtml.includes("Meus Dados"));
   } finally {
     await vite.close();
   }

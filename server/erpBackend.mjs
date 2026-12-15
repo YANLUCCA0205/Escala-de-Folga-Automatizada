@@ -45,6 +45,8 @@ const ALLOWED_SELECT_TABLES = new Set([
   "erp_permissions",
   "erp_role_permissions",
   "erp_profiles",
+  "erp_swap_requests",
+  "erp_notifications",
 ]);
 
 const ALLOWED_PUBLIC_RPCS = new Set([
@@ -54,6 +56,7 @@ const ALLOWED_PUBLIC_RPCS = new Set([
   "admin_list_users",
   "master_manage_user",
   "record_auth_event",
+  "erp_load_authorized_partitions",
   "erp_save_batch",
   "erp_set_setting",
   "erp_create_backup",
@@ -64,6 +67,15 @@ const ALLOWED_PUBLIC_RPCS = new Set([
   "erp_get_employee_personal_data",
   "erp_upsert_employee_personal_data",
   "erp_delete_employee_personal_data",
+  "erp_admit_employee_atomic",
+  "erp_delete_employee_atomic",
+  "erp_create_swap_request",
+  "erp_list_swap_requests",
+  "erp_start_swap_review",
+  "erp_reject_swap_request",
+  "erp_approve_swap_request",
+  "erp_list_notifications",
+  "erp_mark_notification_read",
 ]);
 
 function readOrCreateSecretFile(filePath) {
@@ -138,6 +150,14 @@ export async function createErpBackend({
         "20261202000100_employee_registry_and_pii_security",
         "supabase/migrations/20261202000100_employee_registry_and_pii_security.sql",
       ],
+      [
+        "20261208000100_rbac_v2_profiles_scopes_and_audit_fixes",
+        "supabase/migrations/20261208000100_rbac_v2_profiles_scopes_and_audit_fixes.sql",
+      ],
+      [
+        "20261208000200_swap_suggestions_and_notifications",
+        "supabase/migrations/20261208000200_swap_suggestions_and_notifications.sql",
+      ],
     ];
 
     for (const [version, relFile] of migrations) {
@@ -158,54 +178,14 @@ export async function createErpBackend({
       .replace(/create extension if not exists pgcrypto[^;]*;/i, "");
     await db.exec(directAdminSql);
 
-    // Desativa exigência de MFA (2 fatores) em todos os níveis de serviço no banco local
-    await db.exec(`
-      create or replace function private.is_active_user()
-      returns boolean language sql stable security definer set search_path = '' as $$
-        select private.session_is_valid()
-           and exists (
-             select 1 from public.erp_profiles p
-              where p.id = auth.uid()
-                and p.status = 'ACTIVE'
-                and not p.must_change_password
-           );
-      $$;
-
-      create or replace function private.recent_mfa(p_max_age_seconds integer)
-      returns boolean language sql stable security definer set search_path = '' as $$
-        select private.session_is_valid();
-      $$;
-
-      create or replace function public.my_profile()
-      returns jsonb language plpgsql stable security definer set search_path = '' as $$
-      declare
-        v_p public.erp_profiles;
-      begin
-        if not private.session_is_valid() then
-          return null;
-        end if;
-        select * into v_p from public.erp_profiles where id = auth.uid();
-        if v_p.id is null then
-          return jsonb_build_object('status', 'NO_PROFILE');
-        end if;
-        return jsonb_build_object(
-          'id', v_p.id,
-          'email', v_p.email,
-          'fullName', v_p.full_name,
-          'role', v_p.role,
-          'status', v_p.status,
-          'mustChangePassword', v_p.must_change_password,
-          'authorizedUnits', case when v_p.status = 'ACTIVE' then to_jsonb(v_p.authorized_units) else '[]'::jsonb end,
-          'permissions', case when v_p.status = 'ACTIVE' and not v_p.must_change_password
-                              then to_jsonb(private.effective_permissions(v_p.id)) else '[]'::jsonb end,
-          'aal', coalesce(auth.jwt() ->> 'aal', 'aal1'),
-          'mfaRequired', false,
-          'mfaEnrolled', false,
-          'lastSignInAt', (select u.last_sign_in_at from auth.users u where u.id = v_p.id)
-        );
-      end;
-      $$;
-    `);
+    // Reaplica migrations V2 para preservar funções atualizadas após 20261201000400
+    for (const relFile of [
+      "supabase/migrations/20261208000100_rbac_v2_profiles_scopes_and_audit_fixes.sql",
+      "supabase/migrations/20261208000200_swap_suggestions_and_notifications.sql",
+    ]) {
+      const sql = fs.readFileSync(path.join(PROJECT_ROOT, relFile), "utf8");
+      await db.exec(sql);
+    }
 
     // 2. Migração inicial automática e não destrutiva da base operacional caso erp_partitions esteja vazia
     if (autoMigrateBackupFile && fs.existsSync(autoMigrateBackupFile)) {
@@ -525,7 +505,7 @@ export async function createErpBackend({
         try {
           if (fnName === "admin_create_profile") {
             const r = await db.query(
-              "select row_to_json(public.admin_create_profile($1,$2,$3,$4,$5,$6,$7,$8)) as res",
+              "select row_to_json(public.admin_create_profile($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11)) as res",
               [
                 args.p_actor,
                 args.p_user_id,
@@ -535,13 +515,16 @@ export async function createErpBackend({
                 args.p_units || [],
                 args.p_extra || [],
                 args.p_denied || [],
+                args.p_scope_type ?? null,
+                JSON.stringify(args.p_authorized_sectors || []),
+                args.p_linked_employee_id ?? null,
               ]
             );
             return { data: r.rows[0]?.res, error: null };
           }
           if (fnName === "admin_update_profile") {
             const r = await db.query(
-              "select row_to_json(public.admin_update_profile($1,$2,$3,$4,$5,$6,$7)) as res",
+              "select row_to_json(public.admin_update_profile($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11)) as res",
               [
                 args.p_actor,
                 args.p_user_id,
@@ -550,6 +533,10 @@ export async function createErpBackend({
                 args.p_units || [],
                 args.p_extra || [],
                 args.p_denied || [],
+                args.p_scope_type ?? null,
+                JSON.stringify(args.p_authorized_sectors || []),
+                args.p_linked_employee_id ?? null,
+                args.p_confirm_migration ?? true,
               ]
             );
             return { data: r.rows[0]?.res, error: null };
@@ -574,6 +561,13 @@ export async function createErpBackend({
               args.p_user_id,
             ]);
             return { data: r.rows[0]?.n ?? 0, error: null };
+          }
+          if (fnName === "admin_activate_custom_user") {
+            const r = await db.query(
+              "select row_to_json(public.admin_activate_custom_user($1,$2)) as res",
+              [args.p_actor, args.p_user_id]
+            );
+            return { data: r.rows[0]?.res, error: null };
           }
           return { data: null, error: new Error(`RPC administrativa não mapeada: ${fnName}`) };
         } catch (err) {
@@ -1039,7 +1033,7 @@ export async function createErpBackend({
             const r = await db.query(`select public.${fnName}() as res`);
             return r.rows[0]?.res ?? null;
           }
-          if (fnName === "admin_list_users" || fnName === "erp_list_backups") {
+          if (fnName === "admin_list_users" || fnName === "erp_list_backups" || fnName === "erp_load_authorized_partitions") {
             const r = await db.query(`select * from public.${fnName}()`);
             return r.rows;
           }
@@ -1057,6 +1051,79 @@ export async function createErpBackend({
             const r = await db.query("select public.erp_save_batch($1::jsonb, $2::jsonb) as res", [
               JSON.stringify(args.p_writes || []),
               JSON.stringify(args.p_audit || []),
+            ]);
+            return r.rows[0]?.res;
+          }
+          if (fnName === "erp_admit_employee_atomic") {
+            const r = await db.query(
+              "select public.erp_admit_employee_atomic($1::jsonb, $2::jsonb, $3::jsonb) as res",
+              [
+                args.p_personal_data ? JSON.stringify(args.p_personal_data) : null,
+                JSON.stringify(args.p_writes || []),
+                JSON.stringify(args.p_audit || []),
+              ]
+            );
+            return r.rows[0]?.res;
+          }
+          if (fnName === "erp_delete_employee_atomic") {
+            const r = await db.query(
+              "select public.erp_delete_employee_atomic($1, $2, $3::jsonb, $4::jsonb) as res",
+              [
+                args.p_employee_id ?? "",
+                args.p_unit_id ?? "",
+                JSON.stringify(args.p_writes || []),
+                JSON.stringify(args.p_audit || []),
+              ]
+            );
+            return r.rows[0]?.res;
+          }
+          if (fnName === "erp_create_swap_request") {
+            const r = await db.query("select public.erp_create_swap_request($1::jsonb) as res", [
+              JSON.stringify(args.p_payload ?? {}),
+            ]);
+            return r.rows[0]?.res;
+          }
+          if (fnName === "erp_list_swap_requests") {
+            const r = await db.query("select public.erp_list_swap_requests($1::jsonb) as res", [
+              JSON.stringify(args.p_filters ?? {}),
+            ]);
+            return r.rows[0]?.res;
+          }
+          if (fnName === "erp_start_swap_review") {
+            const r = await db.query("select public.erp_start_swap_review($1::uuid) as res", [
+              args.p_request_id,
+            ]);
+            return r.rows[0]?.res;
+          }
+          if (fnName === "erp_reject_swap_request") {
+            const r = await db.query("select public.erp_reject_swap_request($1::uuid, $2) as res", [
+              args.p_request_id,
+              args.p_notes ?? "",
+            ]);
+            return r.rows[0]?.res;
+          }
+          if (fnName === "erp_approve_swap_request") {
+            const r = await db.query(
+              "select public.erp_approve_swap_request($1::uuid, $2::jsonb, $3::bigint, $4, $5::boolean) as res",
+              [
+                args.p_request_id,
+                JSON.stringify(args.p_updated_schedule_data ?? {}),
+                Number(args.p_expected_revision ?? 0),
+                args.p_decision_notes ?? null,
+                Boolean(args.p_allow_revalidated),
+              ]
+            );
+            return r.rows[0]?.res;
+          }
+          if (fnName === "erp_list_notifications") {
+            const r = await db.query("select public.erp_list_notifications($1::integer) as res", [
+              Number(args.p_limit ?? 50),
+            ]);
+            return r.rows[0]?.res;
+          }
+          if (fnName === "erp_mark_notification_read") {
+            const r = await db.query("select public.erp_mark_notification_read($1::uuid) as res", [
+              args.p_notification_id ?? null,
             ]);
             return r.rows[0]?.res;
           }

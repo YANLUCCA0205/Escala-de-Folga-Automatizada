@@ -14,6 +14,7 @@ import {
   parseTimeToMinutes,
   validateScheduleRuleConfig,
 } from "../domain/scheduleEngine.js";
+import { hasPermission } from "../services/erpRepository.js";
 import { createUniaoModuleUi } from "../theme/uniaoTheme.js";
 
 const SHIFT_COLUMNS = [
@@ -33,8 +34,22 @@ export default function RulesShiftsAndCalendarModule({
   db,
   selectedUnitId,
   initialTab = "rules",
+  currentUser = null,
+  permissions = null,
   onMutateDb,
+  onNotify = null,
 }) {
+  const effectivePerms = Array.isArray(permissions)
+    ? permissions
+    : currentUser?.permissions || null;
+  const canManageRulesShifts =
+    effectivePerms === null ? true : hasPermission(effectivePerms, "MANAGE_RULES_SHIFTS");
+  const canAssignRules =
+    effectivePerms === null
+      ? true
+      : hasPermission(effectivePerms, "ASSIGN_EMPLOYEE_RULES") || canManageRulesShifts;
+  const canManageCalendar =
+    effectivePerms === null ? true : hasPermission(effectivePerms, "MANAGE_MARKET_CALENDAR");
   const [subTab, setSubTab] = useState(
     initialTab === "calendar"
       ? "calendar"
@@ -157,8 +172,9 @@ export default function RulesShiftsAndCalendarModule({
   };
 
   // Salvar Jornada Contratual (Criar ou Editar)
-  const handleSaveShift = (e) => {
+  const handleSaveShift = async (e) => {
     e.preventDefault();
+    if (!canManageRulesShifts) return;
     const autoName =
       shiftName.trim() ||
       `${entryTime} às ${exitBaseTime} (c/ ${extensionWorkload} compl. → ${effectiveExitTime})`;
@@ -166,19 +182,36 @@ export default function RulesShiftsAndCalendarModule({
       shiftCode.trim().toUpperCase() ||
       `${shiftPeriod}_${entryTime.replace(":", "")}_${effectiveExitTime.replace(":", "")}`;
 
-    onMutateDb({
-      permission: "MANAGE_RULES_SHIFTS",
-      module: "MOTOR_DE_REGRAS",
-      action: editingShiftId ? "EDITAR_JORNADA_HORARIO" : "CRIAR_JORNADA_HORARIO",
-      entityType: "WORK_SHIFT",
-      entityId: editingShiftId || autoCode,
-      summary: `${editingShiftId ? "Atualizada" : "Criada"} jornada contratual "${autoName}" [${shiftPeriod}] (C.H. Base: ${baseWorkload}, Compl.: ${extensionWorkload}, Saída Real: ${effectiveExitTime}).`,
-      updater: (draft) => {
-        if (editingShiftId) {
-          const idx = draft.workShifts.findIndex((s) => s.id === editingShiftId);
-          if (idx >= 0) {
-            draft.workShifts[idx] = {
-              ...draft.workShifts[idx],
+    try {
+      await onMutateDb({
+        permission: "MANAGE_RULES_SHIFTS",
+        module: "MOTOR_DE_REGRAS",
+        action: editingShiftId ? "EDITAR_JORNADA_HORARIO" : "CRIAR_JORNADA_HORARIO",
+        entityType: "WORK_SHIFT",
+        entityId: editingShiftId || autoCode,
+        summary: `${editingShiftId ? "Atualizada" : "Criada"} jornada contratual "${autoName}" [${shiftPeriod}] (C.H. Base: ${baseWorkload}, Compl.: ${extensionWorkload}, Saída Real: ${effectiveExitTime}).`,
+        updater: (draft) => {
+          if (editingShiftId) {
+            const idx = draft.workShifts.findIndex((s) => s.id === editingShiftId);
+            if (idx >= 0) {
+              draft.workShifts[idx] = {
+                ...draft.workShifts[idx],
+                code: autoCode,
+                name: autoName,
+                shiftPeriod,
+                entryTime,
+                breakStart,
+                breakEnd,
+                exitBaseTime,
+                baseWorkload,
+                extensionWorkload,
+                effectiveExitTime,
+                contractDailyWorkload: baseWorkload,
+              };
+            }
+          } else {
+            draft.workShifts.push({
+              id: `SH_${autoCode}_${Date.now()}`,
               code: autoCode,
               name: autoName,
               shiftPeriod,
@@ -190,32 +223,19 @@ export default function RulesShiftsAndCalendarModule({
               extensionWorkload,
               effectiveExitTime,
               contractDailyWorkload: baseWorkload,
-            };
+              weeklyHours: 44,
+              active: true,
+            });
           }
-        } else {
-          draft.workShifts.push({
-            id: `SH_${autoCode}_${Date.now()}`,
-            code: autoCode,
-            name: autoName,
-            shiftPeriod,
-            entryTime,
-            breakStart,
-            breakEnd,
-            exitBaseTime,
-            baseWorkload,
-            extensionWorkload,
-            effectiveExitTime,
-            contractDailyWorkload: baseWorkload,
-            weeklyHours: 44,
-            active: true,
-          });
-        }
-      },
-    });
+        },
+      });
 
-    setEditingShiftId(null);
-    setShiftCode("");
-    setShiftName("");
+      setEditingShiftId(null);
+      setShiftCode("");
+      setShiftName("");
+    } catch (err) {
+      onNotify?.(err?.message || "Erro ao salvar jornada.", "err");
+    }
   };
 
   const loadShiftIntoForm = (sh, asDuplicate = false) => {
@@ -231,98 +251,117 @@ export default function RulesShiftsAndCalendarModule({
     setEffectiveExitTime(sh.effectiveExitTime || "17:30");
   };
 
-  const handleToggleDeactivateShift = (sh) => {
-    onMutateDb({
-      permission: "MANAGE_RULES_SHIFTS",
-      module: "MOTOR_DE_REGRAS",
-      action: sh.active === false ? "REATIVAR_JORNADA" : "DESATIVAR_JORNADA",
-      entityType: "WORK_SHIFT",
-      entityId: sh.id,
-      summary: `Jornada "${sh.name}" ${sh.active === false ? "reativada" : "desativada (preservando histórico)"}.`,
-      updater: (draft) => {
-        const target = draft.workShifts.find((x) => x.id === sh.id);
-        if (target) target.active = target.active === false ? true : false;
-      },
-    });
-  };
-
-  const handleDeleteShift = (sh) => {
-    if (!sh || (db.workShifts || []).length <= 1) return;
-    onMutateDb({
-      permission: "MANAGE_RULES_SHIFTS",
-      module: "MOTOR_DE_REGRAS",
-      action: "EXCLUIR_JORNADA_HORARIO",
-      entityType: "WORK_SHIFT",
-      entityId: sh.id,
-      summary: `Excluída jornada contratual "${sh.name}" [${sh.shiftPeriod}].`,
-      updater: (draft) => {
-        draft.workShifts = (draft.workShifts || []).filter((x) => x.id !== sh.id);
-        const fallbackShiftId = draft.workShifts[0]?.id || null;
-        if (fallbackShiftId) {
-          (draft.workPositions || []).forEach((p) => {
-            if (p.defaultShiftId === sh.id) p.defaultShiftId = fallbackShiftId;
-          });
-          (draft.allocations || []).forEach((a) => {
-            if (a.workShiftId === sh.id) a.workShiftId = fallbackShiftId;
-          });
-        }
-      },
-    });
-    if (editingShiftId === sh.id) {
-      setEditingShiftId(null);
-      setShiftCode("");
-      setShiftName("");
+  const handleToggleDeactivateShift = async (sh) => {
+    if (!canManageRulesShifts || !sh) return;
+    try {
+      await onMutateDb({
+        permission: "MANAGE_RULES_SHIFTS",
+        module: "MOTOR_DE_REGRAS",
+        action: sh.active === false ? "REATIVAR_JORNADA" : "DESATIVAR_JORNADA",
+        entityType: "WORK_SHIFT",
+        entityId: sh.id,
+        summary: `Jornada "${sh.name}" ${sh.active === false ? "reativada" : "desativada (preservando histórico)"}.`,
+        updater: (draft) => {
+          const target = draft.workShifts.find((x) => x.id === sh.id);
+          if (target) target.active = target.active === false ? true : false;
+        },
+      });
+    } catch (err) {
+      onNotify?.(err?.message || "Erro ao alterar status da jornada.", "err");
     }
   };
 
-  const handleDeleteRule = (r) => {
-    if (!r || (db.scheduleRules || []).length <= 1) return;
-    onMutateDb({
-      permission: "MANAGE_RULES_SHIFTS",
-      module: "MOTOR_DE_REGRAS",
-      action: "EXCLUIR_REGRA_ESCALA",
-      entityType: "SCHEDULE_RULE",
-      entityId: r.id,
-      summary: `Excluída regra de escala "${r.code} — ${r.name}".`,
-      updater: (draft) => {
-        draft.scheduleRules = (draft.scheduleRules || []).filter((x) => x.id !== r.id);
-        draft.ruleAssignments = (draft.ruleAssignments || []).filter((ra) => ra.ruleId !== r.id);
-        const fallbackRuleId = draft.scheduleRules[0]?.id || null;
-        if (fallbackRuleId) {
-          (draft.workPositions || []).forEach((p) => {
-            if (p.defaultRuleId === r.id) p.defaultRuleId = fallbackRuleId;
-          });
-          (draft.allocations || []).forEach((a) => {
-            if (a.scheduleRuleId === r.id) a.scheduleRuleId = fallbackRuleId;
-          });
-        }
-      },
-    });
-    if (editingRuleId === r.id) {
-      resetRuleForm();
+  const handleDeleteShift = async (sh) => {
+    if (!canManageRulesShifts || !sh || (db.workShifts || []).length <= 1) return;
+    try {
+      await onMutateDb({
+        permission: "MANAGE_RULES_SHIFTS",
+        module: "MOTOR_DE_REGRAS",
+        action: "EXCLUIR_JORNADA_HORARIO",
+        entityType: "WORK_SHIFT",
+        entityId: sh.id,
+        summary: `Excluída jornada contratual "${sh.name}" [${sh.shiftPeriod}].`,
+        updater: (draft) => {
+          draft.workShifts = (draft.workShifts || []).filter((x) => x.id !== sh.id);
+          const fallbackShiftId = draft.workShifts[0]?.id || null;
+          if (fallbackShiftId) {
+            (draft.workPositions || []).forEach((p) => {
+              if (p.defaultShiftId === sh.id) p.defaultShiftId = fallbackShiftId;
+            });
+            (draft.allocations || []).forEach((a) => {
+              if (a.workShiftId === sh.id) a.workShiftId = fallbackShiftId;
+            });
+          }
+        },
+      });
+      if (editingShiftId === sh.id) {
+        setEditingShiftId(null);
+        setShiftCode("");
+        setShiftName("");
+      }
+    } catch (err) {
+      onNotify?.(err?.message || "Erro ao excluir jornada.", "err");
     }
   };
 
-  const handleDeleteRuleAssignment = (ra) => {
-    if (!ra) return;
+  const handleDeleteRule = async (r) => {
+    if (!canManageRulesShifts || !r || (db.scheduleRules || []).length <= 1) return;
+    try {
+      await onMutateDb({
+        permission: "MANAGE_RULES_SHIFTS",
+        module: "MOTOR_DE_REGRAS",
+        action: "EXCLUIR_REGRA_ESCALA",
+        entityType: "SCHEDULE_RULE",
+        entityId: r.id,
+        summary: `Excluída regra de escala "${r.code} — ${r.name}".`,
+        updater: (draft) => {
+          draft.scheduleRules = (draft.scheduleRules || []).filter((x) => x.id !== r.id);
+          draft.ruleAssignments = (draft.ruleAssignments || []).filter((ra) => ra.ruleId !== r.id);
+          const fallbackRuleId = draft.scheduleRules[0]?.id || null;
+          if (fallbackRuleId) {
+            (draft.workPositions || []).forEach((p) => {
+              if (p.defaultRuleId === r.id) p.defaultRuleId = fallbackRuleId;
+            });
+            (draft.allocations || []).forEach((a) => {
+              if (a.scheduleRuleId === r.id) a.scheduleRuleId = fallbackRuleId;
+            });
+          }
+        },
+      });
+      if (editingRuleId === r.id) {
+        resetRuleForm();
+      }
+    } catch (err) {
+      onNotify?.(err?.message || "Erro ao excluir regra de escala.", "err");
+    }
+  };
+
+  const handleDeleteRuleAssignment = async (ra) => {
+    if (!ra || !canAssignRules) return;
     const emp = db.employees.find((x) => x.id === ra.employeeId);
-    onMutateDb({
-      permission: "MANAGE_RULES_SHIFTS",
-      module: "MOTOR_DE_REGRAS",
-      action: "EXCLUIR_VIGENCIA_REGRA",
-      entityType: "RULE_ASSIGNMENT",
-      entityId: ra.id,
-      summary: `Excluída vigência temporal de regra de escala de ${emp?.fullName || ra.employeeId} (${ra.effectiveFrom}).`,
-      updater: (draft) => {
-        draft.ruleAssignments = (draft.ruleAssignments || []).filter((x) => x.id !== ra.id);
-      },
-    });
+    const assignUnitId = ra.unitId || emp?.homeUnitId || selectedUnitId;
+    try {
+      await onMutateDb({
+        permission: "ASSIGN_EMPLOYEE_RULES",
+        module: "COLABORADORES",
+        action: "EXCLUIR_VIGENCIA_REGRA",
+        entityType: "RULE_ASSIGNMENT",
+        entityId: ra.id,
+        unitId: assignUnitId,
+        summary: `Excluída vigência temporal de regra de escala de ${emp?.fullName || ra.employeeId} (${ra.effectiveFrom}).`,
+        updater: (draft) => {
+          draft.ruleAssignments = (draft.ruleAssignments || []).filter((x) => x.id !== ra.id);
+        },
+      });
+    } catch (err) {
+      onNotify?.(err?.message || "Erro ao excluir vigência de regra.", "err");
+    }
   };
 
   // Salvar dia no Calendário Operacional
-  const handleSaveCalendarDay = (e) => {
+  const handleSaveCalendarDay = async (e) => {
     e.preventDefault();
-    if (!calDate) return;
+    if (!canManageCalendar || !calDate) return;
 
     const yearMonthAffected = calDate.slice(0, 7);
     const hasExistingSchedule = Boolean(db.dailyEntriesByMonth?.[yearMonthAffected]?.length);
@@ -339,41 +378,50 @@ export default function RulesShiftsAndCalendarModule({
       weight: calType === "HOLIDAY" ? 2.5 : 1.8,
     };
 
-    onMutateDb({
-      permission: "MANAGE_MARKET_CALENDAR",
-      module: "CALENDARIO_MERCADO",
-      action: editingCalId ? "EDITAR_DIA_CALENDARIO" : "CONFIGURAR_DIA_ABERTURA",
-      entityType: "MARKET_CALENDAR_DAY",
-      entityId: newEntry.id,
-      unitId: selectedUnitId,
-      summary: `Data ${calDate} (${selectedUnitId}) salva como ${calType} — "${ABERTURA_MERCADO_META[calMode]?.label}"${hasExistingSchedule ? ` (Competência ${yearMonthAffected} possui escala ativa: use 'Gerar com continuidade' para aplicar nas células automáticas)` : ""}.`,
-      updater: (draft) => {
-        draft.marketCalendarDays = draft.marketCalendarDays.filter(
-          (c) =>
-            c.id !== editingCalId &&
-            !(c.unitId === selectedUnitId && c.calendarDate === calDate)
-        );
-        draft.marketCalendarDays.push(newEntry);
-        draft.marketCalendarDays.sort((a, b) => a.calendarDate.localeCompare(b.calendarDate));
-      },
-    });
-    setEditingCalId(null);
-    setCalDesc("");
+    try {
+      await onMutateDb({
+        permission: "MANAGE_MARKET_CALENDAR",
+        module: "CALENDARIO_MERCADO",
+        action: editingCalId ? "EDITAR_DIA_CALENDARIO" : "CONFIGURAR_DIA_ABERTURA",
+        entityType: "MARKET_CALENDAR_DAY",
+        entityId: newEntry.id,
+        unitId: selectedUnitId,
+        summary: `Data ${calDate} (${selectedUnitId}) salva como ${calType} — "${ABERTURA_MERCADO_META[calMode]?.label}"${hasExistingSchedule ? ` (Competência ${yearMonthAffected} possui escala ativa: use 'Gerar com continuidade' para aplicar nas células automáticas)` : ""}.`,
+        updater: (draft) => {
+          draft.marketCalendarDays = draft.marketCalendarDays.filter(
+            (c) =>
+              c.id !== editingCalId &&
+              !(c.unitId === selectedUnitId && c.calendarDate === calDate)
+          );
+          draft.marketCalendarDays.push(newEntry);
+          draft.marketCalendarDays.sort((a, b) => a.calendarDate.localeCompare(b.calendarDate));
+        },
+      });
+      setEditingCalId(null);
+      setCalDesc("");
+    } catch (err) {
+      onNotify?.(err?.message || "Erro ao salvar data do calendário.", "err");
+    }
   };
 
-  const handleRemoveCalendarDay = (id) => {
-    onMutateDb({
-      permission: "MANAGE_MARKET_CALENDAR",
-      module: "CALENDARIO_MERCADO",
-      action: "REMOVER_DIA_CALENDARIO",
-      entityType: "MARKET_CALENDAR_DAY",
-      entityId: id,
-      unitId: selectedUnitId,
-      summary: `Removida configuração especial de calendário ${id} (${selectedUnitId}).`,
-      updater: (draft) => {
-        draft.marketCalendarDays = draft.marketCalendarDays.filter((c) => c.id !== id);
-      },
-    });
+  const handleRemoveCalendarDay = async (id) => {
+    if (!canManageCalendar || !id) return;
+    try {
+      await onMutateDb({
+        permission: "MANAGE_MARKET_CALENDAR",
+        module: "CALENDARIO_MERCADO",
+        action: "REMOVER_DIA_CALENDARIO",
+        entityType: "MARKET_CALENDAR_DAY",
+        entityId: id,
+        unitId: selectedUnitId,
+        summary: `Removida configuração especial de calendário ${id} (${selectedUnitId}).`,
+        updater: (draft) => {
+          draft.marketCalendarDays = draft.marketCalendarDays.filter((c) => c.id !== id);
+        },
+      });
+    } catch (err) {
+      onNotify?.(err?.message || "Erro ao remover data do calendário.", "err");
+    }
   };
 
   const resetRuleForm = () => {
@@ -410,7 +458,7 @@ export default function RulesShiftsAndCalendarModule({
   };
 
   // Criar ou Editar Regra de Escala (formulário único)
-  const handleSaveRule = (e) => {
+  const handleSaveRule = async (e) => {
     e.preventDefault();
     const cleanCode = ruleCode.trim().toUpperCase().replace(/\s+/g, " ");
     const cleanName = ruleName.trim();
@@ -457,47 +505,52 @@ export default function RulesShiftsAndCalendarModule({
       ruleFixedDows.length === restDays &&
       ruleAllowedDows.length === ruleFixedDows.length;
 
-    onMutateDb({
-      permission: "MANAGE_RULES_SHIFTS",
-      module: "MOTOR_DE_REGRAS",
-      action: editingRuleId ? "EDITAR_REGRA_ESCALA" : "CRIAR_REGRA_ESCALA",
-      entityType: "SCHEDULE_RULE",
-      entityId: editingRuleId || cleanCode,
-      summary: `${editingRuleId ? "Atualizada" : "Criada"} regra de escala "${cleanCode} — ${cleanName}" (${workDays}x${restDays}).`,
-      updater: (draft) => {
-        const payload = {
-          code: cleanCode,
-          name: cleanName,
-          description: `Ciclo ${workDays}x${restDays} — máx. ${maxConsec} dias consecutivos`,
-          ruleType: derivedType,
-          workDaysInCycle: workDays,
-          restDaysInCycle: restDays,
-          allowedRestDows: [...ruleAllowedDows],
-          fixedRestDows: [...ruleFixedDows],
-          fixedWeekdays: isFullyFixedWeek,
-          maxConsecutiveWorkDays: maxConsec,
-          requiresSundayLunchSlot: Boolean(ruleSundayLunch),
-          closedMarketCountsAsRest: Boolean(ruleClosedCountsRest),
-          effectiveFrom: "2026-01-01",
-        };
+    if (!canManageRulesShifts) return;
+    try {
+      await onMutateDb({
+        permission: "MANAGE_RULES_SHIFTS",
+        module: "MOTOR_DE_REGRAS",
+        action: editingRuleId ? "EDITAR_REGRA_ESCALA" : "CRIAR_REGRA_ESCALA",
+        entityType: "SCHEDULE_RULE",
+        entityId: editingRuleId || cleanCode,
+        summary: `${editingRuleId ? "Atualizada" : "Criada"} regra de escala "${cleanCode} — ${cleanName}" (${workDays}x${restDays}).`,
+        updater: (draft) => {
+          const payload = {
+            code: cleanCode,
+            name: cleanName,
+            description: `Ciclo ${workDays}x${restDays} — máx. ${maxConsec} dias consecutivos`,
+            ruleType: derivedType,
+            workDaysInCycle: workDays,
+            restDaysInCycle: restDays,
+            allowedRestDows: [...ruleAllowedDows],
+            fixedRestDows: [...ruleFixedDows],
+            fixedWeekdays: isFullyFixedWeek,
+            maxConsecutiveWorkDays: maxConsec,
+            requiresSundayLunchSlot: Boolean(ruleSundayLunch),
+            closedMarketCountsAsRest: Boolean(ruleClosedCountsRest),
+            effectiveFrom: "2026-01-01",
+          };
 
-        if (editingRuleId) {
-          const idx = draft.scheduleRules.findIndex((r) => r.id === editingRuleId);
-          if (idx >= 0) {
-            draft.scheduleRules[idx] = {
-              ...draft.scheduleRules[idx],
+          if (editingRuleId) {
+            const idx = draft.scheduleRules.findIndex((r) => r.id === editingRuleId);
+            if (idx >= 0) {
+              draft.scheduleRules[idx] = {
+                ...draft.scheduleRules[idx],
+                ...payload,
+              };
+            }
+          } else {
+            draft.scheduleRules.push({
+              id: `RULE_${cleanCode.replace(/\W+/g, "_")}_${Date.now()}`,
               ...payload,
-            };
+            });
           }
-        } else {
-          draft.scheduleRules.push({
-            id: `RULE_${cleanCode.replace(/\W+/g, "_")}_${Date.now()}`,
-            ...payload,
-          });
-        }
-      },
-    });
-    resetRuleForm();
+        },
+      });
+      resetRuleForm();
+    } catch (err) {
+      onNotify?.(err?.message || "Erro ao salvar regra de escala.", "err");
+    }
   };
 
   const loadRuleIntoForm = (r, asDuplicate = false) => {
@@ -516,32 +569,39 @@ export default function RulesShiftsAndCalendarModule({
   };
 
   // Atribuir alteração de regra com data de vigência a um colaborador
-  const handleAddRuleAssignment = (e) => {
+  const handleAddRuleAssignment = async (e) => {
     e.preventDefault();
-    if (!ovEmpId || !ovRuleId || !ovFromDate) return;
+    if (!canAssignRules || !ovEmpId || !ovRuleId || !ovFromDate) return;
     const emp = db.employees.find((x) => x.id === ovEmpId);
     const rule = db.scheduleRules.find((r) => r.id === ovRuleId);
+    const assignUnitId = emp?.homeUnitId || selectedUnitId;
 
     const newAssign = {
       id: `RA_${ovEmpId}_${Date.now()}`,
       employeeId: ovEmpId,
+      unitId: assignUnitId,
       ruleId: ovRuleId,
       effectiveFrom: ovFromDate,
       effectiveTo: ovToDate || null,
     };
 
-    onMutateDb({
-      permission: "MANAGE_RULES_SHIFTS",
-      module: "MOTOR_DE_REGRAS",
-      action: "VIGENCIA_REGRA_COLABORADOR",
-      entityType: "RULE_ASSIGNMENT",
-      entityId: newAssign.id,
-      summary: `Definida vigência da regra ${rule?.code} para ${emp?.fullName} a partir de ${ovFromDate}${ovToDate ? ` até ${ovToDate}` : ""}.`,
-      updater: (draft) => {
-        draft.ruleAssignments = draft.ruleAssignments || [];
-        draft.ruleAssignments.push(newAssign);
-      },
-    });
+    try {
+      await onMutateDb({
+        permission: "ASSIGN_EMPLOYEE_RULES",
+        module: "COLABORADORES",
+        action: "VIGENCIA_REGRA_COLABORADOR",
+        entityType: "RULE_ASSIGNMENT",
+        entityId: newAssign.id,
+        unitId: assignUnitId,
+        summary: `Definida vigência da regra ${rule?.code} para ${emp?.fullName} a partir de ${ovFromDate}${ovToDate ? ` até ${ovToDate}` : ""}.`,
+        updater: (draft) => {
+          draft.ruleAssignments = draft.ruleAssignments || [];
+          draft.ruleAssignments.push(newAssign);
+        },
+      });
+    } catch (err) {
+      onNotify?.(err?.message || "Erro ao aplicar vigência de regra.", "err");
+    }
   };
 
   const formatDowsList = (dows) =>
@@ -577,6 +637,7 @@ export default function RulesShiftsAndCalendarModule({
 
       {subTab === "calendar" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          {canManageCalendar && (
           <div style={ui.card}>
             <div style={ui.cardTitle}>
               {editingCalId
@@ -706,6 +767,7 @@ export default function RulesShiftsAndCalendarModule({
               </div>
             </form>
           </div>
+          )}
 
           <div style={ui.card}>
             <div style={ui.cardTitle}>
@@ -721,7 +783,7 @@ export default function RulesShiftsAndCalendarModule({
                     <th style={{ ...ui.th, textAlign: "center", whiteSpace: "nowrap" }}>Regime de abertura</th>
                     <th style={{ ...ui.th, textAlign: "left" }}>Descrição</th>
                     <th style={{ ...ui.th, textAlign: "center", whiteSpace: "nowrap" }}>Escala almoço</th>
-                    <th style={{ ...ui.th, textAlign: "center", whiteSpace: "nowrap" }}>Ações</th>
+                    {canManageCalendar && <th style={{ ...ui.th, textAlign: "center", whiteSpace: "nowrap" }}>Ações</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -757,6 +819,7 @@ export default function RulesShiftsAndCalendarModule({
                         <td style={{ ...ui.td, textAlign: "center", whiteSpace: "nowrap" }}>
                           {c.requiresLunchScale ? "Sim (N 01 a N 04)" : "Não"}
                         </td>
+                        {canManageCalendar && (
                         <td style={{ ...ui.td, textAlign: "center", whiteSpace: "nowrap" }}>
                           <div style={{ display: "inline-flex", gap: 6, justifyContent: "center", flexWrap: "nowrap" }}>
                             <button
@@ -783,6 +846,7 @@ export default function RulesShiftsAndCalendarModule({
                             </button>
                           </div>
                         </td>
+                        )}
                       </tr>
                     );
                   })}
@@ -796,6 +860,7 @@ export default function RulesShiftsAndCalendarModule({
       {subTab === "rules" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
           {/* 1. Formulário de Cadastro / Edição de Regra de Escala */}
+          {canManageRulesShifts && (
           <div style={ui.card}>
             <div style={ui.cardTitle}>
               {editingRuleId
@@ -1001,6 +1066,7 @@ export default function RulesShiftsAndCalendarModule({
               </div>
             </form>
           </div>
+          )}
 
           {/* 2. Tabela de Regras Cadastradas */}
           <div style={ui.card}>
@@ -1017,7 +1083,7 @@ export default function RulesShiftsAndCalendarModule({
                     <th style={{ ...ui.th, textAlign: "center", whiteSpace: "nowrap" }}>Dias permitidos</th>
                     <th style={{ ...ui.th, textAlign: "center", whiteSpace: "nowrap" }}>Folga fixa (automática)</th>
                     <th style={{ ...ui.th, textAlign: "center", whiteSpace: "nowrap" }}>Máx. consecutivos</th>
-                    <th style={{ ...ui.th, textAlign: "center", whiteSpace: "nowrap" }}>Ações</th>
+                    {canManageRulesShifts && <th style={{ ...ui.th, textAlign: "center", whiteSpace: "nowrap" }}>Ações</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -1045,6 +1111,7 @@ export default function RulesShiftsAndCalendarModule({
                         <td style={{ ...ui.td, textAlign: "center", whiteSpace: "nowrap" }}>
                           {norm.maxConsecutiveWorkDays} dias
                         </td>
+                        {canManageRulesShifts && (
                         <td style={{ ...ui.td, textAlign: "center", whiteSpace: "nowrap" }}>
                           <div style={{ display: "inline-flex", gap: 6, justifyContent: "center", flexWrap: "nowrap" }}>
                             <button
@@ -1072,6 +1139,7 @@ export default function RulesShiftsAndCalendarModule({
                             )}
                           </div>
                         </td>
+                        )}
                       </tr>
                     );
                   })}
@@ -1085,6 +1153,7 @@ export default function RulesShiftsAndCalendarModule({
             <div style={ui.cardTitle}>
               Alteração de regra de escala
             </div>
+            {canAssignRules && (
             <form
               onSubmit={handleAddRuleAssignment}
               style={{
@@ -1146,6 +1215,7 @@ export default function RulesShiftsAndCalendarModule({
                 Aplicar vigência
               </button>
             </form>
+            )}
 
             {(db.ruleAssignments || []).length > 0 && (
               <div style={{ marginTop: 14, overflowX: "auto" }}>
@@ -1155,7 +1225,7 @@ export default function RulesShiftsAndCalendarModule({
                       <th style={{ ...ui.th, textAlign: "left" }}>Colaborador</th>
                       <th style={{ ...ui.th, textAlign: "center" }}>Regra aplicada</th>
                       <th style={{ ...ui.th, textAlign: "center" }}>Período de vigência</th>
-                      <th style={{ ...ui.th, textAlign: "center" }}>Ações</th>
+                      {canAssignRules && <th style={{ ...ui.th, textAlign: "center" }}>Ações</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -1172,6 +1242,7 @@ export default function RulesShiftsAndCalendarModule({
                             A partir de {ra.effectiveFrom.split("-").reverse().join("/")}
                             {ra.effectiveTo ? ` até ${ra.effectiveTo.split("-").reverse().join("/")}` : " (Indeterminado)"}
                           </td>
+                          {canAssignRules && (
                           <td style={{ ...ui.td, textAlign: "center", whiteSpace: "nowrap" }}>
                             <button
                               type="button"
@@ -1181,6 +1252,7 @@ export default function RulesShiftsAndCalendarModule({
                               Excluir
                             </button>
                           </td>
+                          )}
                         </tr>
                       );
                     })}
@@ -1195,6 +1267,7 @@ export default function RulesShiftsAndCalendarModule({
       {subTab === "shifts" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
           {/* Formulário de Cadastro / Edição de Jornada Contratual (7 colunas) */}
+          {canManageRulesShifts && (
           <div style={ui.card}>
             <div style={ui.cardTitle}>
               {editingShiftId
@@ -1337,6 +1410,7 @@ export default function RulesShiftsAndCalendarModule({
               </div>
             )}
           </div>
+          )}
 
           {/* Tabela das Jornadas Contratuais */}
           <div style={ui.card}>
@@ -1415,9 +1489,11 @@ export default function RulesShiftsAndCalendarModule({
                         </th>
                       );
                     })}
+                    {canManageRulesShifts && (
                     <th style={{ ...ui.th, textAlign: "center", verticalAlign: "bottom", whiteSpace: "nowrap" }}>
                       Ações
                     </th>
+                    )}
                   </tr>
                 </thead>
                 <tbody>
@@ -1484,6 +1560,7 @@ export default function RulesShiftsAndCalendarModule({
                         >
                           {m.derivedTotalEffectiveFormatted}h
                         </td>
+                        {canManageRulesShifts && (
                         <td style={{ ...ui.td, textAlign: "center", whiteSpace: "nowrap" }}>
                           <div style={{ display: "inline-flex", gap: 6, justifyContent: "center", flexWrap: "nowrap" }}>
                             <button
@@ -1518,6 +1595,7 @@ export default function RulesShiftsAndCalendarModule({
                             )}
                           </div>
                         </td>
+                        )}
                       </tr>
                     );
                   })}

@@ -621,10 +621,17 @@ async function invokeAdminUsersViaRpcFallback(payload, client) {
   if (action === "invite") {
     const email = String(payload.email || "").trim().toLowerCase();
     const fullName = String(payload.fullName || "").trim();
-    const role = String(payload.role || "OPERATOR").toUpperCase();
+    const role = String(payload.role || "EMPLOYEE").toUpperCase();
+    const scopeType = payload.scopeType ? String(payload.scopeType).toUpperCase() : null;
     const authorizedUnits = Array.isArray(payload.authorizedUnits)
       ? payload.authorizedUnits.map((u) => String(u).trim()).filter(Boolean)
       : [];
+    const authorizedSectors = Array.isArray(payload.authorizedSectors)
+      ? payload.authorizedSectors
+          .filter((s) => s && s.unitId && s.sectorId)
+          .map((s) => ({ unitId: String(s.unitId).trim(), sectorId: String(s.sectorId).trim() }))
+      : [];
+    const linkedEmployeeId = String(payload.linkedEmployeeId || "").trim() || null;
     const extraPermissions = Array.isArray(payload.extraPermissions) ? payload.extraPermissions : [];
     const deniedPermissions = Array.isArray(payload.deniedPermissions) ? payload.deniedPermissions : [];
     const customPassword = String(payload.customPassword || "").trim();
@@ -632,6 +639,15 @@ async function invokeAdminUsersViaRpcFallback(payload, client) {
       payload.mustChangePassword !== undefined
         ? Boolean(payload.mustChangePassword)
         : !customPassword;
+
+    if (customPassword) {
+      const policy = evaluatePassword(customPassword, { email, fullName });
+      if (!policy.valid) {
+        throw new Error(
+          "A senha definida manualmente não atende à política de segurança (mínimo de 12 caracteres, maiúsculas, minúsculas, números e símbolos)."
+        );
+      }
+    }
 
     const initialPassword = customPassword || generateBrowserCryptographicTempPassword();
 
@@ -681,8 +697,11 @@ async function invokeAdminUsersViaRpcFallback(payload, client) {
         email,
         fullName,
         role,
+        scopeType,
         password: initialPassword,
         authorizedUnits: role === "MASTER" ? [] : authorizedUnits,
+        authorizedSectors,
+        linkedEmployeeId,
         extraPermissions,
         deniedPermissions,
         mustChangePassword: requirePasswordChange,
@@ -845,6 +864,17 @@ export async function updateSystemSetting(key, value, client = getSupabaseClient
     p_value: value,
   });
   if (error) throw new Error(error.message);
-  if (!data?.ok) throw new Error(data?.error || "Alteração recusada.");
+  if (!data?.ok) {
+    const msgs = {
+      FORBIDDEN:
+        key === "allow_swap_suggestions"
+          ? "Apenas a Diretoria de RH pode habilitar ou desabilitar sugestões de troca de folgas."
+          : "Seu perfil não possui permissão para alterar esta configuração.",
+      UNAUTHENTICATED: "Sua sessão expirou. Faça login novamente.",
+    };
+    const err = new Error(msgs[data?.error] || data?.error || "Alteração recusada.");
+    err.code = data?.error;
+    throw err;
+  }
   return data;
 }

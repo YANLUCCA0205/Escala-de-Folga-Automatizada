@@ -41,6 +41,7 @@ import {
 } from "../ui/index.jsx";
 import { buildSchedulePrintDocument } from "../domain/schedulePrintDocument.js";
 import { downloadSchedulePdf } from "../domain/schedulePdfExporter.js";
+import { ErpRepository, hasPermission } from "../services/erpRepository.js";
 import SchedulePrintPreviewModal, {
   ScheduleDefaultPrintPortal,
 } from "./schedule/SchedulePrintPreviewModal.jsx";
@@ -63,13 +64,61 @@ export default function ScheduleGridModule({
   selectedUnitId,
   selectedYearMonth,
   setSelectedYearMonth,
+  currentUser = null,
   currentUserRole = "ADMIN",
   currentUserEmail = "operador@uniaosupermercados.com.br",
+  permissions = null,
+  isPreviewingRole = false,
+  swapSuggestionsEnabled = false,
+  pendingSwapRequests = [],
+  supabaseClient = null,
   syncStatus = "idle",
   onMutateDb,
+  onSwapRequestCreated = null,
   onNavigate,
   onNotify = null,
 }) {
+  const effectivePerms = useMemo(() => {
+    if (Array.isArray(permissions)) return permissions;
+    if (currentUser?.permissions) return currentUser.permissions;
+    return [
+      "VIEW_SCHEDULE",
+      "EXPORT_SCHEDULE",
+      "EDIT_SCHEDULE",
+      "RECALCULATE_PROJECTIONS",
+      "VALIDATE_SCHEDULE",
+      "PUBLISH_REOPEN_SCHEDULE",
+    ];
+  }, [permissions, currentUser]);
+
+  const isMasterUnrestricted = currentUser?.role === "MASTER" && !isPreviewingRole;
+  const canEditSchedule =
+    isMasterUnrestricted || hasPermission(effectivePerms, "EDIT_SCHEDULE");
+  const canRecalculate =
+    isMasterUnrestricted ||
+    hasPermission(effectivePerms, "RECALCULATE_PROJECTIONS") ||
+    canEditSchedule;
+  const canValidate =
+    isMasterUnrestricted ||
+    hasPermission(effectivePerms, "VALIDATE_SCHEDULE") ||
+    hasPermission(effectivePerms, "VALIDATE_PUBLISH_SCHEDULE");
+  const canPublishReopen =
+    isMasterUnrestricted ||
+    hasPermission(effectivePerms, "PUBLISH_REOPEN_SCHEDULE") ||
+    hasPermission(effectivePerms, "VALIDATE_PUBLISH_SCHEDULE");
+  const canExport =
+    isMasterUnrestricted || hasPermission(effectivePerms, "EXPORT_SCHEDULE");
+  const isSelfEmployeeView =
+    !isMasterUnrestricted &&
+    (currentUserRole === "EMPLOYEE" ||
+      (hasPermission(effectivePerms, "VIEW_OWN_SCHEDULE") &&
+        !hasPermission(effectivePerms, "VIEW_SCHEDULE")));
+  const canSuggestSwapBase =
+    !isMasterUnrestricted &&
+    !canEditSchedule &&
+    Boolean(swapSuggestionsEnabled) &&
+    hasPermission(effectivePerms, "SUGGEST_SCHEDULE_SWAP");
+
   // Filtros e modos visuais (Seção 10)
   const [filterSectorId, setFilterSectorId] = useState("");
   const [filterShiftPeriod, setFilterShiftPeriod] = useState("");
@@ -91,9 +140,19 @@ export default function ScheduleGridModule({
   const [undoStack, setUndoStack] = useState([]);
   const [redoStack, setRedoStack] = useState([]);
 
-  // Modais Operacionais (Seções 11, 12, 14, 15)
+  // Modais Operacionais (Seções 11, 12, 14, 15 + Sugestões de Troca)
   const [impactReport, setImpactReport] = useState(null);
   const [swapTarget, setSwapTarget] = useState(null);
+  const [swapSuggestOpen, setSwapSuggestOpen] = useState(false);
+  const [swapSuggestForm, setSwapSuggestForm] = useState({
+    targetEmpId: "",
+    targetRestDate: "",
+    candidateEmpId: "",
+    candidateRestDate: "",
+    reason: "",
+  });
+  const [swapSuggestBusy, setSwapSuggestBusy] = useState(false);
+  const [swapSuggestErr, setSwapSuggestErr] = useState("");
   const [manualBuildModalOpen, setManualBuildModalOpen] = useState(false);
   const [manualCopySourceMonth, setManualCopySourceMonth] = useState("2026-10");
   const [clearMonthModalOpen, setClearMonthModalOpen] = useState(false);
@@ -234,6 +293,17 @@ export default function ScheduleGridModule({
   );
 
   const isLockedPublished = isScheduleLockedForEditing(currentMonthlySchedule);
+  const canSuggestSwap = canSuggestSwapBase && !isLockedPublished;
+  const pendingSwapsForMonth = useMemo(
+    () =>
+      (pendingSwapRequests || []).filter(
+        (r) =>
+          r.unitId === selectedUnitId &&
+          r.yearMonth === selectedYearMonth &&
+          (r.status === "PENDING" || r.status === "IN_REVIEW")
+      ),
+    [pendingSwapRequests, selectedUnitId, selectedYearMonth]
+  );
 
   // Validação e Conflitos em tempo real (Checklist de 10 níveis — Seção 12)
   const rotationRankByEmpId = useMemo(
@@ -334,7 +404,7 @@ export default function ScheduleGridModule({
   );
 
   const handleUndo = () => {
-    if (isLockedPublished || undoStack.length === 0) return;
+    if (!canEditSchedule || isLockedPublished || undoStack.length === 0) return;
     const last = undoStack[undoStack.length - 1];
     const currentSnapshot = structuredClone(db.dailyEntriesByMonth[last.yearMonth] || []);
     setRedoStack((prev) => [
@@ -359,7 +429,7 @@ export default function ScheduleGridModule({
   };
 
   const handleRedo = () => {
-    if (isLockedPublished || redoStack.length === 0) return;
+    if (!canEditSchedule || isLockedPublished || redoStack.length === 0) return;
     const next = redoStack[redoStack.length - 1];
     const currentSnapshot = structuredClone(db.dailyEntriesByMonth[next.yearMonth] || []);
     setUndoStack((prev) => [
@@ -385,7 +455,7 @@ export default function ScheduleGridModule({
 
   // Gera ou Recalcula a escala do mês selecionado com Continuidade Histórica do mês anterior
   const handleGenerateMonthSchedule = (preserveManual = true) => {
-    if (isLockedPublished) return;
+    if ((!canEditSchedule && !canRecalculate) || isLockedPublished) return;
     pushUndoSnapshot("Gerar Escala com Continuidade");
 
     const initialPreserve = Boolean(preserveManual);
@@ -556,7 +626,7 @@ export default function ScheduleGridModule({
       restoreAuto = false,
       skipUndoSnapshot = false,
     }) => {
-      if (isLockedPublished) return;
+      if (!canEditSchedule || isLockedPublished) return;
       const curEntry = entriesByEmpDate[emp.id]?.[isoDate];
       const curStatus = curEntry?.status || "T";
       if (["V", "LM", "INSS", "ADM", "DEM"].includes(curStatus)) return;
@@ -738,6 +808,7 @@ export default function ScheduleGridModule({
       });
     },
     [
+      canEditSchedule,
       isLockedPublished,
       entriesByEmpDate,
       pushUndoSnapshot,
@@ -755,12 +826,37 @@ export default function ScheduleGridModule({
     ]
   );
 
-  // Clique em uma célula da grade: executa Pincel se ativo, ou abre Popover Contextual (Seções 9 e 10)
+  const openSwapSuggestionModal = useCallback(
+    (prefill = null) => {
+      if (!canSuggestSwap) return;
+      const empId = prefill?.emp?.id || "";
+      const restDate = prefill?.isoDate || "";
+      setSwapSuggestErr("");
+      setSwapSuggestForm({
+        targetEmpId: empId,
+        targetRestDate: restDate,
+        candidateEmpId: "",
+        candidateRestDate: "",
+        reason: "",
+      });
+      setSwapSuggestOpen(true);
+    },
+    [canSuggestSwap]
+  );
+
+  // Clique em uma célula da grade: Pincel/Popover para RH; Sugestão de Troca para Gerente/Líder (se habilitada)
   const handleCellInteraction = (emp, pos, isoDate, ev, skipUndoSnapshot = false) => {
     if (!emp || isLockedPublished) return;
     const curEntry = entriesByEmpDate[emp.id]?.[isoDate];
     const curStatus = curEntry?.status || "T";
     if (["V", "LM", "INSS", "ADM", "DEM"].includes(curStatus)) return;
+
+    if (!canEditSchedule) {
+      if (canSuggestSwap && (curStatus === "F" || curStatus === "A")) {
+        openSwapSuggestionModal({ emp, isoDate });
+      }
+      return;
+    }
 
     if (activeBrush !== "NONE") {
       if (activeBrush === "AUTO_RESTORE") {
@@ -793,7 +889,7 @@ export default function ScheduleGridModule({
 
   // Fluxo "Construir Escala Manual" (Seção 11.1 — 3 opções)
   const handleExecuteManualBuild = (mode) => {
-    if (isLockedPublished) return;
+    if (!canEditSchedule || isLockedPublished) return;
     pushUndoSnapshot(`Construir Escala Manual (${mode})`);
 
     onMutateDb({
@@ -928,7 +1024,7 @@ export default function ScheduleGridModule({
 
   // Fluxo "Limpar Lançamentos do Mês" (Seção 11.2)
   const handleConfirmClearMonth = () => {
-    if (isLockedPublished) return;
+    if (!canEditSchedule || isLockedPublished) return;
     pushUndoSnapshot(`Limpar Lançamentos de ${selectedYearMonth}`);
 
     const affectedCount = monthEntries.filter(
@@ -1037,13 +1133,21 @@ export default function ScheduleGridModule({
   };
 
   const handleConfirmLifecycleChange = (newStatus) => {
+    if (newStatus === "PUBLISHED" && !canPublishReopen) {
+      notifyBlocked("A publicação oficial de escalas é exclusiva da Diretoria de RH.");
+      return;
+    }
+    if (newStatus === "VALIDATED" && !canValidate && !canPublishReopen) {
+      notifyBlocked("Seu perfil não possui permissão para validar escalas.");
+      return;
+    }
     if (!validationChecklist.canValidate) {
       setValidationModalData(validationChecklist);
       return;
     }
 
     onMutateDb({
-      permission: "VALIDATE_PUBLISH_SCHEDULE",
+      permission: newStatus === "PUBLISHED" ? "PUBLISH_REOPEN_SCHEDULE" : "VALIDATE_SCHEDULE",
       module: "ESCALA_MENSAL",
       action: newStatus === "PUBLISHED" ? "PUBLICAR_ESCALA" : "VALIDAR_ESCALA",
       entityType: "MONTHLY_SCHEDULE",
@@ -1090,6 +1194,10 @@ export default function ScheduleGridModule({
 
   // Reabrir Escala Publicada com Justificativa Obrigatória e Nova Versão (Seção 15)
   const handleConfirmReopenPublished = () => {
+    if (!canPublishReopen) {
+      notifyBlocked("A reabertura de escalas publicadas é exclusiva da Diretoria de RH.");
+      return;
+    }
     try {
       const reopened = reopenPublishedSchedule({
         monthlySchedule: currentMonthlySchedule,
@@ -1099,7 +1207,7 @@ export default function ScheduleGridModule({
       });
 
       onMutateDb({
-        permission: "VALIDATE_PUBLISH_SCHEDULE",
+        permission: "PUBLISH_REOPEN_SCHEDULE",
         module: "ESCALA_MENSAL",
         action: "REABRIR_ESCALA_PUBLICADA",
         entityType: "MONTHLY_SCHEDULE",
@@ -1134,7 +1242,7 @@ export default function ScheduleGridModule({
 
   // Troca bilateral de folga entre dois colaboradores do mesmo setor
   const handleExecuteSwap = (candidateEmp, candidateRestDate) => {
-    if (!swapTarget || isLockedPublished) return;
+    if (!canEditSchedule || !swapTarget || isLockedPublished) return;
     const { emp: targetEmp, isoDate: targetRestDate } = swapTarget;
 
     const previewSwap = evaluateBilateralRestSwap({
@@ -1414,7 +1522,7 @@ export default function ScheduleGridModule({
   };
 
   const handleRebalanceSundayLunch = () => {
-    if (isLockedPublished) return;
+    if (!canEditSchedule || isLockedPublished) return;
     pushUndoSnapshot("Balancear Almoços de Domingo/Feriado");
     onMutateDb({
       permission: "EDIT_SCHEDULE",
@@ -1471,6 +1579,288 @@ export default function ScheduleGridModule({
 
   const activeUnitObj = (db.units || []).find((u) => u.id === selectedUnitId);
   const totalDayCols = (showPrevMonthTail ? prevTailDates.length : 0) + monthDates.length;
+
+  // Dados auxiliares do modal de Sugestão de Troca (MANAGER / SECTOR_LEADER)
+  const swapEligibleEmployees = useMemo(() => {
+    const seen = new Set();
+    const list = [];
+    for (const secBlock of sectorsToRender) {
+      for (const row of secBlock.rows || []) {
+        if (row.emp && !seen.has(row.emp.id)) {
+          seen.add(row.emp.id);
+          list.push({ emp: row.emp, pos: row.pos, sector: secBlock.sector });
+        }
+      }
+    }
+    return list;
+  }, [sectorsToRender]);
+
+  const swapSuggestionPreview = useMemo(() => {
+    if (!swapSuggestOpen) return null;
+    const tEmp = (db.employees || []).find((e) => e.id === swapSuggestForm.targetEmpId);
+    const cEmp = (db.employees || []).find((e) => e.id === swapSuggestForm.candidateEmpId);
+    if (!tEmp || !cEmp || !swapSuggestForm.targetRestDate || !swapSuggestForm.candidateRestDate) {
+      return null;
+    }
+    return evaluateBilateralRestSwap({
+      targetEmp: tEmp,
+      targetRestDate: swapSuggestForm.targetRestDate,
+      candidateEmp: cEmp,
+      candidateRestDate: swapSuggestForm.candidateRestDate,
+      monthEntries,
+      nextYearMonth,
+      nextMonthEntries,
+      allocations: db.allocations,
+      ruleAssignments: db.ruleAssignments || [],
+      rulesById,
+      shiftsById,
+      unavailabilityEvents: db.unavailabilityEvents,
+      marketCalendarByDate,
+      rotationRankByEmpId,
+      cycleStatesByEmpId: currentCycleStatesByEmpId,
+    });
+  }, [
+    swapSuggestOpen,
+    swapSuggestForm,
+    db.employees,
+    db.allocations,
+    db.ruleAssignments,
+    db.unavailabilityEvents,
+    monthEntries,
+    nextYearMonth,
+    nextMonthEntries,
+    rulesById,
+    shiftsById,
+    marketCalendarByDate,
+    rotationRankByEmpId,
+    currentCycleStatesByEmpId,
+  ]);
+
+  const handleSubmitSwapSuggestion = async (e) => {
+    e.preventDefault();
+    if (!canSuggestSwap || !supabaseClient) return;
+    const cleanReason = String(swapSuggestForm.reason || "").trim();
+    if (!swapSuggestForm.targetEmpId || !swapSuggestForm.targetRestDate) {
+      setSwapSuggestErr("Selecione o primeiro colaborador e a respectiva data de folga.");
+      return;
+    }
+    if (!swapSuggestForm.candidateEmpId || !swapSuggestForm.candidateRestDate) {
+      setSwapSuggestErr("Selecione o segundo colaborador e a respectiva data de folga.");
+      return;
+    }
+    if (cleanReason.length < 10) {
+      setSwapSuggestErr("Informe o Motivo da solicitação com no mínimo 10 caracteres.");
+      return;
+    }
+    setSwapSuggestBusy(true);
+    setSwapSuggestErr("");
+    try {
+      const tAlloc = getActiveAllocationOnDate(
+        db.allocations,
+        swapSuggestForm.targetEmpId,
+        swapSuggestForm.targetRestDate
+      );
+      const cAlloc = getActiveAllocationOnDate(
+        db.allocations,
+        swapSuggestForm.candidateEmpId,
+        swapSuggestForm.candidateRestDate
+      );
+      await ErpRepository.createSwapRequest(supabaseClient, {
+        unitId: selectedUnitId,
+        yearMonth: selectedYearMonth,
+        targetEmployeeId: swapSuggestForm.targetEmpId,
+        targetRestDate: swapSuggestForm.targetRestDate,
+        candidateEmployeeId: swapSuggestForm.candidateEmpId,
+        candidateRestDate: swapSuggestForm.candidateRestDate,
+        targetSectorId: tAlloc?.sectorId || "",
+        candidateSectorId: cAlloc?.sectorId || "",
+        reason: cleanReason,
+      });
+      setSwapSuggestOpen(false);
+      await onSwapRequestCreated?.();
+      onNotify?.("Solicitação de troca encaminhada ao RH para análise.", "ok");
+    } catch (err) {
+      setSwapSuggestErr(err?.message || "Não foi possível enviar a solicitação de troca.");
+    } finally {
+      setSwapSuggestBusy(false);
+    }
+  };
+
+  // Visão exclusiva do perfil EMPLOYEE: somente sua própria escala publicada
+  if (isSelfEmployeeView) {
+    const linkedEmpId = currentUser?.linkedEmployeeId || db.employees?.[0]?.id || "";
+    const selfEmp = (db.employees || []).find((e) => e.id === linkedEmpId) || null;
+    const isPublishedForEmployee = currentMonthlySchedule.status === "PUBLISHED";
+    const selfAlloc = selfEmp
+      ? getActiveAllocationOnDate(db.allocations, selfEmp.id, `${selectedYearMonth}-01`) ||
+        (db.allocations || []).find((a) => a.employeeId === selfEmp.id)
+      : null;
+    const selfShift = selfAlloc ? shiftsById[selfAlloc.workShiftId] : null;
+    const selfRule = selfAlloc ? rulesById[selfAlloc.scheduleRuleId] : null;
+    const selfEntries = selfEmp && isPublishedForEmployee ? entriesByEmpDate[selfEmp.id] || {} : {};
+    const selfRestDates = isPublishedForEmployee
+      ? monthDates.filter((d) => ["F", "A", "FECHADO"].includes(selfEntries[d]?.status))
+      : [];
+
+    const handleExportOwnCsv = () => {
+      if (!selfEmp || !isPublishedForEmployee) return;
+      const lines = ["Data;Dia;Status;Horario;AlmoçoDomingo"];
+      for (const d of monthDates) {
+        const en = selfEntries[d];
+        const st = en?.status || "T";
+        const dow = getDayOfWeekISO(d);
+        lines.push(
+          [
+            d.split("-").reverse().join("/"),
+            DIAS_SEMANA_CURTO[dow],
+            st,
+            selfShift ? formatShiftScheduleDisplay(selfShift).fullText : "",
+            en?.lunchSlot ? FAIXAS_ALMOCO_DOMINGO[en.lunchSlot]?.horario || en.lunchSlot : "",
+          ].join(";")
+        );
+      }
+      const blob = new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `minha-escala-${selectedYearMonth}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    };
+
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div
+          className="erp-surface no-print"
+          style={{
+            padding: "12px 16px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 10,
+          }}
+        >
+          <div>
+            <strong style={{ fontSize: "var(--erp-text-lg)", color: "var(--erp-ink)" }}>
+              Minha escala mensal · {selectedYearMonth}
+            </strong>
+            <div style={{ fontSize: 12, color: "var(--erp-ink-muted)", marginTop: 2 }}>
+              {selfEmp ? `${selfEmp.fullName} · ${activeUnitObj?.name || selectedUnitId}` : "Colaborador vinculado"}
+            </div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <input
+              type="month"
+              aria-label="Competência"
+              value={selectedYearMonth}
+              onChange={(e) => e.target.value && setSelectedYearMonth(e.target.value)}
+              className="erp-input erp-input--sm"
+              style={{ width: 145 }}
+            />
+            {canExport && isPublishedForEmployee && (
+              <>
+                <Button variant="secondary" size="sm" icon="download" onClick={handleExportOwnCsv}>
+                  Exportar CSV
+                </Button>
+                <Button variant="primary" size="sm" icon="printer" onClick={() => setPrintPreviewOpen(true)}>
+                  Imprimir minha escala
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {!selfEmp ? (
+          <div className="erp-surface" style={{ padding: 20, fontSize: 13, color: "var(--erp-ink-muted)" }}>
+            Nenhum colaborador está vinculado à sua conta de usuário para exibição da escala.
+          </div>
+        ) : !isPublishedForEmployee ? (
+          <div className="erp-surface" style={{ padding: 20 }}>
+            <div style={{ fontWeight: 700, fontSize: 14, color: "var(--erp-ink)", marginBottom: 4 }}>
+              Escala ainda não publicada oficialmente para {selectedYearMonth}
+            </div>
+            <div style={{ fontSize: 12.5, color: "var(--erp-ink-muted)" }}>
+              A consulta individual é liberada automaticamente após a publicação oficial pela Diretoria de RH.
+            </div>
+          </div>
+        ) : (
+          <>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
+              <div className="erp-surface" style={{ padding: "12px 14px" }}>
+                <div style={{ fontSize: 11, fontWeight: 700, color: "var(--erp-ink-muted)" }}>HORÁRIO CONTRATUAL</div>
+                <div style={{ fontSize: 14, fontWeight: 700, marginTop: 4 }}>
+                  {selfShift ? formatShiftScheduleDisplay(selfShift).fullText : "Não informado"}
+                </div>
+                <div style={{ fontSize: 12, color: "var(--erp-ink-muted)", marginTop: 2 }}>
+                  Regra: {selfRule ? `${selfRule.code} — ${selfRule.name}` : "Padrão"}
+                </div>
+              </div>
+              <div className="erp-surface" style={{ padding: "12px 14px" }}>
+                <div style={{ fontSize: 11, fontWeight: 700, color: "var(--erp-ink-muted)" }}>FOLGAS NESTE MÊS ({selfRestDates.length})</div>
+                <div style={{ fontSize: 12.5, fontWeight: 600, marginTop: 4, display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {selfRestDates.length === 0 ? (
+                    <span style={{ color: "var(--erp-ink-muted)" }}>Nenhuma folga programada.</span>
+                  ) : (
+                    selfRestDates.map((d) => (
+                      <Badge key={d} tone="info">
+                        {d.split("-").reverse().join("/")} ({DIAS_SEMANA_CURTO[getDayOfWeekISO(d)]})
+                      </Badge>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="erp-surface" style={{ padding: 14, overflowX: "auto" }}>
+              <table className="erp-table">
+                <thead>
+                  <tr>
+                    <th>Dia</th>
+                    <th>Semana</th>
+                    <th>Status</th>
+                    <th>Almoço domingo / feriado</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {monthDates.map((d) => {
+                    const en = selfEntries[d];
+                    const st = en?.status || "T";
+                    const dow = getDayOfWeekISO(d);
+                    return (
+                      <tr key={d}>
+                        <td style={{ fontWeight: 700 }}>{d.split("-").reverse().join("/")}</td>
+                        <td>{DIAS_SEMANA_CURTO[dow]}</td>
+                        <td>
+                          <Badge tone={st === "F" || st === "A" ? "info" : st === "T" ? "success" : "neutral"}>
+                            {STATUS_CELULA_META[st]?.label || st}
+                          </Badge>
+                        </td>
+                        <td>{en?.lunchSlot ? FAIXAS_ALMOCO_DOMINGO[en.lunchSlot]?.horario || en.lunchSlot : "—"}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+
+        {printPreviewOpen && isPublishedForEmployee && selfAlloc && (
+          <SchedulePrintPreviewModal
+            open
+            onClose={() => setPrintPreviewOpen(false)}
+            db={{ ...db, employees: selfEmp ? [selfEmp] : [], allocations: selfAlloc ? [selfAlloc] : [] }}
+            unitId={selectedUnitId}
+            yearMonth={selectedYearMonth}
+            initialFilterSectorId={selfAlloc.sectorId}
+          />
+        )}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -1576,33 +1966,52 @@ export default function ScheduleGridModule({
 
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           {isLockedPublished ? (
-            <Button
-              variant="secondary"
-              size="sm"
-              icon="unlock"
-              onClick={() => setReopenModalOpen(true)}
-            >
-              Reabrir escala (nova versão)
-            </Button>
+            canPublishReopen && (
+              <Button
+                variant="secondary"
+                size="sm"
+                icon="unlock"
+                onClick={() => setReopenModalOpen(true)}
+              >
+                Reabrir escala (nova versão)
+              </Button>
+            )
           ) : currentMonthlySchedule.status === "VALIDATED" ||
             validationChecklist.blockingErrors.length === 0 ? (
-            <Button
-              variant="primary"
-              size="sm"
-              icon="check"
-              onClick={() => handleConfirmLifecycleChange("PUBLISHED")}
-            >
-              Publicar escala oficial
-            </Button>
+            canPublishReopen ? (
+              <Button
+                variant="primary"
+                size="sm"
+                icon="check"
+                onClick={() =>
+                  pendingSwapsForMonth.length > 0
+                    ? handleOpenValidationModal()
+                    : handleConfirmLifecycleChange("PUBLISHED")
+                }
+              >
+                Publicar escala oficial
+              </Button>
+            ) : canValidate ? (
+              <Button
+                variant="primary"
+                size="sm"
+                icon="shield"
+                onClick={handleOpenValidationModal}
+              >
+                Validar escala mensal
+              </Button>
+            ) : null
           ) : (
-            <Button
-              variant="primary"
-              size="sm"
-              icon="shield"
-              onClick={handleOpenValidationModal}
-            >
-              Revisar pendências ({validationChecklist.blockingErrors.length})
-            </Button>
+            (canValidate || canPublishReopen) && (
+              <Button
+                variant="primary"
+                size="sm"
+                icon="shield"
+                onClick={handleOpenValidationModal}
+              >
+                Revisar pendências ({validationChecklist.blockingErrors.length})
+              </Button>
+            )
           )}
 
           <Button
@@ -1678,84 +2087,105 @@ export default function ScheduleGridModule({
           </div>
 
           <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-            <PopoverMenu
-              trigger={({ toggle }) => (
+            {(canEditSchedule || canRecalculate) && !isLockedPublished && (
+              <PopoverMenu
+                trigger={({ toggle }) => (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon="refresh"
+                    iconRight="chevronDown"
+                    disabled={isLockedPublished}
+                    onClick={toggle}
+                  >
+                    Planejamento
+                  </Button>
+                )}
+                items={[
+                  {
+                    id: "gen_cont",
+                    icon: "refresh",
+                    label: `Gerar com continuidade (${prevYearMonth})`,
+                    onClick: () => handleGenerateMonthSchedule(true),
+                  },
+                  {
+                    id: "gen_cont_full",
+                    icon: "refresh",
+                    label: `Recalcular competência do zero (${prevYearMonth})`,
+                    onClick: () => handleGenerateMonthSchedule(false),
+                  },
+                  ...(canEditSchedule
+                    ? [
+                        { separator: true },
+                        {
+                          id: "lunch_bal",
+                          icon: "clock",
+                          label: "Balancear intervalos de domingo (1 a 4)",
+                          onClick: handleRebalanceSundayLunch,
+                        },
+                        {
+                          id: "manual_build",
+                          icon: "sliders",
+                          label: "Construir escala manual...",
+                          onClick: () => setManualBuildModalOpen(true),
+                        },
+                      ]
+                    : []),
+                ]}
+              />
+            )}
+
+            {canEditSchedule && !isLockedPublished && (
+              <>
+                <Button
+                  variant={brushModeActive ? "primary" : "secondary"}
+                  size="sm"
+                  icon="brush"
+                  disabled={isLockedPublished}
+                  onClick={() => {
+                    setBrushModeActive((prev) => {
+                      const next = !prev;
+                      setActiveBrush(next ? "F" : "NONE");
+                      return next;
+                    });
+                  }}
+                >
+                  {brushModeActive ? "Pincel ativo" : "Modo pincel"}
+                </Button>
+
                 <Button
                   variant="secondary"
                   size="sm"
-                  icon="refresh"
-                  iconRight="chevronDown"
-                  disabled={isLockedPublished}
-                  onClick={toggle}
-                >
-                  Planejamento
-                </Button>
-              )}
-              items={[
-                {
-                  id: "gen_cont",
-                  icon: "refresh",
-                  label: `Gerar com continuidade (${prevYearMonth})`,
-                  onClick: () => handleGenerateMonthSchedule(true),
-                },
-                {
-                  id: "gen_cont_full",
-                  icon: "refresh",
-                  label: `Recalcular competência do zero (${prevYearMonth})`,
-                  onClick: () => handleGenerateMonthSchedule(false),
-                },
-                { separator: true },
-                {
-                  id: "lunch_bal",
-                  icon: "clock",
-                  label: "Balancear intervalos de domingo (1 a 4)",
-                  onClick: handleRebalanceSundayLunch,
-                },
-                {
-                  id: "manual_build",
-                  icon: "sliders",
-                  label: "Construir escala manual...",
-                  onClick: () => setManualBuildModalOpen(true),
-                },
-              ]}
-            />
+                  icon="undo"
+                  disabled={isLockedPublished || undoStack.length === 0}
+                  onClick={handleUndo}
+                  title={
+                    undoStack.length
+                      ? `Desfazer: ${undoStack[undoStack.length - 1].label}`
+                      : "Nada para desfazer"
+                  }
+                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon="redo"
+                  disabled={isLockedPublished || redoStack.length === 0}
+                  onClick={handleRedo}
+                  title="Refazer última edição"
+                />
+              </>
+            )}
 
-            <Button
-              variant={brushModeActive ? "primary" : "secondary"}
-              size="sm"
-              icon="brush"
-              disabled={isLockedPublished}
-              onClick={() => {
-                setBrushModeActive((prev) => {
-                  const next = !prev;
-                  setActiveBrush(next ? "F" : "NONE");
-                  return next;
-                });
-              }}
-            >
-              {brushModeActive ? "Pincel ativo" : "Modo pincel"}
-            </Button>
-
-            <Button
-              variant="secondary"
-              size="sm"
-              icon="undo"
-              disabled={isLockedPublished || undoStack.length === 0}
-              onClick={handleUndo}
-              title={
-                undoStack.length
-                  ? `Desfazer: ${undoStack[undoStack.length - 1].label}`
-                  : "Nada para desfazer"
-              }
-            />
-            <Button
-              variant="secondary"
-              size="sm"
-              icon="redo"
-              disabled={isLockedPublished || redoStack.length === 0}
-              onClick={handleRedo}
-              title="Refazer última edição"
-            />
+            {canSuggestSwap && (
+              <Button
+                variant="primary"
+                size="sm"
+                icon="swap"
+                onClick={() => openSwapSuggestionModal()}
+              >
+                Sugerir troca de folga
+              </Button>
+            )}
 
             <Button
               variant="secondary"
@@ -1811,62 +2241,64 @@ export default function ScheduleGridModule({
               ]}
             />
 
-            <PopoverMenu
-              trigger={({ toggle }) => (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon="printer"
-                  iconRight="chevronDown"
-                  onClick={toggle}
-                >
-                  Documentos
-                </Button>
-              )}
-              items={[
-                {
-                  id: "print_preview",
-                  icon: "printer",
-                  label: "Imprimir / Visualizar escala (A4 Paisagem)",
-                  onClick: () => setPrintPreviewOpen(true),
-                },
-                {
-                  id: "export_pdf_direct",
-                  icon: "fileText",
-                  label: "Salvar em PDF (Escala completa A4)",
-                  onClick: () => {
-                    const doc = buildSchedulePrintDocument({
-                      db,
-                      unitId: selectedUnitId,
-                      yearMonth: selectedYearMonth,
-                      sectorScope: "ALL",
-                      includeJourneyDetails: false,
-                    });
-                    downloadSchedulePdf(doc);
+            {canExport && (
+              <PopoverMenu
+                trigger={({ toggle }) => (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon="printer"
+                    iconRight="chevronDown"
+                    onClick={toggle}
+                  >
+                    Documentos
+                  </Button>
+                )}
+                items={[
+                  {
+                    id: "print_preview",
+                    icon: "printer",
+                    label: "Imprimir / Visualizar escala (A4 Paisagem)",
+                    onClick: () => setPrintPreviewOpen(true),
                   },
-                },
-                { separator: true },
-                {
-                  id: "export_csv",
-                  icon: "download",
-                  label: "Exportar competência (CSV)",
-                  onClick: handleExportCsv,
-                },
-                ...(isLockedPublished
-                  ? [
-                      { separator: true },
-                      {
-                        id: "reopen",
-                        icon: "unlock",
-                        label: "Reabrir escala publicada...",
-                        onClick: () => setReopenModalOpen(true),
-                      },
-                    ]
-                  : []),
-              ]}
-            />
+                  {
+                    id: "export_pdf_direct",
+                    icon: "fileText",
+                    label: "Salvar em PDF (Escala completa A4)",
+                    onClick: () => {
+                      const doc = buildSchedulePrintDocument({
+                        db,
+                        unitId: selectedUnitId,
+                        yearMonth: selectedYearMonth,
+                        sectorScope: "ALL",
+                        includeJourneyDetails: false,
+                      });
+                      downloadSchedulePdf(doc);
+                    },
+                  },
+                  { separator: true },
+                  {
+                    id: "export_csv",
+                    icon: "download",
+                    label: "Exportar competência (CSV)",
+                    onClick: handleExportCsv,
+                  },
+                  ...(isLockedPublished && canPublishReopen
+                    ? [
+                        { separator: true },
+                        {
+                          id: "reopen",
+                          icon: "unlock",
+                          label: "Reabrir escala publicada...",
+                          onClick: () => setReopenModalOpen(true),
+                        },
+                      ]
+                    : []),
+                ]}
+              />
+            )}
 
-            {!isLockedPublished && (
+            {canEditSchedule && !isLockedPublished && (
               <PopoverMenu
                 trigger={({ toggle }) => (
                   <Button
@@ -2050,7 +2482,7 @@ export default function ScheduleGridModule({
         )}
       </div>
 
-      {monthEntries.length === 0 && sectorsToRender.length > 0 && !isLockedPublished && (
+      {monthEntries.length === 0 && sectorsToRender.length > 0 && !isLockedPublished && (canEditSchedule || canRecalculate) && (
         <div
           className="erp-alert erp-alert--info no-print"
           style={{
@@ -2668,18 +3100,22 @@ export default function ScheduleGridModule({
                                       .join("; ")}`
                                   : "";
 
+                              const cellInteractive =
+                                canEditSchedule ||
+                                (canSuggestSwap && (st === "F" || st === "A"));
+
                               return (
                                 <td
                                   key={d}
-                                  tabIndex={isLockedPublished ? -1 : 0}
+                                  tabIndex={isLockedPublished || !cellInteractive ? -1 : 0}
                                   onKeyDown={(ev) => handleGridCellKeyDown(ev, emp, pos, d)}
                                   onMouseDown={(ev) => {
-                                    if (ev.button !== 0) return;
-                                    if (activeBrush !== "NONE") setIsMousePainting(true);
+                                    if (ev.button !== 0 || !cellInteractive) return;
+                                    if (canEditSchedule && activeBrush !== "NONE") setIsMousePainting(true);
                                     handleCellInteraction(emp, pos, d, ev, false);
                                   }}
                                   onMouseEnter={(ev) => {
-                                    if (isMousePainting && activeBrush !== "NONE") {
+                                    if (canEditSchedule && isMousePainting && activeBrush !== "NONE") {
                                       handleCellInteraction(emp, pos, d, ev, true);
                                     }
                                   }}
@@ -2693,7 +3129,8 @@ export default function ScheduleGridModule({
                                     textAlign: "center",
                                     fontWeight: 700,
                                     fontSize: 11,
-                                    cursor: isLockedPublished ? "not-allowed" : "pointer",
+                                    cursor:
+                                      isLockedPublished || !cellInteractive ? "default" : "pointer",
                                     position: "relative",
                                     boxShadow:
                                       cellConflicts.length > 0
@@ -2835,7 +3272,7 @@ export default function ScheduleGridModule({
       </div>
 
       {/* POPOVER CONTEXTUAL DE EDIÇÃO DIRETA DE CÉLULA (Seção 9 — Corrige BUG-01 e BUG-02) */}
-      {cellPopover && (
+      {cellPopover && canEditSchedule && (
         <div
           className="no-print"
           style={ui.modalBackdropTransparent}
@@ -3113,7 +3550,7 @@ export default function ScheduleGridModule({
       )}
 
       {/* MODAL: CONSTRUIR ESCALA MANUAL (Seção 11.1 — 3 Modos) */}
-      {manualBuildModalOpen && (
+      {manualBuildModalOpen && canEditSchedule && (
         <div style={ui.modalBackdrop}>
           <div style={{ ...ui.modalCard, width: 520 }}>
             <div style={{ fontSize: 15, fontWeight: 800, marginBottom: 6 }}>
@@ -3188,7 +3625,7 @@ export default function ScheduleGridModule({
       )}
 
       {/* MODAL: LIMPAR LANÇAMENTOS DO MÊS (Seção 11.2) */}
-      {clearMonthModalOpen && (
+      {clearMonthModalOpen && canEditSchedule && (
         <div style={ui.modalBackdrop}>
           <div style={ui.modalCard}>
             <div style={{ fontSize: 15, fontWeight: 800, color: "#b45309", marginBottom: 8 }}>
@@ -3297,24 +3734,46 @@ export default function ScheduleGridModule({
               </div>
             )}
 
+            {pendingSwapsForMonth.length > 0 && !isLockedPublished && (
+              <div
+                style={{
+                  marginTop: 12,
+                  padding: "9px 12px",
+                  borderRadius: 8,
+                  background: "#fffbeb",
+                  border: "1px solid #fde68a",
+                  color: "#92400e",
+                  fontSize: 12,
+                }}
+              >
+                Existem <strong>{pendingSwapsForMonth.length}</strong> solicitação(ões) de troca de
+                folga pendente(s) ou em análise nesta competência. Se você publicar agora, elas
+                serão encerradas automaticamente como &ldquo;Encerrada sem alteração&rdquo;.
+              </div>
+            )}
+
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
               <button onClick={() => setValidationModalData(null)} style={ui.btnSecondary}>
                 Fechar
               </button>
               {validationModalData.canValidate && !isLockedPublished && (
                 <>
-                  <button
-                    onClick={() => handleConfirmLifecycleChange("VALIDATED")}
-                    style={{ ...ui.btnPrimary, background: "#1d4ed8" }}
-                  >
-                    ✓ Confirmar Validação e Salvar Ciclo p/ {nextYearMonth}
-                  </button>
-                  <button
-                    onClick={() => handleConfirmLifecycleChange("PUBLISHED")}
-                    style={{ ...ui.btnPrimary, background: "#166534" }}
-                  >
-                    📢 Validar e Publicar Oficialmente
-                  </button>
+                  {(canValidate || canPublishReopen) && (
+                    <button
+                      onClick={() => handleConfirmLifecycleChange("VALIDATED")}
+                      style={{ ...ui.btnPrimary, background: "#1d4ed8" }}
+                    >
+                      Confirmar validação e salvar ciclo p/ {nextYearMonth}
+                    </button>
+                  )}
+                  {canPublishReopen && (
+                    <button
+                      onClick={() => handleConfirmLifecycleChange("PUBLISHED")}
+                      style={{ ...ui.btnPrimary, background: "#166534" }}
+                    >
+                      Validar e publicar oficialmente
+                    </button>
+                  )}
                 </>
               )}
             </div>
@@ -3323,11 +3782,11 @@ export default function ScheduleGridModule({
       )}
 
       {/* MODAL: REABRIR ESCALA PUBLICADA COM JUSTIFICATIVA OBRIGATÓRIA (Seção 15) */}
-      {reopenModalOpen && (
+      {reopenModalOpen && canPublishReopen && (
         <div style={ui.modalBackdrop}>
           <div style={ui.modalCard}>
             <div style={{ fontSize: 15, fontWeight: 800, color: "#0f172a", marginBottom: 6 }}>
-              🔓 Reabrir Escala Publicada ({selectedYearMonth} · Versão #{currentMonthlySchedule.versionNumber || 1})
+              Reabrir Escala Publicada ({selectedYearMonth} · Versão #{currentMonthlySchedule.versionNumber || 1})
             </div>
             <div style={{ fontSize: 12, color: "#475569", marginBottom: 12 }}>
               A reabertura cria a <strong>Versão #{(currentMonthlySchedule.versionNumber || 1) + 1}</strong> em modo Rascunho e registra a justificativa na trilha de auditoria.
@@ -3354,8 +3813,8 @@ export default function ScheduleGridModule({
         </div>
       )}
 
-      {/* Modal de Troca Bilateral de Folga */}
-      {swapTarget && (
+      {/* Modal de Troca Bilateral de Folga (RH) */}
+      {swapTarget && canEditSchedule && (
         <div style={ui.modalBackdrop}>
           <div style={ui.modalCard}>
             <div style={{ fontSize: 15, fontWeight: 700, marginBottom: 8 }}>
@@ -3424,6 +3883,218 @@ export default function ScheduleGridModule({
           </div>
         </div>
       )}
+
+      {/* Modal de Sugestão de Troca de Folga (MANAGER / SECTOR_LEADER quando habilitado pela Diretoria de RH) */}
+      {swapSuggestOpen && canSuggestSwap && (() => {
+        const targetRestDates = swapSuggestForm.targetEmpId
+          ? monthDates.filter((d) => ["F", "A"].includes(entriesByEmpDate[swapSuggestForm.targetEmpId]?.[d]?.status))
+          : [];
+        const tAllocForDate =
+          swapSuggestForm.targetEmpId && swapSuggestForm.targetRestDate
+            ? getActiveAllocationOnDate(db.allocations, swapSuggestForm.targetEmpId, swapSuggestForm.targetRestDate)
+            : null;
+        const eligibleCandidates = swapEligibleEmployees.filter(({ emp }) => {
+          if (emp.id === swapSuggestForm.targetEmpId) return false;
+          if (!swapSuggestForm.targetRestDate || !tAllocForDate) return true;
+          const cAlloc = getActiveAllocationOnDate(db.allocations, emp.id, swapSuggestForm.targetRestDate);
+          if (!cAlloc || cAlloc.sectorId !== tAllocForDate.sectorId) return false;
+          return entriesByEmpDate[emp.id]?.[swapSuggestForm.targetRestDate]?.status === "T";
+        });
+        const candidateRestDates = swapSuggestForm.candidateEmpId
+          ? monthDates.filter((d) => {
+              if (d === swapSuggestForm.targetRestDate) return false;
+              const stCand = entriesByEmpDate[swapSuggestForm.candidateEmpId]?.[d]?.status;
+              if (!["F", "A"].includes(stCand)) return false;
+              if (!swapSuggestForm.targetEmpId) return true;
+              return (entriesByEmpDate[swapSuggestForm.targetEmpId]?.[d]?.status || "T") === "T";
+            })
+          : [];
+        const emp1 = (db.employees || []).find((e) => e.id === swapSuggestForm.targetEmpId);
+        const emp2 = (db.employees || []).find((e) => e.id === swapSuggestForm.candidateEmpId);
+
+        return (
+          <div style={ui.modalBackdrop}>
+            <div style={{ ...ui.modalCard, width: 620, maxWidth: "95vw" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 15, fontWeight: 700 }}>
+                  <Icon name="swap" size={18} />
+                  <span>Sugerir troca de folgas para análise do RH</span>
+                </div>
+                <Badge tone="info">Não altera a escala até aprovação</Badge>
+              </div>
+              <form onSubmit={handleSubmitSwapSuggestion} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                  <div>
+                    <label style={ui.label}>1. Primeiro colaborador *</label>
+                    <select
+                      className="erp-select erp-select--sm"
+                      style={{ width: "100%" }}
+                      value={swapSuggestForm.targetEmpId}
+                      onChange={(e) =>
+                        setSwapSuggestForm((f) => ({
+                          ...f,
+                          targetEmpId: e.target.value,
+                          targetRestDate: "",
+                          candidateEmpId: "",
+                          candidateRestDate: "",
+                        }))
+                      }
+                      required
+                    >
+                      <option value="">Selecione...</option>
+                      {swapEligibleEmployees.map(({ emp, sector }) => (
+                        <option key={emp.id} value={emp.id}>
+                          {emp.fullName} ({sector?.name || ""})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label style={ui.label}>Data de folga do 1º colaborador *</label>
+                    <select
+                      className="erp-select erp-select--sm"
+                      style={{ width: "100%" }}
+                      value={swapSuggestForm.targetRestDate}
+                      onChange={(e) =>
+                        setSwapSuggestForm((f) => ({
+                          ...f,
+                          targetRestDate: e.target.value,
+                          candidateEmpId: "",
+                          candidateRestDate: "",
+                        }))
+                      }
+                      disabled={!swapSuggestForm.targetEmpId}
+                      required
+                    >
+                      <option value="">Selecione a folga...</option>
+                      {targetRestDates.map((d) => (
+                        <option key={d} value={d}>
+                          {d.split("-").reverse().join("/")} ({DIAS_SEMANA_CURTO[getDayOfWeekISO(d)]})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label style={ui.label}>2. Segundo colaborador (mesmo setor) *</label>
+                    <select
+                      className="erp-select erp-select--sm"
+                      style={{ width: "100%" }}
+                      value={swapSuggestForm.candidateEmpId}
+                      onChange={(e) =>
+                        setSwapSuggestForm((f) => ({
+                          ...f,
+                          candidateEmpId: e.target.value,
+                          candidateRestDate: "",
+                        }))
+                      }
+                      disabled={!swapSuggestForm.targetRestDate}
+                      required
+                    >
+                      <option value="">Selecione...</option>
+                      {eligibleCandidates.map(({ emp }) => (
+                        <option key={emp.id} value={emp.id}>
+                          {emp.fullName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label style={ui.label}>Data de folga do 2º colaborador *</label>
+                    <select
+                      className="erp-select erp-select--sm"
+                      style={{ width: "100%" }}
+                      value={swapSuggestForm.candidateRestDate}
+                      onChange={(e) =>
+                        setSwapSuggestForm((f) => ({ ...f, candidateRestDate: e.target.value }))
+                      }
+                      disabled={!swapSuggestForm.candidateEmpId}
+                      required
+                    >
+                      <option value="">Selecione a folga...</option>
+                      {candidateRestDates.map((d) => (
+                        <option key={d} value={d}>
+                          {d.split("-").reverse().join("/")} ({DIAS_SEMANA_CURTO[getDayOfWeekISO(d)]})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {emp1 && emp2 && swapSuggestForm.targetRestDate && swapSuggestForm.candidateRestDate && (
+                  <div
+                    style={{
+                      border: "1px solid var(--erp-border)",
+                      borderRadius: 8,
+                      padding: "10px 12px",
+                      background: "var(--erp-surface-subtle)",
+                      fontSize: 12,
+                    }}
+                  >
+                    <div style={{ fontWeight: 700, marginBottom: 6 }}>Prévia da troca proposta</div>
+                    <div>
+                      <strong>{emp1.fullName}</strong>: passa de{" "}
+                      <strong>{swapSuggestForm.targetRestDate.split("-").reverse().join("/")}</strong>{" "}
+                      para{" "}
+                      <strong>{swapSuggestForm.candidateRestDate.split("-").reverse().join("/")}</strong>
+                    </div>
+                    <div style={{ marginTop: 2 }}>
+                      <strong>{emp2.fullName}</strong>: passa de{" "}
+                      <strong>{swapSuggestForm.candidateRestDate.split("-").reverse().join("/")}</strong>{" "}
+                      para{" "}
+                      <strong>{swapSuggestForm.targetRestDate.split("-").reverse().join("/")}</strong>
+                    </div>
+                    {swapSuggestionPreview && !swapSuggestionPreview.allowed && (
+                      <div style={{ marginTop: 6, color: "#991b1b", fontWeight: 600 }}>
+                        Alerta preliminar da regra: {swapSuggestionPreview.blockedReason}
+                      </div>
+                    )}
+                    {swapSuggestionPreview?.hasShiftPeriodMismatch && (
+                      <div style={{ marginTop: 6, color: "#92400e", fontWeight: 600 }}>
+                        Observação: colaboradores atuam em turnos distintos (
+                        {swapSuggestionPreview.targetShiftPeriod} x {swapSuggestionPreview.candidateShiftPeriod}).
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div>
+                  <label style={ui.label}>Motivo da solicitação *</label>
+                  <textarea
+                    rows={3}
+                    value={swapSuggestForm.reason}
+                    onChange={(e) =>
+                      setSwapSuggestForm((f) => ({ ...f, reason: e.target.value }))
+                    }
+                    placeholder="Explique detalhadamente a necessidade operacional da troca..."
+                    style={{ ...ui.input, width: "100%", boxSizing: "border-box" }}
+                    required
+                  />
+                </div>
+
+                {swapSuggestErr && (
+                  <div style={{ color: "#991b1b", fontSize: 12, fontWeight: 600 }}>
+                    {swapSuggestErr}
+                  </div>
+                )}
+
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <Button
+                    variant="secondary"
+                    onClick={() => setSwapSuggestOpen(false)}
+                    disabled={swapSuggestBusy}
+                  >
+                    Cancelar
+                  </Button>
+                  <Button type="submit" variant="primary" icon="check" loading={swapSuggestBusy}>
+                    Encaminhar solicitação ao RH
+                  </Button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* VISUALIZAÇÃO PRÉVIA DOCUMENTAL A4 PAISAGEM + IMPRESSÃO FÍSICA E EXPORTAÇÃO PDF */}
       {printPreviewOpen && (

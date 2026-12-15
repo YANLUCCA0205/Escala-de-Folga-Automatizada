@@ -153,10 +153,9 @@ test("E2E-01: Ciclo completo HTTP + PostgreSQL RLS + scrypt + convite único + T
 
     const actProf = await masterClient.rpc("complete_activation");
     assert.equal(actProf.data.status, "ACTIVE");
+    assert.equal(actProf.data.mfaRequired, false, "MFA permanece opcional até configuração em produção");
 
-    // 5. Mesmo ACTIVE, MASTER em aal1 ainda não lê partições nem gerencia usuários até verificar TOTP MFA
-    assert.deepEqual((await masterClient.from("erp_partitions").select("*")).data, []);
-
+    // 5. MFA opcional também permite cadastrar e verificar TOTP normalmente
     const enrolled = await masterClient.auth.mfa.enroll({ factorType: "totp" });
     assert.ok(enrolled.data.totp.secret);
     const validTotp = generateCurrentTotpCode(enrolled.data.totp.secret);
@@ -166,16 +165,17 @@ test("E2E-01: Ciclo completo HTTP + PostgreSQL RLS + scrypt + convite único + T
     });
     assert.equal(mfaVer.error, null);
 
-    // Agora em aal2, MASTER enxerga todas as partições e provisiona um OPERATOR restrito à LOJA_03
+    // MASTER enxerga todas as partições e provisiona um usuário RH restrito à LOJA_03
     const allParts = await masterClient.from("erp_partitions").select("*");
     assert.equal(allParts.data.length, 3);
 
     const inviteOp = await masterClient.functions.invoke("admin-users", {
       body: {
         action: "invite",
-        email: "op.loja03@exemplo.invalid",
-        fullName: "Operador Filial 03",
-        role: "OPERATOR",
+        email: "rh.loja03@exemplo.invalid",
+        fullName: "RH Filial 03",
+        role: "HR",
+        scopeType: "UNIT",
         authorizedUnits: ["LOJA_03"],
         deliveryMode: "invite_link",
       },
@@ -183,7 +183,7 @@ test("E2E-01: Ciclo completo HTTP + PostgreSQL RLS + scrypt + convite único + T
     assert.equal(inviteOp.error, null);
     const opToken = new URL(inviteOp.data.oneTimeInviteLink).searchParams.get("token");
 
-    // 6. Operador ativa sua conta, faz login por senha e recebe SOMENTE GLOBAL + LOJA_03 via RLS
+    // 6. RH ativa sua conta, faz login por senha e recebe SOMENTE GLOBAL + LOJA_03 via RLS
     const opConsume = await (
       await fetchImpl(`${baseUrl}/auth/consume-token`, {
         method: "POST",
@@ -203,7 +203,7 @@ test("E2E-01: Ciclo completo HTTP + PostgreSQL RLS + scrypt + convite único + T
 
     // Login normal por e-mail e senha
     const loginRes = await opClient.auth.signInWithPassword({
-      email: "op.loja03@exemplo.invalid",
+      email: "rh.loja03@exemplo.invalid",
       password: opPwd,
     });
     assert.equal(loginRes.error, null);

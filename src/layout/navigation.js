@@ -31,7 +31,7 @@ export const NAV_GROUPS = [
         icon: "people",
         moduleKey: "employees",
         params: { initialTab: "employees" },
-        requiredAny: ["VIEW_BI"],
+        requiredAny: ["VIEW_EMPLOYEES"],
       },
       {
         id: "vacations",
@@ -39,7 +39,14 @@ export const NAV_GROUPS = [
         icon: "calendarClock",
         moduleKey: "vacations",
         params: { initialTab: "unavailability" },
-        requiredAny: ["VIEW_BI"],
+        requiredAny: ["MANAGE_UNAVAILABILITY", "VIEW_EMPLOYEES"],
+      },
+      {
+        id: "my_profile_info",
+        label: "Meus dados",
+        icon: "user",
+        moduleKey: "my_profile_info",
+        requiredAny: ["VIEW_OWN_SCHEDULE"],
       },
     ],
   },
@@ -52,7 +59,22 @@ export const NAV_GROUPS = [
         label: "Escalas mensais",
         icon: "calendar",
         moduleKey: "schedules",
-        requiredAny: ["VIEW_BI"],
+        requiredAny: ["VIEW_SCHEDULE", "VIEW_OWN_SCHEDULE"],
+      },
+      {
+        id: "swap_center",
+        label: "Solicitações de troca",
+        icon: "swap",
+        moduleKey: "swap_center",
+        requiredAny: ["REVIEW_SCHEDULE_SWAPS"],
+      },
+      {
+        id: "my_swap_requests",
+        label: "Minhas Solicitações",
+        icon: "swap",
+        moduleKey: "my_swap_requests",
+        requiredAny: ["SUGGEST_SCHEDULE_SWAP"],
+        requiresSwapSuggestionsEnabled: true,
       },
       {
         id: "rules_shifts",
@@ -60,7 +82,7 @@ export const NAV_GROUPS = [
         icon: "clock",
         moduleKey: "rules_shifts",
         params: { initialTab: "rules" },
-        requiredAny: ["VIEW_BI"],
+        requiredAny: ["VIEW_RULES_SHIFTS", "MANAGE_RULES_SHIFTS"],
       },
       {
         id: "calendar",
@@ -68,7 +90,7 @@ export const NAV_GROUPS = [
         icon: "sliders",
         moduleKey: "calendar",
         params: { initialTab: "calendar" },
-        requiredAny: ["VIEW_BI"],
+        requiredAny: ["VIEW_RULES_SHIFTS", "MANAGE_MARKET_CALENDAR"],
       },
     ],
   },
@@ -82,7 +104,7 @@ export const NAV_GROUPS = [
         icon: "building",
         moduleKey: "organization",
         params: { initialTab: "structure", section: "companies" },
-        requiredAny: ["VIEW_BI", "MANAGE_STRUCTURE"],
+        requiredAny: ["VIEW_STRUCTURE", "MANAGE_STRUCTURE"],
       },
       {
         id: "org_units",
@@ -90,7 +112,7 @@ export const NAV_GROUPS = [
         icon: "store",
         moduleKey: "organization",
         params: { initialTab: "structure", section: "units" },
-        requiredAny: ["VIEW_BI", "MANAGE_STRUCTURE"],
+        requiredAny: ["VIEW_STRUCTURE", "MANAGE_STRUCTURE"],
       },
       {
         id: "org_sectors",
@@ -98,7 +120,7 @@ export const NAV_GROUPS = [
         icon: "layers",
         moduleKey: "organization",
         params: { initialTab: "structure", section: "sectors" },
-        requiredAny: ["VIEW_BI", "MANAGE_STRUCTURE"],
+        requiredAny: ["VIEW_STRUCTURE", "MANAGE_STRUCTURE"],
       },
       {
         id: "org_categories",
@@ -106,7 +128,7 @@ export const NAV_GROUPS = [
         icon: "sliders",
         moduleKey: "organization",
         params: { initialTab: "structure", section: "categories" },
-        requiredAny: ["VIEW_BI", "MANAGE_STRUCTURE"],
+        requiredAny: ["VIEW_STRUCTURE", "MANAGE_STRUCTURE"],
       },
       {
         id: "org_roles",
@@ -114,7 +136,7 @@ export const NAV_GROUPS = [
         icon: "briefcase",
         moduleKey: "organization",
         params: { initialTab: "structure", section: "roles" },
-        requiredAny: ["VIEW_BI", "MANAGE_STRUCTURE"],
+        requiredAny: ["VIEW_STRUCTURE", "MANAGE_STRUCTURE"],
       },
       {
         id: "positions",
@@ -122,7 +144,7 @@ export const NAV_GROUPS = [
         icon: "briefcase",
         moduleKey: "positions",
         params: { initialTab: "positions", section: "positions" },
-        requiredAny: ["VIEW_BI"],
+        requiredAny: ["VIEW_STRUCTURE", "CREATE_POSITIONS"],
       },
     ],
   },
@@ -169,10 +191,16 @@ export const NAV_GROUPS = [
   },
 ];
 
-export function filterNavGroupsByPermissions(groups = NAV_GROUPS, roleOrPermissions = []) {
+export function filterNavGroupsByPermissions(
+  groups = NAV_GROUPS,
+  roleOrPermissions = [],
+  options = {}
+) {
+  const allowSwaps = Boolean(options?.allowSwapSuggestions);
   return groups
     .map((group) => {
       const allowedItems = (group.items || []).filter((item) => {
+        if (item.requiresSwapSuggestionsEnabled && !allowSwaps) return false;
         if (!item.requiredAny || item.requiredAny.length === 0) return true;
         return item.requiredAny.some((perm) => hasPermission(roleOrPermissions, perm));
       });

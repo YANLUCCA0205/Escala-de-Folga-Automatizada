@@ -142,6 +142,9 @@ export default function EmployeeCreatePage({
   db,
   selectedUnitId,
   availableUnits = [],
+  canEditPii = true,
+  canCreatePositions = true,
+  canManageContract = true,
   supabaseClient = null,
   onMutateDb,
   onCancel,
@@ -582,9 +585,12 @@ export default function EmployeeCreatePage({
     setSubmitting(true);
 
     const empId = `EMP_${Date.now()}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
-    let piiCreated = false;
 
     try {
+      if (form.allocationMode === "NEW_POSITION" && !canCreatePositions) {
+        throw new Error("Seu perfil não possui permissão para criar novos postos de trabalho.");
+      }
+
       // 1. Aloca matrícula interna automática no backend
       let regCode = "";
       if (supabaseClient) {
@@ -599,25 +605,24 @@ export default function EmployeeCreatePage({
         regCode = `MAT-${String(seq).padStart(5, "0")}`;
       }
 
-      // 2. Grava dados pessoais na tabela isolada (LGPD) quando informados
-      if (supabaseClient && hasAnyPersonalInput()) {
-        await ErpRepository.upsertEmployeePersonalData(supabaseClient, {
-          employeeId: empId,
-          unitId: form.unitId,
-          isNew: true,
-          cpf: personalData.cpf,
-          rg: personalData.rg,
-          birthDate: personalData.birthDate,
-          phone: personalData.phone,
-          personalEmail: personalData.personalEmail,
-          corporateEmail: personalData.corporateEmail,
-          emergencyContact: personalData.emergencyContact,
-          address: personalData.address,
-        });
-        piiCreated = true;
-      }
+      const personalDataPayload =
+        canEditPii && hasAnyPersonalInput()
+          ? {
+              employeeId: empId,
+              unitId: form.unitId,
+              isNew: true,
+              cpf: personalData.cpf,
+              rg: personalData.rg,
+              birthDate: personalData.birthDate,
+              phone: personalData.phone,
+              personalEmail: personalData.personalEmail,
+              corporateEmail: personalData.corporateEmail,
+              emergencyContact: personalData.emergencyContact,
+              address: personalData.address,
+            }
+          : null;
 
-      // 3. Persiste colaborador, alocação inicial, vigência de regra e evento admissional
+      // 2. Persiste atômicamente (PII LGPD + colaborador + alocação + regra) via erp_admit_employee_atomic
       const cleanExternal = String(form.externalRegistrationCode || "").trim();
       const effStart = form.effectiveStartDate || form.hireDate;
       const pickedPos =
@@ -639,12 +644,14 @@ export default function EmployeeCreatePage({
         : [form.unitId].filter(Boolean);
 
       await onMutateDb({
-        permission: "MANAGE_EMPLOYEES",
+        permission: canManageContract ? "MANAGE_EMPLOYEES_CONTRACT" : "MANAGE_EMPLOYEES_BASIC",
         module: "COLABORADORES",
         action: "ADMITIR_COLABORADOR",
         entityType: "EMPLOYEE",
         entityId: empId,
         unitId: form.unitId,
+        atomicMode: supabaseClient ? "admit" : null,
+        personalData: personalDataPayload,
         summary: `Admitido colaborador ${form.fullName.trim().toUpperCase()} (${regCode}) na unidade ${resolveUnitName(form.unitId, unitsById)}.`,
         updater: (draft) => {
           let targetPos = pickedPos
@@ -728,6 +735,7 @@ export default function EmployeeCreatePage({
           draft.ruleAssignments.push({
             id: `RA_${empId}_01`,
             employeeId: empId,
+            unitId: targetPos.unitId,
             ruleId: form.scheduleRuleId,
             effectiveFrom: effStart,
             effectiveTo: null,
@@ -739,17 +747,6 @@ export default function EmployeeCreatePage({
 
       if (onCreated) onCreated(empId);
     } catch (err) {
-      // Compensação transacional caso dados pessoais já tenham sido gravados no passo 2
-      if (piiCreated && supabaseClient) {
-        try {
-          await ErpRepository.deleteEmployeePersonalData(supabaseClient, {
-            employeeId: empId,
-            unitId: form.unitId,
-          });
-        } catch (rollbackErr) {
-          console.error("Falha ao compensar dados pessoais após erro de cadastro:", rollbackErr);
-        }
-      }
       const msg = err?.message || "Não foi possível concluir o cadastro do colaborador.";
       setSubmitError(msg);
       if (onNotify) onNotify(msg, "err");
@@ -913,13 +910,14 @@ export default function EmployeeCreatePage({
                 </div>
 
                 <div style={{ gridColumn: "span 4" }}>
-                  <Field label="CPF" htmlFor="emp-cpf" error={errors.cpf}>
+                  <Field label="CPF" htmlFor="emp-cpf" error={errors.cpf} hint={!canEditPii ? "Restrito (LGPD)" : undefined}>
                     {({ id, invalid }) => (
                       <TextInput
                         id={id}
                         invalid={invalid}
                         placeholder="000.000.000-00"
                         maxLength={14}
+                        disabled={!canEditPii}
                         value={personalData.cpf}
                         onChange={(e) => setPiiField("cpf", formatCpf(e.target.value))}
                       />
@@ -932,6 +930,7 @@ export default function EmployeeCreatePage({
                       <TextInput
                         id={id}
                         placeholder="Documento de identidade"
+                        disabled={!canEditPii}
                         value={personalData.rg}
                         onChange={(e) => setPiiField("rg", e.target.value)}
                       />
@@ -945,6 +944,7 @@ export default function EmployeeCreatePage({
                         id={id}
                         type="date"
                         invalid={invalid}
+                        disabled={!canEditPii}
                         value={personalData.birthDate}
                         onChange={(e) => setPiiField("birthDate", e.target.value)}
                       />
@@ -1166,7 +1166,9 @@ export default function EmployeeCreatePage({
                         <option value="EXISTING_POSITION">
                           Posto vago ({vacantPositions.length} disponíveis)
                         </option>
-                        <option value="NEW_POSITION">Criar novo posto operacional</option>
+                        {canCreatePositions && (
+                          <option value="NEW_POSITION">Criar novo posto operacional</option>
+                        )}
                       </Select>
                     )}
                   </Field>
@@ -1464,6 +1466,11 @@ export default function EmployeeCreatePage({
               </div>
 
               <div className="erp-surface-body">
+                {!canEditPii && (
+                  <Alert tone="warning" title="Dados pessoais restritos (LGPD)" style={{ marginBottom: 12 }}>
+                    Seu perfil não possui permissão para cadastrar dados pessoais protegidos (telefone, e-mail, endereço e contato de emergência). Apenas observações operacionais estão liberadas.
+                  </Alert>
+                )}
                 <div className="emp-wizard-grid">
                   <div style={{ gridColumn: "span 4" }}>
                     <Field label="Telefone / WhatsApp" htmlFor="emp-phone" error={errors.phone}>
@@ -1472,6 +1479,7 @@ export default function EmployeeCreatePage({
                           id={id}
                           placeholder="(00) 00000-0000"
                           maxLength={15}
+                          disabled={!canEditPii}
                           value={personalData.phone}
                           onChange={(e) => setPiiField("phone", formatPhone(e.target.value))}
                         />
@@ -1487,6 +1495,7 @@ export default function EmployeeCreatePage({
                           type="email"
                           invalid={invalid}
                           placeholder="nome@empresa.com.br"
+                          disabled={!canEditPii}
                           value={personalData.corporateEmail}
                           onChange={(e) => setPiiField("corporateEmail", e.target.value)}
                         />
@@ -1502,6 +1511,7 @@ export default function EmployeeCreatePage({
                           type="email"
                           invalid={invalid}
                           placeholder="nome@email.com"
+                          disabled={!canEditPii}
                           value={personalData.personalEmail}
                           onChange={(e) => setPiiField("personalEmail", e.target.value)}
                         />
@@ -1528,6 +1538,8 @@ export default function EmployeeCreatePage({
               </div>
             </section>
 
+            {canEditPii && (
+              <>
             <Accordion
               title="Endereço residencial"
               badge={hasAddressInput ? "Preenchido" : undefined}
@@ -1734,6 +1746,8 @@ export default function EmployeeCreatePage({
                 </div>
               </div>
             </Accordion>
+              </>
+            )}
           </div>
         )}
 

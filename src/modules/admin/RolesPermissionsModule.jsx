@@ -9,6 +9,7 @@ import { useState, useMemo } from "react";
 import {
   ROLE_HIERARCHY,
   ROLE_METADATA,
+  ROLE_FORBIDDEN_PERMISSIONS,
   PERMISSIONS_CATALOG,
   PERMISSIONS_BY_ROLE,
   canSimulateRbacRole,
@@ -56,11 +57,11 @@ export default function RolesPermissionsModule({
         }
       />
 
-      {/* Resumo dos 5 perfis hierárquicos */}
+      {/* Resumo dos 8 perfis funcionais V2 */}
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
+          gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
           gap: 12,
         }}
       >
@@ -75,6 +76,7 @@ export default function RolesPermissionsModule({
                   justifyContent: "space-between",
                   alignItems: "center",
                   marginBottom: 6,
+                  gap: 6,
                 }}
               >
                 <strong style={{ fontSize: "var(--erp-text-md)" }}>{meta.label}</strong>
@@ -92,7 +94,7 @@ export default function RolesPermissionsModule({
               </p>
               <div style={{ fontSize: "var(--erp-text-xs)", color: "var(--erp-ink-muted)" }}>
                 {count} permissões padrão ·{" "}
-                {r === "MASTER" ? "Escopo global + MFA obrigatório" : "Restrito às lojas autorizadas"}
+                {meta.scopeLabel || (r === "MASTER" ? "Global" : "Conforme vínculo")}
               </div>
             </div>
           );
@@ -175,11 +177,12 @@ export default function RolesPermissionsModule({
         </table>
       </div>
 
-      <Alert tone="info" title="Isolamento por unidade e menor privilégio">
-        A concessão de um perfil operacional (Administração Operacional, Gestão, Operação ou
-        Consulta) aplica-se exclusivamente às unidades vinculadas ao cadastro do operador no banco
-        de dados via Row Level Security (RLS). Nenhum usuário pode elevar o próprio perfil ou
-        autorizar unidades adicionais para si mesmo.
+      <Alert tone="info" title="Isolamento por escopo e menor privilégio não escalável">
+        Os oito perfis representam responsabilidades funcionais distintas no União Supermercados e
+        aplicam os escopos GLOBAL, UNIT, SECTOR e SELF diretamente via Row Level Security (RLS) e
+        RPCs no PostgreSQL. Restrições obrigatórias por perfil não podem ser contornadas por
+        permissões individuais ou pré-visualização visual; a autenticação multifator (MFA/TOTP)
+        permanece opcional até definição em ambiente de produção.
       </Alert>
     </div>
   );
@@ -224,12 +227,17 @@ function FragmentCategoryRows({ category, perms, showTechnicalCodes }) {
           </td>
           {ROLE_HIERARCHY.map((r) => {
             const allowed = (PERMISSIONS_BY_ROLE[r] || []).includes(p.code);
+            const forbidden = (ROLE_FORBIDDEN_PERMISSIONS[r] || []).includes(p.code);
             return (
               <td key={r} style={{ textAlign: "center" }}>
                 {allowed ? (
                   <Badge tone={p.isGovernance ? "brand" : "success"}>
                     <Icon name="check" size={12} /> Autorizado
                   </Badge>
+                ) : forbidden ? (
+                  <span style={{ color: "var(--erp-danger, #b91c1c)", fontSize: 11, fontWeight: 600 }}>
+                    Restrito
+                  </span>
                 ) : (
                   <span style={{ color: "var(--erp-ink-muted)", fontSize: 12 }}>—</span>
                 )}

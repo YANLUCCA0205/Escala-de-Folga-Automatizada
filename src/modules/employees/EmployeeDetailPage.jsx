@@ -150,9 +150,13 @@ export default function EmployeeDetailPage({
   activeReferenceDate,
   availableUnits = [],
   canManageEmployees = false,
+  canManageContract = false,
   canTransferEmployees = false,
+  canAssignRules = false,
+  canCreatePositions = false,
   canManageUnavailability = false,
   canViewPii = false,
+  canEditPii = false,
   canAdminDelete = false,
   initialTab = "overview",
   supabaseClient = null,
@@ -260,6 +264,9 @@ export default function EmployeeDetailPage({
   const [piiLoadedOnce, setPiiLoadedOnce] = useState(false);
   const [piiError, setPiiError] = useState("");
   const [piiSaving, setPiiSaving] = useState(false);
+  const [isEditingBasic, setIsEditingBasic] = useState(false);
+  const [basicSaving, setBasicSaving] = useState(false);
+  const [basicError, setBasicError] = useState("");
   const [isEditingPii, setIsEditingPii] = useState(false);
   const [piiFormErrors, setPiiFormErrors] = useState({});
   const [personalData, setPersonalData] = useState(EMPTY_PERSONAL);
@@ -327,24 +334,70 @@ export default function EmployeeDetailPage({
     };
   }, [activeTab, canViewPii, supabaseClient, employee.id, mainUnitId]);
 
+  const handleSaveBasicData = async (e) => {
+    e.preventDefault();
+    setBasicError("");
+    if (String(basicForm.fullName || "").trim().length < 3) {
+      setPiiFormErrors((prev) => ({
+        ...prev,
+        fullName: "Informe o nome completo (mínimo 3 caracteres).",
+      }));
+      return;
+    }
+    setPiiFormErrors((prev) => {
+      const next = { ...prev };
+      delete next.fullName;
+      return next;
+    });
+    setBasicSaving(true);
+    try {
+      await onMutateDb({
+        permission: canManageEmployees ? "MANAGE_EMPLOYEES_BASIC" : "MANAGE_EMPLOYEES_CONTRACT",
+        module: "COLABORADORES",
+        action: "ATUALIZAR_CADASTRO_BASICO_COLABORADOR",
+        entityType: "EMPLOYEE",
+        entityId: employee.id,
+        unitId: mainUnitId,
+        summary: `Dados cadastrais básicos de ${basicForm.fullName.trim().toUpperCase()} atualizados.`,
+        updater: (draft) => {
+          const idx = draft.employees.findIndex((x) => x.id === employee.id);
+          if (idx >= 0) {
+            const cur = draft.employees[idx];
+            draft.employees[idx] = {
+              ...cur,
+              fullName: basicForm.fullName.trim().toUpperCase(),
+              socialName: String(basicForm.socialName || "").trim() || null,
+              externalRegistrationCode: String(basicForm.externalRegistrationCode || "").trim() || null,
+              contractType: canManageContract ? (basicForm.contractType || "CLT") : cur.contractType,
+              hireDate: canManageContract ? basicForm.hireDate : cur.hireDate,
+              notes: String(basicForm.notes || "").trim(),
+            };
+          }
+        },
+      });
+      setIsEditingBasic(false);
+    } catch (err) {
+      const msg = err?.message || "Erro ao salvar dados cadastrais básicos.";
+      setBasicError(msg);
+      if (onNotify) onNotify(msg, "err");
+    } finally {
+      setBasicSaving(false);
+    }
+  };
+
   const handleSaveBasicAndPersonal = async (e) => {
     e.preventDefault();
+    if (!canEditPii) return;
     setPiiError("");
-    const nextErrors = {};
-    if (String(basicForm.fullName || "").trim().length < 3) {
-      nextErrors.fullName = "Informe o nome completo (mínimo 3 caracteres).";
-    }
     const piiCheck = validateEmployeePersonalData(personalForm);
-    Object.assign(nextErrors, piiCheck.errors);
-
-    if (Object.keys(nextErrors).length > 0) {
-      setPiiFormErrors(nextErrors);
+    if (Object.keys(piiCheck.errors).length > 0) {
+      setPiiFormErrors(piiCheck.errors);
       return;
     }
     setPiiFormErrors({});
     setPiiSaving(true);
     try {
-      if (supabaseClient && canViewPii) {
+      if (supabaseClient && canViewPii && canEditPii) {
         await ErpRepository.upsertEmployeePersonalData(supabaseClient, {
           employeeId: employee.id,
           unitId: mainUnitId,
@@ -359,32 +412,9 @@ export default function EmployeeDetailPage({
           address: personalForm.address,
         });
       }
-
-      await onMutateDb({
-        permission: "MANAGE_EMPLOYEES",
-        module: "COLABORADORES",
-        action: "ATUALIZAR_CADASTRO_COLABORADOR",
-        entityType: "EMPLOYEE",
-        entityId: employee.id,
-        unitId: mainUnitId,
-        summary: `Dados cadastrais de ${basicForm.fullName.trim().toUpperCase()} atualizados.`,
-        updater: (draft) => {
-          const idx = draft.employees.findIndex((x) => x.id === employee.id);
-          if (idx >= 0) {
-            draft.employees[idx] = {
-              ...draft.employees[idx],
-              fullName: basicForm.fullName.trim().toUpperCase(),
-              socialName: String(basicForm.socialName || "").trim() || null,
-              contractType: basicForm.contractType || "CLT",
-              externalRegistrationCode: String(basicForm.externalRegistrationCode || "").trim() || null,
-              hireDate: basicForm.hireDate,
-              notes: String(basicForm.notes || "").trim(),
-            };
-          }
-        },
-      });
       setPersonalData(personalForm);
       setIsEditingPii(false);
+      if (onNotify) onNotify("Dados pessoais protegidos atualizados.", "ok");
     } catch (err) {
       const msg = err?.message || "Erro ao salvar dados pessoais.";
       setPiiError(msg);
@@ -482,6 +512,10 @@ export default function EmployeeDetailPage({
   };
 
   const handleConfirmMovement = async () => {
+    if (movMode === "CREATE_NEW_POS" && !canCreatePositions) {
+      if (onNotify) onNotify("Seu perfil não possui permissão para criar novos postos.", "err");
+      return;
+    }
     const prevEndDate = addDaysISO(movStartDate, -1);
     try {
       await onMutateDb({
@@ -591,7 +625,7 @@ export default function EmployeeDetailPage({
     }
     try {
       await onMutateDb({
-        permission: "MANAGE_EMPLOYEES",
+        permission: "MANAGE_EMPLOYEES_CONTRACT",
         module: "COLABORADORES",
         action: "ATUALIZAR_RATEIO_COLABORADOR",
         entityType: "EMPLOYEE",
@@ -642,7 +676,7 @@ export default function EmployeeDetailPage({
   const handleConfirmTermination = async () => {
     if (!termDate) return;
     await onMutateDb({
-      permission: "MANAGE_EMPLOYEES",
+      permission: "MANAGE_EMPLOYEES_CONTRACT",
       module: "COLABORADORES",
       action: "DESLIGAR_COLABORADOR",
       entityType: "EMPLOYEE",
@@ -713,61 +747,67 @@ export default function EmployeeDetailPage({
 
   const handleConfirmJourneyChange = async () => {
     const prevEndDate = addDaysISO(journeyStartDate, -1);
-    await onMutateDb({
-      permission: "TRANSFER_EMPLOYEES",
-      module: "COLABORADORES",
-      action: "ALTERAR_JORNADA_ESCALA_COLABORADOR",
-      entityType: "EMPLOYEE_ALLOCATION",
-      entityId: employee.id,
-      unitId: currentAlloc.unitId || mainUnitId,
-      summary: `Jornada/regra de ${employee.fullName} atualizada a partir de ${formatDateBR(journeyStartDate)}.`,
-      updater: (draft) => {
-        draft.allocations.forEach((a) => {
-          if (a.employeeId === employee.id && (!a.endDate || a.endDate >= journeyStartDate)) {
-            a.endDate = prevEndDate;
-          }
-        });
-        draft.allocations.push({
-          id: `ALLOC_${employee.id}_${Date.now()}`,
-          employeeId: employee.id,
-          workPositionId: currentAlloc.workPositionId,
-          unitId: currentAlloc.unitId,
-          sectorId: currentAlloc.sectorId,
-          roleId: currentAlloc.roleId,
-          workShiftId: journeyShiftId,
-          scheduleRuleId: journeyRuleId,
-          startDate: journeyStartDate,
-          endDate: null,
-          transferReason: journeyReason.trim(),
-        });
-        if (!draft.ruleAssignments) draft.ruleAssignments = [];
-        draft.ruleAssignments.forEach((ra) => {
-          if (ra.employeeId === employee.id && (!ra.effectiveTo || ra.effectiveTo >= journeyStartDate)) {
-            ra.effectiveTo = prevEndDate;
-          }
-        });
-        draft.ruleAssignments.push({
-          id: `RA_${employee.id}_${Date.now()}`,
-          employeeId: employee.id,
-          ruleId: journeyRuleId,
-          effectiveFrom: journeyStartDate,
-          effectiveTo: null,
-          reason: journeyReason.trim(),
-        });
-      },
-    });
-    setJourneyReason("");
-    setJourneyFormOpen(false);
-    setJourneyReviewOpen(false);
-    setActiveTab("history");
+    try {
+      await onMutateDb({
+        permission: "ASSIGN_EMPLOYEE_RULES",
+        module: "COLABORADORES",
+        action: "ALTERAR_JORNADA_ESCALA_COLABORADOR",
+        entityType: "EMPLOYEE_ALLOCATION",
+        entityId: employee.id,
+        unitId: currentAlloc.unitId || mainUnitId,
+        summary: `Jornada/regra de ${employee.fullName} atualizada a partir de ${formatDateBR(journeyStartDate)}.`,
+        updater: (draft) => {
+          draft.allocations.forEach((a) => {
+            if (a.employeeId === employee.id && (!a.endDate || a.endDate >= journeyStartDate)) {
+              a.endDate = prevEndDate;
+            }
+          });
+          draft.allocations.push({
+            id: `ALLOC_${employee.id}_${Date.now()}`,
+            employeeId: employee.id,
+            workPositionId: currentAlloc.workPositionId,
+            unitId: currentAlloc.unitId,
+            sectorId: currentAlloc.sectorId,
+            roleId: currentAlloc.roleId,
+            workShiftId: journeyShiftId,
+            scheduleRuleId: journeyRuleId,
+            startDate: journeyStartDate,
+            endDate: null,
+            transferReason: journeyReason.trim(),
+          });
+          if (!draft.ruleAssignments) draft.ruleAssignments = [];
+          draft.ruleAssignments.forEach((ra) => {
+            if (ra.employeeId === employee.id && (!ra.effectiveTo || ra.effectiveTo >= journeyStartDate)) {
+              ra.effectiveTo = prevEndDate;
+            }
+          });
+          draft.ruleAssignments.push({
+            id: `RA_${employee.id}_${Date.now()}`,
+            employeeId: employee.id,
+            unitId: currentAlloc.unitId || mainUnitId,
+            ruleId: journeyRuleId,
+            effectiveFrom: journeyStartDate,
+            effectiveTo: null,
+            reason: journeyReason.trim(),
+          });
+        },
+      });
+      setJourneyReason("");
+      setJourneyFormOpen(false);
+      setJourneyReviewOpen(false);
+      setActiveTab("history");
+    } catch (err) {
+      if (onNotify) onNotify(err?.message || "Erro ao atualizar jornada/regra.", "err");
+    }
   };
 
   const handleSaveAnchorDate = async (e) => {
     e.preventDefault();
-    await onMutateDb({
-      permission: "MANAGE_EMPLOYEES",
-      module: "COLABORADORES",
-      action: "ATUALIZAR_ANCORA_CICLO_COLABORADOR",
+    try {
+      await onMutateDb({
+        permission: "ASSIGN_EMPLOYEE_RULES",
+        module: "COLABORADORES",
+        action: "ATUALIZAR_ANCORA_CICLO_COLABORADOR",
       entityType: "EMPLOYEE",
       entityId: employee.id,
       unitId: mainUnitId,
@@ -780,6 +820,9 @@ export default function EmployeeDetailPage({
       },
     });
     setAnchorEditOpen(false);
+    } catch (err) {
+      if (onNotify) onNotify(err?.message || "Erro ao salvar data-âncora.", "err");
+    }
   };
 
   // ---------------------------------------------------------------------------
@@ -818,7 +861,7 @@ export default function EmployeeDetailPage({
       return;
     }
     onMutateDb({
-      permission: "MANAGE_EMPLOYEES",
+      permission: "MANAGE_EMPLOYEES_CONTRACT",
       module: "COLABORADORES",
       action: "EXCLUIR_ALOCACAO_COLABORADOR",
       entityType: "EMPLOYEE_ALLOCATION",
@@ -841,19 +884,14 @@ export default function EmployeeDetailPage({
 
   const handleConfirmDeleteEmployee = async () => {
     try {
-      if (supabaseClient) {
-        await ErpRepository.deleteEmployeePersonalData(supabaseClient, {
-          employeeId: employee.id,
-          unitId: mainUnitId,
-        });
-      }
       await onMutateDb({
-        permission: "MANAGE_EMPLOYEES",
+        permission: "DELETE_EMPLOYEES",
         module: "COLABORADORES",
         action: "EXCLUIR_COLABORADOR",
         entityType: "EMPLOYEE",
         entityId: employee.id,
         unitId: mainUnitId,
+        atomicMode: supabaseClient ? "delete" : null,
         summary: `Exclusão administrativa de ${employee.fullName} (${employee.registrationCode}). Matrícula bloqueada contra reutilização.`,
         updater: (draft) => {
           const occupiedPosIds = new Set(
@@ -907,7 +945,7 @@ export default function EmployeeDetailPage({
           },
         ]
       : []),
-    ...(canManageEmployees && !employee.terminationDate
+    ...(canManageContract && !employee.terminationDate
       ? [
           {
             id: "terminate",
@@ -1140,14 +1178,136 @@ export default function EmployeeDetailPage({
         </div>
       )}
 
-      {/* 2. DADOS PESSOAIS PROTEGIDOS (LGPD — Seção 12) */}
+      {/* 2. DADOS CADASTRAIS BÁSICOS + DADOS PESSOAIS PROTEGIDOS (LGPD — INC-05) */}
       {activeTab === "personal" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <Panel
+            title="Dados cadastrais básicos"
+            subtitle="Identificação nominal e vínculo administrativo no cadastro do colaborador."
+            action={
+              (canManageEmployees || canManageContract) &&
+              !isEditingBasic && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon="edit"
+                  onClick={() => setIsEditingBasic(true)}
+                >
+                  Editar cadastro básico
+                </Button>
+              )
+            }
+          >
+            {isEditingBasic ? (
+              <form onSubmit={handleSaveBasicData} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                {basicError && (
+                  <Alert tone="danger" title="Não foi possível salvar os dados básicos">
+                    {basicError}
+                  </Alert>
+                )}
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+                    gap: 10,
+                  }}
+                >
+                  <Field label="Nome completo" required error={piiFormErrors.fullName} style={{ gridColumn: "span 2" }}>
+                    {(id) => (
+                      <TextInput
+                        id={id}
+                        value={basicForm.fullName}
+                        onChange={(e) => setBasicForm({ ...basicForm, fullName: e.target.value })}
+                        invalid={Boolean(piiFormErrors.fullName)}
+                      />
+                    )}
+                  </Field>
+                  <Field label="Nome social">
+                    {(id) => (
+                      <TextInput
+                        id={id}
+                        value={basicForm.socialName}
+                        onChange={(e) => setBasicForm({ ...basicForm, socialName: e.target.value })}
+                      />
+                    )}
+                  </Field>
+                  <Field label="Matrícula externa">
+                    {(id) => (
+                      <TextInput
+                        id={id}
+                        value={basicForm.externalRegistrationCode}
+                        onChange={(e) =>
+                          setBasicForm({ ...basicForm, externalRegistrationCode: e.target.value })
+                        }
+                      />
+                    )}
+                  </Field>
+                  <Field label="Tipo de contrato" hint={!canManageContract ? "Exclusivo DP / RH" : undefined}>
+                    {(id) => (
+                      <Select
+                        id={id}
+                        disabled={!canManageContract}
+                        value={basicForm.contractType}
+                        onChange={(e) => setBasicForm({ ...basicForm, contractType: e.target.value })}
+                      >
+                        {CONTRACT_TYPES.map((ct) => (
+                          <option key={ct.code} value={ct.code}>
+                            {ct.label}
+                          </option>
+                        ))}
+                      </Select>
+                    )}
+                  </Field>
+                  <Field label="Data de admissão" hint={!canManageContract ? "Exclusivo DP / RH" : undefined}>
+                    {(id) => (
+                      <TextInput
+                        id={id}
+                        type="date"
+                        disabled={!canManageContract}
+                        value={basicForm.hireDate}
+                        onChange={(e) => setBasicForm({ ...basicForm, hireDate: e.target.value })}
+                      />
+                    )}
+                  </Field>
+                </div>
+                <Field label="Observações administrativas">
+                  {(id) => (
+                    <textarea
+                      id={id}
+                      rows={2}
+                      className="erp-textarea"
+                      value={basicForm.notes}
+                      onChange={(e) => setBasicForm({ ...basicForm, notes: e.target.value })}
+                    />
+                  )}
+                </Field>
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <Button variant="secondary" onClick={() => setIsEditingBasic(false)}>
+                    Cancelar
+                  </Button>
+                  <Button type="submit" variant="primary" icon="check" loading={basicSaving}>
+                    Salvar dados básicos
+                  </Button>
+                </div>
+              </form>
+            ) : (
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10 }}>
+                <InfoItem label="Nome completo" value={employee.fullName} />
+                <InfoItem label="Nome social" value={employee.socialName || "Não informado"} />
+                <InfoItem label="Matrícula interna" value={employee.registrationCode} />
+                <InfoItem label="Matrícula externa" value={employee.externalRegistrationCode || "Não informada"} />
+                <InfoItem label="Tipo de contrato" value={CONTRACT_TYPES.find((c) => c.code === employee.contractType)?.label || employee.contractType || "CLT"} />
+                <InfoItem label="Data de admissão" value={formatDateBR(employee.hireDate)} />
+                <InfoItem label="Observações administrativas" value={employee.notes || "Sem observações"} />
+              </div>
+            )}
+          </Panel>
+
           {!canViewPii ? (
             <Alert tone="warning" title="Acesso restrito a dados pessoais protegidos (LGPD)">
               Seu perfil não possui a permissão de consulta a dados pessoais protegidos (CPF, RG,
-              data de nascimento, contato e endereço). Apenas informações operacionais do vínculo e
-              da escala permanecem acessíveis.
+              data de nascimento, contato e endereço). Apenas os dados cadastrais básicos, vínculo e
+              escala permanecem acessíveis.
             </Alert>
           ) : piiLoading ? (
             <Panel title="Dados pessoais protegidos">
@@ -1158,7 +1318,7 @@ export default function EmployeeDetailPage({
                 </span>
               </div>
             </Panel>
-          ) : isEditingPii ? (
+          ) : isEditingPii && canEditPii ? (
             <Panel
               title="Editar dados pessoais protegidos"
               subtitle="Alterações cadastrais simples não geram movimentação profissional."
@@ -1190,25 +1350,6 @@ export default function EmployeeDetailPage({
                     gap: 10,
                   }}
                 >
-                  <Field label="Nome completo" required error={piiFormErrors.fullName} style={{ gridColumn: "span 2" }}>
-                    {(id) => (
-                      <TextInput
-                        id={id}
-                        value={basicForm.fullName}
-                        onChange={(e) => setBasicForm({ ...basicForm, fullName: e.target.value })}
-                        invalid={Boolean(piiFormErrors.fullName)}
-                      />
-                    )}
-                  </Field>
-                  <Field label="Nome social">
-                    {(id) => (
-                      <TextInput
-                        id={id}
-                        value={basicForm.socialName}
-                        onChange={(e) => setBasicForm({ ...basicForm, socialName: e.target.value })}
-                      />
-                    )}
-                  </Field>
                   <Field label="CPF" error={piiFormErrors.cpf}>
                     {(id) => (
                       <TextInput
@@ -1237,42 +1378,6 @@ export default function EmployeeDetailPage({
                         value={personalForm.birthDate}
                         onChange={(e) => setPersonalForm({ ...personalForm, birthDate: e.target.value })}
                         invalid={Boolean(piiFormErrors.birthDate)}
-                      />
-                    )}
-                  </Field>
-                  <Field label="Tipo de contrato">
-                    {(id) => (
-                      <Select
-                        id={id}
-                        value={basicForm.contractType}
-                        onChange={(e) => setBasicForm({ ...basicForm, contractType: e.target.value })}
-                      >
-                        {CONTRACT_TYPES.map((ct) => (
-                          <option key={ct.code} value={ct.code}>
-                            {ct.label}
-                          </option>
-                        ))}
-                      </Select>
-                    )}
-                  </Field>
-                  <Field label="Matrícula externa">
-                    {(id) => (
-                      <TextInput
-                        id={id}
-                        value={basicForm.externalRegistrationCode}
-                        onChange={(e) =>
-                          setBasicForm({ ...basicForm, externalRegistrationCode: e.target.value })
-                        }
-                      />
-                    )}
-                  </Field>
-                  <Field label="Data de admissão">
-                    {(id) => (
-                      <TextInput
-                        id={id}
-                        type="date"
-                        value={basicForm.hireDate}
-                        onChange={(e) => setBasicForm({ ...basicForm, hireDate: e.target.value })}
                       />
                     )}
                   </Field>
@@ -1496,18 +1601,6 @@ export default function EmployeeDetailPage({
                   </Field>
                 </div>
 
-                <Field label="Observações administrativas">
-                  {(id) => (
-                    <textarea
-                      id={id}
-                      rows={2}
-                      className="erp-textarea"
-                      value={basicForm.notes}
-                      onChange={(e) => setBasicForm({ ...basicForm, notes: e.target.value })}
-                    />
-                  )}
-                </Field>
-
                 <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
                   <Button
                     variant="secondary"
@@ -1519,7 +1612,7 @@ export default function EmployeeDetailPage({
                     Cancelar
                   </Button>
                   <Button type="submit" variant="primary" icon="check" loading={piiSaving}>
-                    Salvar dados cadastrais
+                    Salvar dados pessoais protegidos
                   </Button>
                 </div>
               </form>
@@ -1529,7 +1622,7 @@ export default function EmployeeDetailPage({
               title="Dados pessoais protegidos"
               subtitle="Acesso controlado conforme permissões administrativas e isolamento organizacional."
               action={
-                canManageEmployees && (
+                canEditPii && (
                   <Button
                     variant="primary"
                     size="sm"
@@ -1538,7 +1631,7 @@ export default function EmployeeDetailPage({
                   >
                     {piiLoadedOnce && !personalData.cpf && !personalData.phone
                       ? "Complementar cadastro"
-                      : "Editar dados"}
+                      : "Editar dados pessoais"}
                   </Button>
                 )
               }
@@ -1786,7 +1879,9 @@ export default function EmployeeDetailPage({
                         <option value="PROMOTION_TRANSFER">
                           Posto vago disponível ({vacantPositionsFiltered.length})
                         </option>
-                        <option value="CREATE_NEW_POS">Criar novo posto autorizado</option>
+                        {canCreatePositions && (
+                          <option value="CREATE_NEW_POS">Criar novo posto autorizado</option>
+                        )}
                       </Select>
                     )}
                   </Field>
@@ -1908,26 +2003,28 @@ export default function EmployeeDetailPage({
                   </div>
                 )}
 
-                <label
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 8,
-                    fontSize: "var(--erp-text-sm)",
-                    fontWeight: 600,
-                    cursor: "pointer",
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={movChangeJourney}
-                    onChange={(e) => {
-                      setMovChangeJourney(e.target.checked);
-                      setMovReviewOpen(false);
+                {(canAssignRules || canTransferEmployees) && (
+                  <label
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: "var(--erp-text-sm)",
+                      fontWeight: 600,
+                      cursor: "pointer",
                     }}
-                  />
-                  <span>Alterar também jornada ou regra de escala nesta movimentação (opcional)</span>
-                </label>
+                  >
+                    <input
+                      type="checkbox"
+                      checked={movChangeJourney}
+                      onChange={(e) => {
+                        setMovChangeJourney(e.target.checked);
+                        setMovReviewOpen(false);
+                      }}
+                    />
+                    <span>Alterar também jornada ou regra de escala nesta movimentação (opcional)</span>
+                  </label>
+                )}
 
                 {movChangeJourney && (
                   <div
@@ -2083,7 +2180,7 @@ export default function EmployeeDetailPage({
                 : "Regime de lotação"
             }
             action={
-              canManageEmployees &&
+              canManageContract &&
               !rateioFormOpen && (
                 <Button variant="secondary" size="sm" icon="sliders" onClick={() => setRateioFormOpen(true)}>
                   Configurar rateio
@@ -2361,7 +2458,7 @@ export default function EmployeeDetailPage({
           </div>
 
           {/* ALTERAÇÃO SOB DEMANDA DE JORNADA OU REGRA */}
-          {canTransferEmployees && (
+          {(canAssignRules || canTransferEmployees) && (
             <Panel
               title="Alteração de jornada ou regra de escala"
               subtitle="Preserva o posto atual e o histórico de vigências anteriores."
@@ -2529,7 +2626,7 @@ export default function EmployeeDetailPage({
               title="Continuidade técnica de ciclo"
               subtitle="Utilizada como referência inicial para regras rotativas quando não há histórico anterior no sistema."
               action={
-                canManageEmployees &&
+                (canAssignRules || canManageEmployees) &&
                 !anchorEditOpen && (
                   <Button variant="secondary" size="sm" icon="edit" onClick={() => setAnchorEditOpen(true)}>
                     Editar data-âncora

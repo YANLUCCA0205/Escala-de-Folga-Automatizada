@@ -11,9 +11,9 @@ import { evaluatePassword } from "../src/domain/passwordPolicy.js";
 
 function parseArgs(argv) {
   const out = {
-    email: "ygoncalvesmota@gmail.com",
-    password: "UniaoSuper#2026",
-    name: "Yan Lucca Gonçalves Mota",
+    email: String(process.env.ERP_DEV_EMAIL || "").trim(),
+    password: String(process.env.ERP_DEV_PASSWORD || ""),
+    name: String(process.env.ERP_DEV_NAME || "Administrador Local").trim(),
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -26,8 +26,16 @@ function parseArgs(argv) {
 
 async function main() {
   const args = parseArgs(process.argv);
-  const cleanEmail = String(args.email).trim().toLowerCase();
-  const password = String(args.password);
+  const cleanEmail = String(args.email || "").trim().toLowerCase();
+  const password = String(args.password || "");
+
+  if (!cleanEmail || !cleanEmail.includes("@") || !password) {
+    console.error(
+      'Uso: node scripts/set-user-password.mjs --email usuario@dominio --password "SenhaForte#2026!" [--name "Nome Completo"]\n' +
+        "Ou defina ERP_DEV_EMAIL e ERP_DEV_PASSWORD no ambiente."
+    );
+    process.exit(1);
+  }
 
   const evalResult = evaluatePassword(password, { email: cleanEmail, fullName: args.name });
   if (!evalResult.valid) {

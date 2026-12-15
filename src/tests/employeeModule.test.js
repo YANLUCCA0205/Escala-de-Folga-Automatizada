@@ -264,45 +264,46 @@ test("EMP-04 (PostgreSQL Real): Geração automática de matrícula sem reutiliz
   );
   await asUser(db, claims(master), () => db.query("select public.complete_activation()"));
 
-  const mk = async (email, name, role, units) => {
+  const mk = async (email, name, role, units, scopeType = "UNIT") => {
     const u = await createAuthUser(db, email);
     await asService(db, () =>
-      db.query("select public.admin_create_profile($1,$2,$3,$4,$5,$6,'{}','{}')", [
-        master.id, u.id, email, name, role, units,
-      ])
+      db.query(
+        "select public.admin_create_profile($1,$2,$3,$4,$5,$6,'{}','{}',$7,'[]'::jsonb,null)",
+        [master.id, u.id, email, name, role, units, scopeType]
+      )
     );
     await asUser(db, claims(u), () => db.query("select public.complete_activation()"));
     return u;
   };
 
-  const managerLj03 = await mk("mgr03@teste.invalid", "Gerente 03", "MANAGER", ["LOJA_03"]);
-  const operatorLj03 = await mk("op03@teste.invalid", "Operador 03", "OPERATOR", ["LOJA_03"]);
-  const managerLj01 = await mk("mgr01@teste.invalid", "Gerente 01", "MANAGER", ["LOJA_01"]);
-  const viewerLj03 = await mk("view03@teste.invalid", "Viewer 03", "VIEWER", ["LOJA_03"]);
+  const hrLj03 = await mk("hr03@teste.invalid", "RH 03", "HR", ["LOJA_03"], "UNIT");
+  const managerLj03 = await mk("mgr03@teste.invalid", "Gerente 03", "MANAGER", ["LOJA_03"], "UNIT");
+  const dpAuxLj03 = await mk("dpaux03@teste.invalid", "Aux DP 03", "DP_ASSISTANT", ["LOJA_03"], "UNIT");
+  const hrLj01 = await mk("hr01@teste.invalid", "RH 01", "HR", ["LOJA_01"], "UNIT");
 
   await asService(db, () =>
     db.query("insert into public.erp_partitions (scope,kind,period,data) values ('LOJA_03','employees','','{\"employees\":[{\"id\":\"EMP_LEGADO\",\"registrationCode\":\"MAT-10001\",\"fullName\":\"LEGADO PRESERVADO\"}]}'::jsonb)")
   );
 
   // 1. Alocação automática salta matrícula legada existente (MAT-10001 -> MAT-10002), é idempotente e nunca reutiliza
-  const alloc1 = await asUser(db, claims(managerLj03), () =>
+  const alloc1 = await asUser(db, claims(hrLj03), () =>
     rpc(db, "erp_allocate_employee_registration", ["EMP_NEW_1", "LOJA_03"])
   );
   assert.equal(alloc1.rows[0].r.ok, true);
   assert.equal(alloc1.rows[0].r.registrationCode, "MAT-10002");
 
-  const alloc1Repeat = await asUser(db, claims(managerLj03), () =>
+  const alloc1Repeat = await asUser(db, claims(hrLj03), () =>
     rpc(db, "erp_allocate_employee_registration", ["EMP_NEW_1", "LOJA_03"])
   );
   assert.equal(alloc1Repeat.rows[0].r.registrationCode, "MAT-10002");
 
-  const alloc2 = await asUser(db, claims(managerLj03), () =>
+  const alloc2 = await asUser(db, claims(hrLj03), () =>
     rpc(db, "erp_allocate_employee_registration", ["EMP_NEW_2", "LOJA_03"])
   );
   assert.equal(alloc2.rows[0].r.registrationCode, "MAT-10003");
 
   // 2. Tentativa de alteração manual da matrícula de colaborador existente em erp_save_batch é recusada
-  const tamper = await asUser(db, claims(managerLj03), () =>
+  const tamper = await asUser(db, claims(hrLj03), () =>
     rpc(db, "erp_save_batch", [
       JSON.stringify([
         {
@@ -323,7 +324,7 @@ test("EMP-04 (PostgreSQL Real): Geração automática de matrícula sem reutiliz
   assert.equal(tamper.rows[0].r.error, "REGISTRATION_CODE_IMMUTABLE");
 
   // 3. erp_save_batch remove chaves PII caso enviadas acidentalmente em partições
-  const saveWithAccidentalPii = await asUser(db, claims(managerLj03), () =>
+  const saveWithAccidentalPii = await asUser(db, claims(hrLj03), () =>
     rpc(db, "erp_save_batch", [
       JSON.stringify([
         {
@@ -353,15 +354,15 @@ test("EMP-04 (PostgreSQL Real): Geração automática de matrícula sem reutiliz
   assert.equal("cpf" in partRow.rows[0].data.employees[0], false);
   assert.equal("rg" in partRow.rows[0].data.employees[0], false);
 
-  // 4. Dados pessoais (PII): validação de CPF, unicidade, RBAC e isolamento de unidade
-  const badCpf = await asUser(db, claims(managerLj03), () =>
+  // 4. Dados pessoais (PII): validação de CPF, unicidade, RBAC V2 e isolamento de unidade
+  const badCpf = await asUser(db, claims(hrLj03), () =>
     rpc(db, "erp_upsert_employee_personal_data", [
       JSON.stringify({ employeeId: "EMP_NEW_1", unitId: "LOJA_03", isNew: true, cpf: "111.111.111-11" }),
     ])
   );
   assert.equal(badCpf.rows[0].r.error, "INVALID_CPF");
 
-  const okPii = await asUser(db, claims(managerLj03), () =>
+  const okPii = await asUser(db, claims(hrLj03), () =>
     rpc(db, "erp_upsert_employee_personal_data", [
       JSON.stringify({
         employeeId: "EMP_NEW_1",
@@ -376,15 +377,15 @@ test("EMP-04 (PostgreSQL Real): Geração automática de matrícula sem reutiliz
   );
   assert.equal(okPii.rows[0].r.ok, true);
 
-  const dupCpf = await asUser(db, claims(managerLj03), () =>
+  const dupCpf = await asUser(db, claims(hrLj03), () =>
     rpc(db, "erp_upsert_employee_personal_data", [
       JSON.stringify({ employeeId: "EMP_NEW_2", unitId: "LOJA_03", isNew: true, cpf: "529.982.247-25" }),
     ])
   );
   assert.equal(dupCpf.rows[0].r.error, "DUPLICATE_CPF");
 
-  // OPERATOR sem VIEW_EMPLOYEE_PII e VIEWER e Gerente de outra unidade não lêem PII
-  for (const who of [operatorLj03, viewerLj03, managerLj01]) {
+  // MANAGER, DP_ASSISTANT e RH de outra unidade não lêem PII da LOJA_03
+  for (const who of [managerLj03, dpAuxLj03, hrLj01]) {
     const r = await asUser(db, claims(who), () =>
       rpc(db, "erp_get_employee_personal_data", ["EMP_NEW_1", "LOJA_03"])
     );
@@ -392,18 +393,17 @@ test("EMP-04 (PostgreSQL Real): Geração automática de matrícula sem reutiliz
     assert.ok(["FORBIDDEN", "FORBIDDEN_UNIT"].includes(r.rows[0].r.error));
   }
 
-  // Gerente autorizado da LOJA_03 lê normalmente
-  const readOk = await asUser(db, claims(managerLj03), () =>
+  // RH autorizado da LOJA_03 lê normalmente
+  const readOk = await asUser(db, claims(hrLj03), () =>
     rpc(db, "erp_get_employee_personal_data", ["EMP_NEW_1", "LOJA_03"])
   );
   assert.equal(readOk.rows[0].r.ok, true);
   assert.equal(readOk.rows[0].r.data.cpf, "529.982.247-25");
 
-  // Perfil MASTER tem acesso garantido à consulta, edição de dados pessoais protegidos e matrícula
-  // mesmo se erp_role_permissions ainda não possuir VIEW_EMPLOYEE_PII explícita
+  // MASTER mantém acesso mesmo com permissões ausentes na tabela
   await asService(db, () =>
     db.query(
-      "delete from public.erp_role_permissions where role = 'MASTER' and permission in ('VIEW_EMPLOYEE_PII', 'MANAGE_EMPLOYEES')"
+      "delete from public.erp_role_permissions where role = 'MASTER' and permission in ('VIEW_EMPLOYEE_PII', 'MANAGE_EMPLOYEES_CONTRACT')"
     )
   );
   try {
@@ -432,7 +432,7 @@ test("EMP-04 (PostgreSQL Real): Geração automática de matrícula sem reutiliz
   } finally {
     await asService(db, () =>
       db.query(
-        "insert into public.erp_role_permissions (role, permission) values ('MASTER','VIEW_EMPLOYEE_PII'), ('MASTER','MANAGE_EMPLOYEES') on conflict do nothing"
+        "insert into public.erp_role_permissions (role, permission) values ('MASTER','VIEW_EMPLOYEE_PII'), ('MASTER','MANAGE_EMPLOYEES_CONTRACT') on conflict do nothing"
       )
     );
   }
@@ -468,7 +468,7 @@ test("EMP-04 (PostgreSQL Real): Geração automática de matrícula sem reutiliz
     rpc(db, "erp_delete_employee_personal_data", ["EMP_NEW_1", "LOJA_03"])
   );
   assert.equal(delPii.rows[0].r.ok, true);
-  const alloc3 = await asUser(db, claims(managerLj03), () =>
+  const alloc3 = await asUser(db, claims(hrLj03), () =>
     rpc(db, "erp_allocate_employee_registration", ["EMP_NEW_3", "LOJA_03"])
   );
   assert.equal(alloc3.rows[0].r.registrationCode, "MAT-10005");

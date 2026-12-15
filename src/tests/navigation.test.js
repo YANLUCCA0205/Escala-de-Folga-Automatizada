@@ -23,21 +23,29 @@ test("NAV-01: Estrutura lateral organiza exatamente as 5 áreas funcionais corpo
   );
 });
 
-test("NAV-02: Filtragem por permissão oculta grupo Administração para OPERATOR/VIEWER e exibe integralmente para MASTER", () => {
-  const viewerGroups = filterNavGroupsByPermissions(NAV_GROUPS, "VIEWER");
+test("NAV-02: Filtragem por permissão V2 oculta Administração e respeita exclusividades de cada perfil", () => {
+  const empGroups = filterNavGroupsByPermissions(NAV_GROUPS, "EMPLOYEE");
   assert.equal(
-    viewerGroups.some((g) => g.id === "administration"),
+    empGroups.some((g) => g.id === "administration"),
     false,
-    "VIEWER não deve enxergar o grupo Administração"
+    "EMPLOYEE não deve enxergar o grupo Administração"
   );
+  const empIds = empGroups.flatMap((g) => g.items.map((i) => i.id));
+  assert.deepEqual(empIds, ["my_profile_info", "schedules"]);
 
-  const adminGroups = filterNavGroupsByPermissions(NAV_GROUPS, "ADMIN");
-  const adminSec = adminGroups.find((g) => g.id === "administration");
-  assert.ok(adminSec, "ADMIN enxerga Administração restrita a Auditoria e Matriz de Perfis");
+  const dirGroups = filterNavGroupsByPermissions(NAV_GROUPS, "HR_DIRECTOR");
+  const dirAdminSec = dirGroups.find((g) => g.id === "administration");
+  assert.ok(dirAdminSec, "HR_DIRECTOR enxerga Administração restrita a Auditoria e Matriz de Perfis");
   assert.deepEqual(
-    adminSec.items.map((i) => i.id),
+    dirAdminSec.items.map((i) => i.id),
     ["admin_roles", "admin_audit"]
   );
+
+  const mgrDisabled = filterNavGroupsByPermissions(NAV_GROUPS, "MANAGER", { allowSwapSuggestions: false });
+  assert.equal(mgrDisabled.flatMap((g) => g.items.map((i) => i.id)).includes("my_swap_requests"), false);
+
+  const mgrEnabled = filterNavGroupsByPermissions(NAV_GROUPS, "MANAGER", { allowSwapSuggestions: true });
+  assert.ok(mgrEnabled.flatMap((g) => g.items.map((i) => i.id)).includes("my_swap_requests"));
 
   const masterGroups = filterNavGroupsByPermissions(NAV_GROUPS, "MASTER");
   const masterAdminSec = masterGroups.find((g) => g.id === "administration");

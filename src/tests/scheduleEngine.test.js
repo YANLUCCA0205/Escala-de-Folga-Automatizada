@@ -29,7 +29,6 @@ import {
   calculateEmployeeMonthlyWorkload,
   isScheduleLockedForEditing,
   reopenPublishedSchedule,
-  getEffectiveRuleForDate,
   computeEmployeeRotationRanks,
   formatShiftScheduleDisplay,
   STANDARD_5X2_SCHEDULE_RULES,

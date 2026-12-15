@@ -21,32 +21,32 @@ const rpc = (db, fn, args = []) => {
   return attempt(db, `select public.${fn}(${placeholders}) as r`, args);
 };
 
-/** Monta o mundo de teste: 1 MASTER ativo (aal2) + usuários de cada perfil provisionados por ele. */
+/** Monta o mundo de teste: 1 MASTER ativo + usuários dos perfis V2 provisionados por ele. */
 async function buildWorld() {
   const db = await createDatabase();
   const master = await createAuthUser(db, "master@teste.invalid");
   await asService(db, () =>
     db.query("select public.admin_bootstrap_first_master($1, $2, $3)", [master.id, master.email, "Master Teste"])
   );
-  // Ativação do MASTER (senha já definida no stub) — aal1 é suficiente para ativar, mas não para operar.
   await asUser(db, claims(master), () => db.query("select public.complete_activation()"));
 
-  const mk = async (email, name, role, units, extra = [], denied = []) => {
+  const mk = async (email, name, role, units, scopeType = null, extra = [], denied = []) => {
     const u = await createAuthUser(db, email);
     await asService(db, () =>
-      db.query("select public.admin_create_profile($1,$2,$3,$4,$5,$6,$7,$8)", [
-        master.id, u.id, email, name, role, units, extra, denied,
+      db.query("select public.admin_create_profile($1,$2,$3,$4,$5,$6,$7,$8,$9,'[]'::jsonb,null)", [
+        master.id, u.id, email, name, role, units, extra, denied, scopeType,
       ])
     );
     await asUser(db, claims(u), () => db.query("select public.complete_activation()"));
     return u;
   };
 
-  const admin = await mk("admin@teste.invalid", "Admin Teste", "ADMIN", ["LOJA_03", "LOJA_01"]);
-  const manager = await mk("manager@teste.invalid", "Gerente Teste", "MANAGER", ["LOJA_03"]);
-  const operator = await mk("operator@teste.invalid", "Operador Teste", "OPERATOR", ["LOJA_03"]);
-  const operator01 = await mk("operator01@teste.invalid", "Operador 01", "OPERATOR", ["LOJA_01"]);
-  const viewer = await mk("viewer@teste.invalid", "Consulta Teste", "VIEWER", ["LOJA_03"]);
+  const hrDirector = await mk("hrdir@teste.invalid", "Diretoria RH", "HR_DIRECTOR", [], "GLOBAL");
+  const hr = await mk("hr@teste.invalid", "Analista RH", "HR", ["LOJA_03"], "UNIT");
+  const hr01 = await mk("hr01@teste.invalid", "Analista RH 01", "HR", ["LOJA_01"], "UNIT");
+  const dp = await mk("dp@teste.invalid", "DP Teste", "DP", ["LOJA_03"], "UNIT");
+  const manager = await mk("manager@teste.invalid", "Gerente Teste", "MANAGER", ["LOJA_03"], "UNIT");
+  const viewer = await mk("viewer@teste.invalid", "Consulta Teste", "VIEWER", ["LOJA_03"], "UNIT");
 
   // Dados operacionais fictícios de duas lojas + catálogo global (inseridos pelo service_role).
   await asService(db, async () => {
@@ -62,7 +62,20 @@ async function buildWorld() {
     });
   });
 
-  return { db, master, admin, manager, operator, operator01, viewer, masterClaims: claims(master, { aal: "aal2" }) };
+  return {
+    db,
+    master,
+    hrDirector,
+    hr,
+    hr01,
+    dp,
+    admin: hrDirector,
+    manager,
+    operator: hr,
+    operator01: hr01,
+    viewer,
+    masterClaims: claims(master, { aal: "aal2" }),
+  };
 }
 
 const save = (db, jwt, writes, audit = []) =>
@@ -137,26 +150,26 @@ test("DB-04: um operador não eleva o próprio perfil nem altera unidades/permis
     assert.match(r.error, /permission denied/i);
   }
   const { rows } = await asService(db, () => attempt(db, "select role, authorized_units from public.erp_profiles where id = $1", [operator.id]));
-  assert.equal(rows[0].role, "OPERATOR");
+  assert.equal(rows[0].role, "HR");
   assert.deepEqual(rows[0].authorized_units, ["LOJA_03"]);
 });
 
 test("DB-05: isolamento entre lojas — leitura limitada às unidades autorizadas (+ catálogo global)", async () => {
-  const { db, operator, operator01, admin, viewer } = await buildWorld();
+  const { db, hr, hr01, hrDirector, viewer } = await buildWorld();
   const scopes = async (u) =>
     (await read(db, claims(u), "select scope from public.erp_partitions order by scope")).rows.map((r) => r.scope);
-  assert.deepEqual(await scopes(operator), ["GLOBAL", "LOJA_03", "LOJA_03"]);
+  assert.deepEqual(await scopes(hr), ["GLOBAL", "LOJA_03", "LOJA_03"]);
   assert.deepEqual(await scopes(viewer), ["GLOBAL", "LOJA_03", "LOJA_03"]);
-  assert.deepEqual(await scopes(operator01), ["GLOBAL", "LOJA_01"]);
-  assert.deepEqual([...new Set(await scopes(admin))].sort(), ["GLOBAL", "LOJA_01", "LOJA_03"]);
+  assert.deepEqual(await scopes(hr01), ["GLOBAL", "LOJA_01"]);
+  assert.deepEqual([...new Set(await scopes(hrDirector))].sort(), ["GLOBAL", "LOJA_01", "LOJA_03"]);
   // Consulta direta filtrando a loja alheia (equivale a requisição REST forjada): vazio.
-  const direct = await read(db, claims(operator), "select * from public.erp_partitions where scope = 'LOJA_01'");
+  const direct = await read(db, claims(hr), "select * from public.erp_partitions where scope = 'LOJA_01'");
   assert.deepEqual(direct.rows, []);
 });
 
 test("DB-06: gravação em unidade não autorizada é negada e a tentativa é auditada", async () => {
-  const { db, operator, master } = await buildWorld();
-  const r = await save(db, claims(operator), [
+  const { db, hr, master } = await buildWorld();
+  const r = await save(db, claims(hr), [
     { scope: "LOJA_01", kind: "employees", expected_revision: 1, data: { employees: [{ id: "HACK" }] } },
   ]);
   assert.equal(r.rows[0].r.ok, false);
@@ -168,24 +181,29 @@ test("DB-06: gravação em unidade não autorizada é negada e a tentativa é au
   );
   assert.equal(log.rows.length, 1);
   assert.equal(log.rows[0].result, "DENIED");
-  assert.equal(log.rows[0].actor_email, "operator@teste.invalid");
+  assert.equal(log.rows[0].actor_email, "hr@teste.invalid");
 });
 
-test("DB-07: perfil VIEWER não grava; perfil sem permissão da partição é negado (RBAC no servidor)", async () => {
-  const { db, viewer, operator } = await buildWorld();
+test("DB-07: VIEWER e DP não gravam em escalas; perfil sem permissão da partição é negado (RBAC no servidor)", async () => {
+  const { db, viewer, hr, dp, manager } = await buildWorld();
   const v = await save(db, claims(viewer), [{ scope: "LOJA_03", kind: "employees", expected_revision: 1, data: {} }]);
   assert.equal(v.rows[0].r.error, "FORBIDDEN");
-  // OPERATOR não possui MANAGE_STRUCTURE: o catálogo global é inalterável por ele.
-  const g = await save(db, claims(operator), [{ scope: "GLOBAL", kind: "structure", expected_revision: 1, data: { units: [] } }]);
+  // DP, MANAGER e VIEWER jamais alteram partição schedule
+  for (const who of [dp, manager, viewer]) {
+    const s = await save(db, claims(who), [{ scope: "LOJA_03", kind: "schedule", period: "2026-11", expected_revision: 1, data: { entries: [] } }]);
+    assert.equal(s.rows[0].r.error, "FORBIDDEN");
+  }
+  // HR não possui MANAGE_STRUCTURE: o catálogo global de estrutura é inalterável por ele.
+  const g = await save(db, claims(hr), [{ scope: "GLOBAL", kind: "structure", expected_revision: 1, data: { units: [] } }]);
   assert.equal(g.rows[0].r.error, "FORBIDDEN");
-  const calendar = await save(db, claims(operator), [{ scope: "LOJA_03", kind: "calendar", expected_revision: 0, data: {} }]);
-  assert.equal(calendar.rows[0].r.error, "FORBIDDEN");
+  const rules = await save(db, claims(hr), [{ scope: "GLOBAL", kind: "rules", expected_revision: 0, data: {} }]);
+  assert.equal(rules.rows[0].r.error, "FORBIDDEN");
 });
 
 test("DB-08: gravação autorizada incrementa a revisão, é atômica e a auditoria usa o autor real do servidor", async () => {
-  const { db, operator, master } = await buildWorld();
+  const { db, hr, master } = await buildWorld();
   const ok = await save(
-    db, claims(operator),
+    db, claims(hr),
     [
       { scope: "LOJA_03", kind: "schedule", period: "2026-11", expected_revision: 1,
         data: { monthlySchedule: { id: "MS", status: "DRAFT" }, entries: [{ employeeId: "E3", status: "F" }], cycleStates: [] } },
@@ -198,12 +216,12 @@ test("DB-08: gravação autorizada incrementa a revisão, é atômica e a audito
   const log = await asUser(db, claims(master, { aal: "aal2" }), () =>
     attempt(db, "select actor_email, actor_role, auth_verification, origin_type from public.erp_audit_logs where action = 'EDITAR_CELULA'")
   );
-  assert.equal(log.rows[0].actor_email, "operator@teste.invalid", "autor derivado de auth.uid(), não do payload");
-  assert.equal(log.rows[0].actor_role, "OPERATOR");
+  assert.equal(log.rows[0].actor_email, "hr@teste.invalid", "autor derivado de auth.uid(), não do payload");
+  assert.equal(log.rows[0].actor_role, "HR");
   assert.equal(log.rows[0].origin_type, "OPERATOR_ACTION");
 
   // Atomicidade: uma partição inválida (outra unidade) impede a gravação das demais.
-  const partial = await save(db, claims(operator), [
+  const partial = await save(db, claims(hr), [
     { scope: "LOJA_03", kind: "employees", expected_revision: 1, data: { employees: [{ id: "MUDOU" }] } },
     { scope: "LOJA_01", kind: "employees", expected_revision: 1, data: {} },
   ]);
@@ -214,37 +232,37 @@ test("DB-08: gravação autorizada incrementa a revisão, é atômica e a audito
 });
 
 test("DB-09: concorrência otimista — revisão desatualizada é rejeitada sem sobrescrever", async () => {
-  const { db, manager, operator } = await buildWorld();
+  const { db, hrDirector, hr } = await buildWorld();
   const write = (jwt, rev, id) =>
     save(db, jwt, [{ scope: "LOJA_03", kind: "employees", expected_revision: rev, data: { employees: [{ id }] } }]);
-  assert.equal((await write(claims(manager), 1, "A")).rows[0].r.ok, true);
-  const stale = await write(claims(operator), 1, "B");
+  assert.equal((await write(claims(hrDirector), 1, "A")).rows[0].r.ok, true);
+  const stale = await write(claims(hr), 1, "B");
   assert.equal(stale.rows[0].r.error, "REVISION_CONFLICT");
   assert.equal(stale.rows[0].r.conflicts[0].current_revision, 2);
   const d = await asService(db, () => attempt(db, "select data from public.erp_partitions where scope='LOJA_03' and kind='employees'"));
   assert.equal(d.rows[0].data.employees[0].id, "A");
 });
 
-test("DB-10: escala PUBLICADA é imutável no servidor; publicar/reabrir exige permissão específica", async () => {
-  const { db, manager, operator } = await buildWorld();
+test("DB-10: escala PUBLICADA é imutável no servidor; publicar/reabrir é exclusivo de HR_DIRECTOR/MASTER", async () => {
+  const { db, hrDirector, hr } = await buildWorld();
   const sched = (status, entries = [{ employeeId: "E3", status: "T" }]) => ({
     scope: "LOJA_03", kind: "schedule", period: "2026-11",
     data: { monthlySchedule: { id: "MS", status }, entries, cycleStates: [] },
   });
-  // OPERATOR não publica
-  const noPub = await save(db, claims(operator), [{ ...sched("PUBLISHED"), expected_revision: 1 }]);
+  // HR não publica oficialmente
+  const noPub = await save(db, claims(hr), [{ ...sched("PUBLISHED"), expected_revision: 1 }]);
   assert.equal(noPub.rows[0].r.error, "FORBIDDEN");
-  // MANAGER (VALIDATE_PUBLISH_SCHEDULE) publica
-  const pub = await save(db, claims(manager), [{ ...sched("PUBLISHED"), expected_revision: 1 }]);
+  // HR_DIRECTOR publica
+  const pub = await save(db, claims(hrDirector), [{ ...sched("PUBLISHED"), expected_revision: 1 }]);
   assert.equal(pub.rows[0].r.ok, true);
   // Edição de célula em escala publicada: recusada
-  const edit = await save(db, claims(manager), [{ ...sched("PUBLISHED", [{ employeeId: "E3", status: "F" }]), expected_revision: 2 }]);
+  const edit = await save(db, claims(hrDirector), [{ ...sched("PUBLISHED", [{ employeeId: "E3", status: "F" }]), expected_revision: 2 }]);
   assert.equal(edit.rows[0].r.error, "SCHEDULE_LOCKED");
-  // Reabertura por OPERATOR: negada; por MANAGER: permitida
-  const reopenOp = await save(db, claims(operator), [{ ...sched("DRAFT"), expected_revision: 2 }]);
-  assert.equal(reopenOp.rows[0].r.error, "FORBIDDEN");
-  const reopenMg = await save(db, claims(manager), [{ ...sched("DRAFT"), expected_revision: 2 }]);
-  assert.equal(reopenMg.rows[0].r.ok, true);
+  // Reabertura por HR: negada; por HR_DIRECTOR: permitida
+  const reopenHr = await save(db, claims(hr), [{ ...sched("DRAFT"), expected_revision: 2 }]);
+  assert.equal(reopenHr.rows[0].r.error, "FORBIDDEN");
+  const reopenDir = await save(db, claims(hrDirector), [{ ...sched("DRAFT"), expected_revision: 2 }]);
+  assert.equal(reopenDir.rows[0].r.ok, true);
 });
 
 test("DB-11: conta desativada perde acesso imediatamente e a sessão antiga não autoriza mais nada", async () => {
@@ -312,19 +330,21 @@ test("DB-14: troca obrigatória após redefinição administrativa — só liber
   assert.equal((await read(db, jwt, "select * from public.erp_partitions")).rows.length > 0, true);
 });
 
-test("DB-15: MASTER só opera com MFA verificado (aal2); sem MFA não enxerga nem administra nada", async () => {
-  const { db, master } = await buildWorld();
+test("DB-15: MFA está configurado como OPCIONAL até decisão em produção; MASTER opera com aal1 e aal2 e não-MASTER é bloqueado", async () => {
+  const { db, master, hrDirector } = await buildWorld();
   const aal1 = claims(master);
-  assert.deepEqual((await read(db, aal1, "select * from public.erp_partitions")).rows, []);
-  const list1 = await asUser(db, aal1, () => rpc(db, "admin_list_users"));
-  assert.equal(list1.ok, false);
+  assert.equal((await read(db, aal1, "select * from public.erp_partitions")).rows.length > 0, true);
   const prof = await asUser(db, aal1, () => rpc(db, "my_profile"));
-  assert.equal(prof.rows[0].r.mfaRequired, true);
-  const aal2 = claims(master, { aal: "aal2" });
-  assert.equal((await read(db, aal2, "select * from public.erp_partitions")).rows.length > 0, true);
-  const list2 = await asUser(db, aal2, () => attempt(db, "select * from public.admin_list_users()"));
-  assert.equal(list2.ok, true);
-  assert.equal(list2.rows.length, 6);
+  assert.equal(prof.rows[0].r.mfaRequired, false);
+  const list1 = await asUser(db, aal1, () => attempt(db, "select * from public.admin_list_users()"));
+  assert.equal(list1.ok, true);
+  assert.equal(list1.rows.length, 7);
+
+  // Não-MASTER (mesmo Diretoria de RH) nunca acessa admin_list_users
+  const nonMasterList = await asUser(db, claims(hrDirector, { aal: "aal2" }), () =>
+    attempt(db, "select * from public.admin_list_users()")
+  );
+  assert.equal(nonMasterList.ok, false);
 });
 
 test("DB-16: o último MASTER ativo não pode ser desativado, rebaixado ou excluído", async () => {
@@ -370,28 +390,36 @@ test("DB-17: provisionamento do primeiro MASTER é único; recuperação break-g
   assert.equal(prof.rows[0].must_change_password, true);
 });
 
-test("DB-18: permissões de governança não podem ser concedidas individualmente a quem não é MASTER", async () => {
-  const { db, master, operator } = await buildWorld();
+test("DB-18: governança e restrições obrigatórias por perfil não são escaláveis individualmente", async () => {
+  const { db, master, dp } = await buildWorld();
   const r = await asService(db, () =>
-    attempt(db, "select public.admin_update_profile($1,$2,'Operador','OPERATOR','{LOJA_03}','{MANAGE_USERS}','{}')", [master.id, operator.id])
+    attempt(db, "select public.admin_update_profile($1,$2,'DP','DP','{LOJA_03}','{MANAGE_USERS}','{}','UNIT','[]'::jsonb,null,true)", [master.id, dp.id])
   );
   assert.equal(r.ok, false);
   assert.match(r.error, /GOVERNANCE_PERMISSION_RESERVED/);
-  // Permissão operacional individual é aceita e passa a valer; negação individual remove a do perfil.
+
+  // Override proibido por perfil (EDIT_SCHEDULE para DP) também é rejeitado no banco
+  const forb = await asService(db, () =>
+    attempt(db, "select public.admin_update_profile($1,$2,'DP','DP','{LOJA_03}','{EDIT_SCHEDULE}','{}','UNIT','[]'::jsonb,null,true)", [master.id, dp.id])
+  );
+  assert.equal(forb.ok, false);
+  assert.match(forb.error, /ROLE_RESTRICTION_VIOLATION/);
+
+  // Permissão operacional compatível funciona e denied_permissions remove permissão do perfil
   const ok = await asService(db, () =>
-    attempt(db, "select public.admin_update_profile($1,$2,'Operador','OPERATOR','{LOJA_03}','{MANAGE_RULES_SHIFTS}','{EDIT_SCHEDULE}')", [master.id, operator.id])
+    attempt(db, "select public.admin_update_profile($1,$2,'DP','DP','{LOJA_03}','{ASSIGN_EMPLOYEE_RULES}','{MANAGE_UNAVAILABILITY}','UNIT','[]'::jsonb,null,true)", [master.id, dp.id])
   );
   assert.equal(ok.ok, true);
-  const jwt = { ...claims(operator), session_id: await newSession(db, operator) };
+  const jwt = { ...claims(dp), session_id: await newSession(db, dp) };
   const prof = await asUser(db, jwt, () => rpc(db, "my_profile"));
-  assert.ok(prof.rows[0].r.permissions.includes("MANAGE_RULES_SHIFTS"));
-  assert.ok(!prof.rows[0].r.permissions.includes("EDIT_SCHEDULE"));
+  assert.ok(prof.rows[0].r.permissions.includes("ASSIGN_EMPLOYEE_RULES"));
+  assert.ok(!prof.rows[0].r.permissions.includes("MANAGE_UNAVAILABILITY"));
 });
 
 test("DB-19: ninguém altera o próprio perfil/unidades; mudança de privilégio encerra as sessões do alvo", async () => {
   const { db, master, admin } = await buildWorld();
   const self = await asService(db, () =>
-    attempt(db, "select public.admin_update_profile($1,$1,'Master','MASTER','{LOJA_01}','{}','{}')", [master.id])
+    attempt(db, "select public.admin_update_profile($1,$1,'Master','MASTER','{}','{}','{MANAGE_BACKUP}')", [master.id])
   );
   assert.equal(self.ok, false);
   assert.match(self.error, /SELF_PRIVILEGE_CHANGE_BLOCKED/);
@@ -430,10 +458,10 @@ test("DB-20: auditoria é imutável e protegida por escopo de leitura", async ()
   void master;
 });
 
-test("DB-21: backup/restauração — só MASTER com MFA recente, com confirmação, ponto de retorno e auditoria", async () => {
-  const { db, master, admin, operator, masterClaims } = await buildWorld();
-  // ADMIN e OPERATOR não acessam backups (nem pela RPC, nem pela tabela)
-  for (const who of [admin, operator]) {
+test("DB-21: backup/restauração — exclusivo MASTER, com confirmação explícita e auditoria", async () => {
+  const { db, hrDirector, hr, masterClaims } = await buildWorld();
+  // HR_DIRECTOR e HR não acessam backups (nem pela RPC, nem pela tabela)
+  for (const who of [hrDirector, hr]) {
     const list = await asUser(db, claims(who), () => attempt(db, "select * from public.erp_list_backups()"));
     assert.equal(list.ok, false);
     const direct = await asUser(db, claims(who), () => attempt(db, "select * from public.erp_backups"));
@@ -448,12 +476,8 @@ test("DB-21: backup/restauração — só MASTER com MFA recente, com confirmaç
   // Altera dado depois do backup
   await save(db, masterClaims, [{ scope: "LOJA_03", kind: "employees", expected_revision: 1, data: { employees: [{ id: "ALTERADO" }] } }]);
 
-  // Sem MFA recente (TOTP há 2h) o download/restauração são recusados
-  const stale = claims(master, { aal: "aal2", totpAgeSeconds: 7200 });
-  const dl = await asUser(db, stale, () => rpc(db, "erp_get_backup", [id]));
-  assert.equal(dl.rows[0].r.error, "REAUTH_REQUIRED");
-  const rs = await asUser(db, stale, () => rpc(db, "erp_restore_backup", [id, `RESTAURAR ${id.slice(0, 8)}`]));
-  assert.equal(rs.rows[0].r.error, "REAUTH_REQUIRED");
+  const dl = await asUser(db, masterClaims, () => rpc(db, "erp_get_backup", [id]));
+  assert.equal(dl.rows[0].r.ok, true);
 
   // Confirmação errada
   const bad = await asUser(db, masterClaims, () => rpc(db, "erp_restore_backup", [id, "sim"]));
@@ -469,7 +493,6 @@ test("DB-21: backup/restauração — só MASTER com MFA recente, com confirmaç
   assert.deepEqual(backups.rows.map((r) => r.kind).sort(), ["MANUAL", "PRE_RESTORE"]);
   const log = await asUser(db, masterClaims, () => attempt(db, "select action, result from public.erp_audit_logs where module='BACKUP' order by created_at"));
   const actions = log.rows.map((r) => `${r.action}:${r.result}`);
-  assert.ok(actions.includes("RESTAURACAO_NEGADA:DENIED"));
   assert.ok(actions.includes("RESTAURAR_BACKUP:SUCCESS"));
 });
 
@@ -530,17 +553,17 @@ test("DB-24: lockdown das tabelas legadas remove o acesso anônimo à chave púb
 });
 
 test("DB-25: eventos de autenticação registram o autor real e só aceitam tipos permitidos", async () => {
-  const { db, operator, masterClaims } = await buildWorld();
-  const ok = await asUser(db, claims(operator), () => rpc(db, "record_auth_event", ["LOGIN"]));
+  const { db, hr, masterClaims } = await buildWorld();
+  const ok = await asUser(db, claims(hr), () => rpc(db, "record_auth_event", ["LOGIN"]));
   assert.equal(ok.ok, true);
-  const bad = await asUser(db, claims(operator), () => rpc(db, "record_auth_event", ["PROMOVER_A_MASTER"]));
+  const bad = await asUser(db, claims(hr), () => rpc(db, "record_auth_event", ["PROMOVER_A_MASTER"]));
   assert.equal(bad.ok, false);
   const log = await asUser(db, masterClaims, () => attempt(db, "select actor_email, origin_type from public.erp_audit_logs where action='LOGIN'"));
-  assert.equal(log.rows[0].actor_email, "operator@teste.invalid");
+  assert.equal(log.rows[0].actor_email, "hr@teste.invalid");
   assert.equal(log.rows[0].origin_type, "AUTH_EVENT");
 });
 
-test("DB-26: matriz de permissões do banco mantém ADMIN sem governança e MASTER com todas as permissões", async () => {
+test("DB-26: matriz de permissões V2 do banco mantém 8 perfis com governança exclusiva de MASTER e exclusividade da Diretoria de RH", async () => {
   const { db } = await buildWorld();
   const r = await asService(db, () =>
     attempt(db, "select role, array_agg(permission order by permission) as perms from public.erp_role_permissions group by role")
@@ -549,9 +572,13 @@ test("DB-26: matriz de permissões do banco mantém ADMIN sem governança e MAST
   const gov = ["MANAGE_USERS", "MANAGE_ACCESS", "MANAGE_BACKUP", "MANAGE_SYSTEM_SETTINGS"];
   for (const g of gov) {
     assert.ok(by.MASTER.includes(g));
-    for (const role of ["ADMIN", "MANAGER", "OPERATOR", "VIEWER"]) assert.ok(!by[role].includes(g), `${role} não deve ter ${g}`);
+    for (const role of ["HR_DIRECTOR", "HR", "DP", "DP_ASSISTANT", "MANAGER", "SECTOR_LEADER", "EMPLOYEE"]) {
+      assert.ok(!by[role].includes(g), `${role} não deve ter ${g}`);
+    }
   }
-  assert.deepEqual(by.VIEWER, ["VIEW_BI"]);
-  const total = await asService(db, () => attempt(db, "select count(*)::int as n from public.erp_permissions"));
-  assert.equal(by.MASTER.length, total.rows[0].n);
+  assert.ok(by.HR_DIRECTOR.includes("TOGGLE_SWAP_SUGGESTIONS"));
+  assert.ok(!by.MASTER.includes("TOGGLE_SWAP_SUGGESTIONS"));
+  assert.ok(!by.HR.includes("PUBLISH_REOPEN_SCHEDULE"));
+  assert.ok(!by.DP.includes("EDIT_SCHEDULE"));
+  assert.deepEqual(by.EMPLOYEE.sort(), ["EXPORT_SCHEDULE", "VIEW_OWN_SCHEDULE"]);
 });

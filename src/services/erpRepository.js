@@ -39,49 +39,143 @@ export function purgeLegacyInsecureStorage() {
   }
 }
 
-// Hierarquia oficial de perfis (do maior para o menor privilégio)
-export const ROLE_HIERARCHY = ["MASTER", "ADMIN", "MANAGER", "OPERATOR", "VIEWER"];
+// =============================================================================
+// CATÁLOGO RBAC V2 — 8 PERFIS FUNCIONAIS E 4 ESCOPOS (GLOBAL / UNIT / SECTOR / SELF)
+// Não utiliza hierarquia numérica como critério único de autorização:
+// cada perfil representa responsabilidades distintas e restrições obrigatórias.
+// =============================================================================
+export const ROLE_CODES = [
+  "MASTER",
+  "HR_DIRECTOR",
+  "HR",
+  "DP",
+  "DP_ASSISTANT",
+  "MANAGER",
+  "SECTOR_LEADER",
+  "EMPLOYEE",
+];
+
+// Mantido com nome legado apenas para compatibilidade de imports existentes
+export const ROLE_HIERARCHY = ROLE_CODES;
+
+export const LEGACY_ROLE_CODES = ["ADMIN", "OPERATOR", "VIEWER"];
+export const LEGACY_ROLES = LEGACY_ROLE_CODES;
+
+export function resolveDefaultScopeForRole(role) {
+  return ROLE_METADATA[role]?.defaultScopeType || "UNIT";
+}
 
 export const ROLE_METADATA = {
   MASTER: {
     code: "MASTER",
-    rank: 100,
-    label: "Governança Global",
+    label: "Administração do Sistema",
     shortLabel: "Master",
+    defaultScopeType: "GLOBAL",
+    allowedScopeTypes: ["GLOBAL"],
+    scopeLabel: "Global",
     description:
-      "Autoridade máxima de governança: provisionamento de contas, definição de acessos, MFA obrigatório, auditoria global, backups e configurações críticas.",
+      "Administração técnica integral do sistema, usuários, permissões, configurações estruturais, backups, auditoria completa e intervenções técnicas excepcionais.",
   },
-  ADMIN: {
-    code: "ADMIN",
-    rank: 80,
-    label: "Administração Operacional",
-    shortLabel: "Administrador",
+  HR_DIRECTOR: {
+    code: "HR_DIRECTOR",
+    label: "Diretoria de RH",
+    shortLabel: "Diretoria RH",
+    defaultScopeType: "GLOBAL",
+    allowedScopeTypes: ["GLOBAL", "UNIT"],
+    scopeLabel: "Todas as lojas",
     description:
-      "Administração operacional completa da estrutura, jornadas, regras, quadro, escalas e consulta de auditoria nas unidades autorizadas.",
+      "Controle integral das operações de RH, regras globais de escala, validação, publicação e reabertura de escalas e autoridade exclusiva para habilitar sugestões de troca de folgas.",
+  },
+  HR: {
+    code: "HR",
+    label: "Recursos Humanos",
+    shortLabel: "RH",
+    defaultScopeType: "GLOBAL",
+    allowedScopeTypes: ["GLOBAL", "UNIT"],
+    scopeLabel: "Todas as lojas",
+    description:
+      "Gestão de colaboradores, postos, movimentações, atribuição de jornadas/regras existentes, férias/afastamentos, elaboração/validação de escalas, trocas bilaterais e análise de sugestões.",
+  },
+  DP: {
+    code: "DP",
+    label: "Departamento Pessoal",
+    shortLabel: "DP",
+    defaultScopeType: "GLOBAL",
+    allowedScopeTypes: ["GLOBAL", "UNIT"],
+    scopeLabel: "Todas as lojas",
+    description:
+      "Admissões, desligamentos, dados pessoais, gestão cadastral/contratual, férias/afastamentos e consulta/exportação de escalas sem alteração direta de escalas.",
+  },
+  DP_ASSISTANT: {
+    code: "DP_ASSISTANT",
+    label: "Auxiliar de Departamento Pessoal",
+    shortLabel: "Auxiliar DP",
+    defaultScopeType: "UNIT",
+    allowedScopeTypes: ["UNIT", "GLOBAL"],
+    scopeLabel: "Conforme vínculo",
+    description:
+      "Consultas operacionais, informações cadastrais básicas e lançamentos delegados (férias/afastamentos e consulta de escalas), sem PII sensível, exclusões ou movimentações contratuais.",
   },
   MANAGER: {
     code: "MANAGER",
-    rank: 60,
-    label: "Gestão Operacional",
-    shortLabel: "Gestor",
+    label: "Gerente de Loja",
+    shortLabel: "Gerente",
+    defaultScopeType: "UNIT",
+    allowedScopeTypes: ["UNIT"],
+    scopeLabel: "Unidades vinculadas",
     description:
-      "Gestão de quadro, movimentações, calendário operacional, geração, validação e publicação de escalas nas unidades autorizadas.",
+      "Consulta de colaboradores, postos, setores, cobertura operacional e escalas das unidades vinculadas, além de sugestões de troca de folgas quando habilitado pela Diretoria de RH.",
+  },
+  SECTOR_LEADER: {
+    code: "SECTOR_LEADER",
+    label: "Líder de Setor",
+    shortLabel: "Líder de Setor",
+    defaultScopeType: "SECTOR",
+    allowedScopeTypes: ["SECTOR"],
+    scopeLabel: "Setores vinculados",
+    description:
+      "Consulta operacional restrita aos setores vinculados (em uma ou mais unidades) e sugestões de troca de folgas quando habilitado pela Diretoria de RH.",
+  },
+  EMPLOYEE: {
+    code: "EMPLOYEE",
+    label: "Colaborador",
+    shortLabel: "Colaborador",
+    defaultScopeType: "SELF",
+    allowedScopeTypes: ["SELF"],
+    scopeLabel: "Individual",
+    description:
+      "Consulta e exportação exclusiva da própria escala oficialmente publicada, horários e próximas folgas, além dos próprios dados disponibilizados.",
+  },
+  // Compatibilidade temporária para contas legadas aguardando revisão pelo MASTER
+  ADMIN: {
+    code: "ADMIN",
+    isLegacy: true,
+    label: "Administrador (Legado)",
+    shortLabel: "Admin (Legado)",
+    defaultScopeType: "UNIT",
+    allowedScopeTypes: ["UNIT", "GLOBAL"],
+    scopeLabel: "Legado — revisar",
+    description: "Perfil legado somente leitura operacional aguardando revisão e atribuição pelo MASTER.",
   },
   OPERATOR: {
     code: "OPERATOR",
-    rank: 40,
-    label: "Operação",
-    shortLabel: "Operador",
-    description:
-      "Rotina diária de colaboradores, férias/afastamentos e edição de escalas em rascunho nas unidades autorizadas.",
+    isLegacy: true,
+    label: "Operador (Legado)",
+    shortLabel: "Operador (Legado)",
+    defaultScopeType: "UNIT",
+    allowedScopeTypes: ["UNIT"],
+    scopeLabel: "Legado — revisar",
+    description: "Perfil legado operacional restrito aguardando revisão e atribuição pelo MASTER.",
   },
   VIEWER: {
     code: "VIEWER",
-    rank: 20,
-    label: "Consulta",
-    shortLabel: "Consulta",
-    description:
-      "Acesso estritamente de leitura a indicadores, escalas e cadastros das unidades autorizadas.",
+    isLegacy: true,
+    label: "Consulta (Legado)",
+    shortLabel: "Consulta (Legado)",
+    defaultScopeType: "UNIT",
+    allowedScopeTypes: ["UNIT"],
+    scopeLabel: "Legado — revisar",
+    description: "Perfil legado de consulta aguardando revisão e atribuição pelo MASTER.",
   },
 };
 
@@ -89,174 +183,455 @@ export const PERMISSIONS_CATALOG = [
   {
     code: "VIEW_BI",
     category: "Consulta",
-    label: "Consultar indicadores e dados operacionais",
-    description: "Visualiza painéis analíticos, escalas e cadastros das unidades autorizadas.",
+    label: "Consultar painel e indicadores operacionais",
+    description: "Visualiza painéis analíticos, metas e cobertura no escopo autorizado.",
+    isGovernance: false,
+  },
+  {
+    code: "VIEW_STRUCTURE",
+    category: "Estrutura Organizacional",
+    label: "Consultar estrutura organizacional e postos",
+    description: "Visualiza empresas, unidades, setores, funções e quadro de vagas no escopo autorizado.",
     isGovernance: false,
   },
   {
     code: "MANAGE_STRUCTURE",
     category: "Estrutura Organizacional",
     label: "Gerenciar estrutura corporativa",
-    description: "Cadastra e edita empresas, unidades, setores e funções.",
+    description: "Cadastra, edita e exclui empresas, unidades, setores, categorias e funções.",
     isGovernance: false,
   },
   {
     code: "CREATE_POSITIONS",
     category: "Estrutura Organizacional",
     label: "Gerenciar quadro de postos e vagas",
-    description: "Cria postos de trabalho, define status de ocupação e vagas de rateio.",
+    description: "Cria, edita e exclui postos de trabalho e vagas de rateio.",
     isGovernance: false,
   },
   {
-    code: "MANAGE_EMPLOYEES",
+    code: "VIEW_EMPLOYEES",
     category: "Gestão de Pessoas",
-    label: "Cadastrar e atualizar colaboradores",
-    description: "Admite colaboradores, atualiza dados funcionais e agenda de rateio.",
+    label: "Consultar colaboradores e histórico funcional",
+    description: "Visualiza listagem, alocação e status funcional dos colaboradores no escopo autorizado.",
+    isGovernance: false,
+  },
+  {
+    code: "MANAGE_EMPLOYEES_BASIC",
+    category: "Gestão de Pessoas",
+    label: "Editar informações básicas de colaboradores",
+    description: "Cadastra e atualiza nome completo, nome social, observações e dados cadastrais não sensíveis.",
+    isGovernance: false,
+  },
+  {
+    code: "MANAGE_EMPLOYEES_CONTRACT",
+    category: "Gestão de Pessoas",
+    label: "Gerir admissões, desligamentos e contratos",
+    description: "Realiza admissões, desligamentos, regime contratual e alterações de vínculo.",
     isGovernance: false,
   },
   {
     code: "VIEW_EMPLOYEE_PII",
     category: "Gestão de Pessoas",
-    label: "Consultar e editar dados pessoais protegidos",
-    description: "Acessa CPF, RG, data de nascimento, contato e endereço dos colaboradores nas unidades autorizadas.",
+    label: "Consultar dados pessoais protegidos (LGPD)",
+    description: "Acessa CPF, RG, data de nascimento, contato e endereço dos colaboradores autorizados.",
+    isGovernance: false,
+  },
+  {
+    code: "EDIT_EMPLOYEE_PII",
+    category: "Gestão de Pessoas",
+    label: "Inserir e editar dados pessoais protegidos (LGPD)",
+    description: "Grava e atualiza CPF, RG, data de nascimento, contato e endereço.",
+    isGovernance: false,
+  },
+  {
+    code: "DELETE_EMPLOYEES",
+    category: "Gestão de Pessoas",
+    label: "Excluir definitivamente colaboradores",
+    description: "Remove registros funcionais e dados pessoais preservando a reserva da matrícula.",
     isGovernance: false,
   },
   {
     code: "TRANSFER_EMPLOYEES",
     category: "Gestão de Pessoas",
     label: "Movimentar e transferir colaboradores",
-    description: "Realiza promoções, mudanças de função/setor e transferências entre unidades autorizadas.",
+    description: "Realiza promoções, mudanças de setor e transferências entre unidades.",
+    isGovernance: false,
+  },
+  {
+    code: "ASSIGN_EMPLOYEE_RULES",
+    category: "Gestão de Pessoas",
+    label: "Atribuir jornadas e regras existentes",
+    description: "Vincula jornadas contratuais e regras de escala já cadastradas a um colaborador.",
     isGovernance: false,
   },
   {
     code: "MANAGE_UNAVAILABILITY",
     category: "Gestão de Pessoas",
     label: "Gerenciar férias e afastamentos",
-    description: "Programa férias, licenças médicas (INSS), licença-maternidade e ausências.",
+    description: "Registra, edita e exclui férias, licenças médicas e afastamentos.",
+    isGovernance: false,
+  },
+  {
+    code: "VIEW_RULES_SHIFTS",
+    category: "Planejamento Operacional",
+    label: "Consultar jornadas, regras e calendário",
+    description: "Visualiza catálogo de horários contratuais, regras de escala e calendário operacional.",
     isGovernance: false,
   },
   {
     code: "MANAGE_RULES_SHIFTS",
     category: "Planejamento Operacional",
-    label: "Configurar jornadas e regras de escala",
-    description: "Administra o catálogo de horários contratuais e regras 5x1, 5x2 e 6x1.",
+    label: "Administrar regras globais e jornadas",
+    description: "Cria, edita e exclui regras globais de escala e horários contratuais.",
     isGovernance: false,
   },
   {
     code: "MANAGE_MARKET_CALENDAR",
     category: "Planejamento Operacional",
     label: "Configurar calendário operacional",
-    description: "Define feriados, fechamentos, meios expedientes e domingos especiais.",
+    description: "Define e remove feriados, fechamentos e regimes especiais da loja.",
+    isGovernance: false,
+  },
+  {
+    code: "VIEW_SCHEDULE",
+    category: "Escalas Mensais",
+    label: "Consultar escalas mensais do escopo",
+    description: "Visualiza escalas mensais e cobertura operacional das unidades/setores autorizados.",
+    isGovernance: false,
+  },
+  {
+    code: "VIEW_OWN_SCHEDULE",
+    category: "Escalas Mensais",
+    label: "Consultar própria escala publicada",
+    description: "Visualiza exclusivamente a própria escala publicada e os próprios dados cadastrais.",
+    isGovernance: false,
+  },
+  {
+    code: "EXPORT_SCHEDULE",
+    category: "Escalas Mensais",
+    label: "Imprimir e exportar escalas autorizadas",
+    description: "Gera prévia de impressão, PDF e CSV dentro do escopo autorizado.",
     isGovernance: false,
   },
   {
     code: "EDIT_SCHEDULE",
     category: "Escalas Mensais",
-    label: "Gerar e editar escalas mensais",
-    description: "Gera escalas, ajusta folgas, intervalos de almoço e realiza trocas bilaterais.",
+    label: "Elaborar e editar escalas mensais",
+    description: "Gera escalas, edita células, usa o pincel, limpa rascunho e realiza trocas bilaterais.",
     isGovernance: false,
   },
   {
     code: "RECALCULATE_PROJECTIONS",
     category: "Escalas Mensais",
-    label: "Recalcular projeções futuras",
-    description: "Propaga ajustes de ciclo para competências seguintes impactadas.",
+    label: "Recalcular escalas futuras",
+    description: "Propaga continuidade e ajustes de ciclo para competências seguintes.",
     isGovernance: false,
   },
   {
-    code: "VALIDATE_PUBLISH_SCHEDULE",
+    code: "VALIDATE_SCHEDULE",
     category: "Escalas Mensais",
-    label: "Validar, publicar e reabrir escalas",
-    description: "Homologa checklist trabalhista, publica escalas oficiais e reabre versões justificadas.",
+    label: "Validar escalas mensais",
+    description: "Homologa o checklist trabalhista e operacional antes da publicação.",
+    isGovernance: false,
+  },
+  {
+    code: "PUBLISH_REOPEN_SCHEDULE",
+    category: "Escalas Mensais",
+    label: "Publicar e reabrir escalas oficiais",
+    description: "Publica oficialmente escalas validadas e reabre escalas publicadas com justificativa.",
+    isGovernance: false,
+  },
+  {
+    code: "SUGGEST_SCHEDULE_SWAP",
+    category: "Escalas Mensais",
+    label: "Sugerir trocas de folgas",
+    description: "Encaminha solicitações de troca de folgas para análise do RH quando habilitado.",
+    isGovernance: false,
+  },
+  {
+    code: "REVIEW_SCHEDULE_SWAPS",
+    category: "Escalas Mensais",
+    label: "Analisar, aprovar e recusar sugestões de troca",
+    description: "Opera a central de análise de solicitações encaminhadas por gerentes e líderes.",
+    isGovernance: false,
+  },
+  {
+    code: "TOGGLE_SWAP_SUGGESTIONS",
+    category: "Planejamento Operacional",
+    label: "Habilitar sugestões de troca de folgas",
+    description: "Controla a configuração 'Permitir sugestões de troca de folgas' (exclusivo Diretoria de RH).",
     isGovernance: false,
   },
   {
     code: "VIEW_AUDIT",
     category: "Auditoria",
     label: "Consultar trilha de auditoria",
-    description: "Inspeciona o histórico imutável de ações operacionais e administrativas.",
+    description: "Inspeciona o histórico imutável de eventos operacionais autorizados.",
     isGovernance: false,
   },
   {
     code: "MANAGE_USERS",
-    category: "Governança Global (MASTER)",
-    label: "Provisionar e administrar contas",
-    description: "Convida operadores, suspende/desativa contas, redefine credenciais e revoga sessões.",
+    category: "Governança Técnica (MASTER)",
+    label: "Administrar usuários, vínculos e sessões",
+    description: "Provisiona contas, confirma migrações, vincula escopos e revoga sessões.",
     isGovernance: true,
   },
   {
     code: "MANAGE_ACCESS",
-    category: "Governança Global (MASTER)",
-    label: "Definir perfis, unidades e permissões",
-    description: "Atribui perfis RBAC, escopo de lojas e exceções individuais de permissão.",
+    category: "Governança Técnica (MASTER)",
+    label: "Administrar perfis e matriz de permissões",
+    description: "Define perfis RBAC e overrides granulares respeitando restrições obrigatórias.",
     isGovernance: true,
   },
   {
     code: "MANAGE_BACKUP",
-    category: "Governança Global (MASTER)",
+    category: "Governança Técnica (MASTER)",
     label: "Executar backups e restaurações",
-    description: "Cria snapshots criptograficamente verificados, exporta e restaura com MFA recente.",
+    description: "Cria, exporta e restaura snapshots do sistema.",
     isGovernance: true,
   },
   {
     code: "MANAGE_SYSTEM_SETTINGS",
-    category: "Governança Global (MASTER)",
-    label: "Alterar configurações críticas",
-    description: "Controla modo de manutenção e parâmetros globais de segurança.",
+    category: "Governança Técnica (MASTER)",
+    label: "Alterar configurações sistêmicas",
+    description: "Controla modo de manutenção e parâmetros estruturais do sistema.",
     isGovernance: true,
   },
 ];
 
 export const PERMISSIONS_BY_ROLE = {
-  MASTER: PERMISSIONS_CATALOG.map((p) => p.code),
-  ADMIN: [
+  MASTER: PERMISSIONS_CATALOG.filter(
+    (p) => !["TOGGLE_SWAP_SUGGESTIONS", "VIEW_OWN_SCHEDULE", "SUGGEST_SCHEDULE_SWAP"].includes(p.code)
+  ).map((p) => p.code),
+  HR_DIRECTOR: [
     "VIEW_BI",
+    "VIEW_STRUCTURE",
     "MANAGE_STRUCTURE",
     "CREATE_POSITIONS",
-    "MANAGE_EMPLOYEES",
+    "VIEW_EMPLOYEES",
+    "MANAGE_EMPLOYEES_BASIC",
+    "MANAGE_EMPLOYEES_CONTRACT",
     "VIEW_EMPLOYEE_PII",
+    "EDIT_EMPLOYEE_PII",
+    "DELETE_EMPLOYEES",
     "TRANSFER_EMPLOYEES",
+    "ASSIGN_EMPLOYEE_RULES",
     "MANAGE_UNAVAILABILITY",
+    "VIEW_RULES_SHIFTS",
+    "MANAGE_RULES_SHIFTS",
+    "MANAGE_MARKET_CALENDAR",
+    "VIEW_SCHEDULE",
+    "EXPORT_SCHEDULE",
+    "EDIT_SCHEDULE",
+    "RECALCULATE_PROJECTIONS",
+    "VALIDATE_SCHEDULE",
+    "PUBLISH_REOPEN_SCHEDULE",
+    "REVIEW_SCHEDULE_SWAPS",
+    "TOGGLE_SWAP_SUGGESTIONS",
+    "VIEW_AUDIT",
+  ],
+  HR: [
+    "VIEW_BI",
+    "VIEW_STRUCTURE",
+    "CREATE_POSITIONS",
+    "VIEW_EMPLOYEES",
+    "MANAGE_EMPLOYEES_BASIC",
+    "MANAGE_EMPLOYEES_CONTRACT",
+    "VIEW_EMPLOYEE_PII",
+    "EDIT_EMPLOYEE_PII",
+    "TRANSFER_EMPLOYEES",
+    "ASSIGN_EMPLOYEE_RULES",
+    "MANAGE_UNAVAILABILITY",
+    "VIEW_RULES_SHIFTS",
+    "MANAGE_MARKET_CALENDAR",
+    "VIEW_SCHEDULE",
+    "EXPORT_SCHEDULE",
+    "EDIT_SCHEDULE",
+    "RECALCULATE_PROJECTIONS",
+    "VALIDATE_SCHEDULE",
+    "REVIEW_SCHEDULE_SWAPS",
+  ],
+  DP: [
+    "VIEW_BI",
+    "VIEW_STRUCTURE",
+    "VIEW_EMPLOYEES",
+    "MANAGE_EMPLOYEES_BASIC",
+    "MANAGE_EMPLOYEES_CONTRACT",
+    "VIEW_EMPLOYEE_PII",
+    "EDIT_EMPLOYEE_PII",
+    "MANAGE_UNAVAILABILITY",
+    "VIEW_RULES_SHIFTS",
+    "VIEW_SCHEDULE",
+    "EXPORT_SCHEDULE",
+  ],
+  DP_ASSISTANT: [
+    "VIEW_BI",
+    "VIEW_STRUCTURE",
+    "VIEW_EMPLOYEES",
+    "MANAGE_EMPLOYEES_BASIC",
+    "MANAGE_UNAVAILABILITY",
+    "VIEW_RULES_SHIFTS",
+    "VIEW_SCHEDULE",
+    "EXPORT_SCHEDULE",
+  ],
+  MANAGER: [
+    "VIEW_BI",
+    "VIEW_STRUCTURE",
+    "VIEW_EMPLOYEES",
+    "VIEW_RULES_SHIFTS",
+    "VIEW_SCHEDULE",
+    "EXPORT_SCHEDULE",
+    "SUGGEST_SCHEDULE_SWAP",
+  ],
+  SECTOR_LEADER: [
+    "VIEW_BI",
+    "VIEW_STRUCTURE",
+    "VIEW_EMPLOYEES",
+    "VIEW_RULES_SHIFTS",
+    "VIEW_SCHEDULE",
+    "EXPORT_SCHEDULE",
+    "SUGGEST_SCHEDULE_SWAP",
+  ],
+  EMPLOYEE: ["VIEW_OWN_SCHEDULE", "EXPORT_SCHEDULE"],
+  // Compatibilidade temporária legada (restrita)
+  ADMIN: [
+    "VIEW_BI",
+    "VIEW_STRUCTURE",
+    "VIEW_EMPLOYEES",
+    "VIEW_RULES_SHIFTS",
+    "VIEW_SCHEDULE",
+    "EXPORT_SCHEDULE",
+    "VIEW_AUDIT",
+  ],
+  OPERATOR: ["VIEW_BI", "VIEW_EMPLOYEES", "MANAGE_UNAVAILABILITY", "VIEW_SCHEDULE", "EXPORT_SCHEDULE"],
+  VIEWER: ["VIEW_BI", "VIEW_SCHEDULE"],
+};
+
+const GOVERNANCE_CODES = new Set(
+  PERMISSIONS_CATALOG.filter((p) => p.isGovernance).map((p) => p.code)
+);
+
+export const ROLE_FORBIDDEN_PERMISSIONS = {
+  MASTER: new Set(["TOGGLE_SWAP_SUGGESTIONS"]),
+  HR_DIRECTOR: new Set(GOVERNANCE_CODES),
+  HR: new Set([
+    ...GOVERNANCE_CODES,
+    "TOGGLE_SWAP_SUGGESTIONS",
+    "MANAGE_STRUCTURE",
+    "MANAGE_RULES_SHIFTS",
+    "PUBLISH_REOPEN_SCHEDULE",
+    "DELETE_EMPLOYEES",
+  ]),
+  DP: new Set([
+    ...GOVERNANCE_CODES,
+    "TOGGLE_SWAP_SUGGESTIONS",
+    "MANAGE_STRUCTURE",
+    "CREATE_POSITIONS",
     "MANAGE_RULES_SHIFTS",
     "MANAGE_MARKET_CALENDAR",
     "EDIT_SCHEDULE",
     "RECALCULATE_PROJECTIONS",
-    "VALIDATE_PUBLISH_SCHEDULE",
-    "VIEW_AUDIT",
-  ],
-  MANAGER: [
-    "VIEW_BI",
+    "VALIDATE_SCHEDULE",
+    "PUBLISH_REOPEN_SCHEDULE",
+    "SUGGEST_SCHEDULE_SWAP",
+    "REVIEW_SCHEDULE_SWAPS",
+  ]),
+  DP_ASSISTANT: new Set([
+    ...GOVERNANCE_CODES,
+    "TOGGLE_SWAP_SUGGESTIONS",
+    "MANAGE_STRUCTURE",
     "CREATE_POSITIONS",
-    "MANAGE_EMPLOYEES",
-    "VIEW_EMPLOYEE_PII",
-    "TRANSFER_EMPLOYEES",
-    "MANAGE_UNAVAILABILITY",
+    "MANAGE_RULES_SHIFTS",
     "MANAGE_MARKET_CALENDAR",
+    "MANAGE_EMPLOYEES_CONTRACT",
+    "DELETE_EMPLOYEES",
+    "TRANSFER_EMPLOYEES",
+    "ASSIGN_EMPLOYEE_RULES",
+    "VIEW_EMPLOYEE_PII",
+    "EDIT_EMPLOYEE_PII",
     "EDIT_SCHEDULE",
-    "VALIDATE_PUBLISH_SCHEDULE",
     "RECALCULATE_PROJECTIONS",
-  ],
-  OPERATOR: [
-    "VIEW_BI",
-    "MANAGE_EMPLOYEES",
+    "VALIDATE_SCHEDULE",
+    "PUBLISH_REOPEN_SCHEDULE",
+    "SUGGEST_SCHEDULE_SWAP",
+    "REVIEW_SCHEDULE_SWAPS",
+  ]),
+  MANAGER: new Set([
+    ...GOVERNANCE_CODES,
+    "TOGGLE_SWAP_SUGGESTIONS",
+    "MANAGE_STRUCTURE",
+    "CREATE_POSITIONS",
+    "MANAGE_RULES_SHIFTS",
+    "MANAGE_MARKET_CALENDAR",
+    "MANAGE_EMPLOYEES_BASIC",
+    "MANAGE_EMPLOYEES_CONTRACT",
+    "VIEW_EMPLOYEE_PII",
+    "EDIT_EMPLOYEE_PII",
+    "DELETE_EMPLOYEES",
+    "TRANSFER_EMPLOYEES",
+    "ASSIGN_EMPLOYEE_RULES",
     "MANAGE_UNAVAILABILITY",
     "EDIT_SCHEDULE",
     "RECALCULATE_PROJECTIONS",
-  ],
-  VIEWER: ["VIEW_BI"],
+    "VALIDATE_SCHEDULE",
+    "PUBLISH_REOPEN_SCHEDULE",
+    "REVIEW_SCHEDULE_SWAPS",
+  ]),
+  SECTOR_LEADER: new Set([
+    ...GOVERNANCE_CODES,
+    "TOGGLE_SWAP_SUGGESTIONS",
+    "MANAGE_STRUCTURE",
+    "CREATE_POSITIONS",
+    "MANAGE_RULES_SHIFTS",
+    "MANAGE_MARKET_CALENDAR",
+    "MANAGE_EMPLOYEES_BASIC",
+    "MANAGE_EMPLOYEES_CONTRACT",
+    "VIEW_EMPLOYEE_PII",
+    "EDIT_EMPLOYEE_PII",
+    "DELETE_EMPLOYEES",
+    "TRANSFER_EMPLOYEES",
+    "ASSIGN_EMPLOYEE_RULES",
+    "MANAGE_UNAVAILABILITY",
+    "EDIT_SCHEDULE",
+    "RECALCULATE_PROJECTIONS",
+    "VALIDATE_SCHEDULE",
+    "PUBLISH_REOPEN_SCHEDULE",
+    "REVIEW_SCHEDULE_SWAPS",
+  ]),
+  EMPLOYEE: new Set(
+    PERMISSIONS_CATALOG.map((p) => p.code).filter(
+      (c) => c !== "VIEW_OWN_SCHEDULE" && c !== "EXPORT_SCHEDULE"
+    )
+  ),
 };
 
+export function isPermissionForbiddenForRole(role, permissionCode) {
+  const set = ROLE_FORBIDDEN_PERMISSIONS[role];
+  if (set) return set.has(permissionCode);
+  return (
+    GOVERNANCE_CODES.has(permissionCode) ||
+    [
+      "TOGGLE_SWAP_SUGGESTIONS",
+      "MANAGE_STRUCTURE",
+      "MANAGE_RULES_SHIFTS",
+      "EDIT_SCHEDULE",
+      "RECALCULATE_PROJECTIONS",
+      "VALIDATE_SCHEDULE",
+      "PUBLISH_REOPEN_SCHEDULE",
+      "REVIEW_SCHEDULE_SWAPS",
+      "DELETE_EMPLOYEES",
+    ].includes(permissionCode)
+  );
+}
+
 export function computeEffectivePermissions(
-  role = "VIEWER",
+  role = "EMPLOYEE",
   extraPermissions = [],
   deniedPermissions = []
 ) {
   const base = new Set(PERMISSIONS_BY_ROLE[role] || []);
-  const governanceSet = new Set(
-    PERMISSIONS_CATALOG.filter((p) => p.isGovernance).map((p) => p.code)
-  );
   for (const extra of extraPermissions || []) {
-    if (role !== "MASTER" && governanceSet.has(extra)) continue;
+    if (isPermissionForbiddenForRole(role, extra)) continue;
     base.add(extra);
   }
   for (const denied of deniedPermissions || []) {
@@ -301,26 +676,55 @@ export function assertPermission(roleOrPermissions, permission) {
   }
 }
 
+export function resolveUserScopeType(userProfile) {
+  if (!userProfile) return "UNIT";
+  if (userProfile.scopeType) return userProfile.scopeType;
+  const role = userProfile.role || userProfile.roleProfile;
+  return ROLE_METADATA[role]?.defaultScopeType || "UNIT";
+}
+
+export function getAuthorizedUnitIdsForProfile(userProfile) {
+  if (!userProfile) return [];
+  const scopeType = resolveUserScopeType(userProfile);
+  if (scopeType === "GLOBAL") return null; // null significa todas as unidades
+  if (scopeType === "SECTOR") {
+    const sectors = Array.isArray(userProfile.authorizedSectors) ? userProfile.authorizedSectors : [];
+    const fromSectors = sectors.map((s) => s?.unitId).filter(Boolean);
+    const fromUnits = Array.isArray(userProfile.authorizedUnits) ? userProfile.authorizedUnits.filter(Boolean) : [];
+    return Array.from(new Set([...fromSectors, ...fromUnits]));
+  }
+  return Array.isArray(userProfile.authorizedUnits) ? userProfile.authorizedUnits.filter(Boolean) : [];
+}
+
 /**
- * Impõe isolamento estrito por unidade (menor privilégio).
- * - Apenas MASTER possui governança global irrestrita de unidades.
- * - Lista vazia de unidades autorizadas NUNCA concede acesso a todas as lojas.
+ * Impõe isolamento estrito por escopo (GLOBAL / UNIT / SECTOR / SELF).
+ * Lista vazia de unidades/setores autorizados NUNCA concede acesso a todas as lojas.
  */
 export function assertUnitAccess(userProfile, unitId) {
   if (!unitId) return true;
   if (!userProfile) {
     throw new Error("Acesso negado: sessão de operador não verificada.");
   }
-  const role = userProfile.role || userProfile.roleProfile;
-  if (role === "MASTER") return true;
+  const scopeType = resolveUserScopeType(userProfile);
+  if (scopeType === "GLOBAL") return true;
 
-  const allowedUnits = Array.isArray(userProfile.authorizedUnits)
-    ? userProfile.authorizedUnits
-    : [];
+  const allowedUnits = getAuthorizedUnitIdsForProfile(userProfile) || [];
   if (allowedUnits.length === 0 || !allowedUnits.includes(unitId)) {
     throw new Error(
       `Acesso negado à unidade "${unitId}": o operador ${userProfile.email || ""} não possui autorização para esta filial.`
     );
+  }
+  return true;
+}
+
+export function assertSectorAccess(userProfile, unitId, sectorId) {
+  assertUnitAccess(userProfile, unitId);
+  const scopeType = resolveUserScopeType(userProfile);
+  if (scopeType !== "SECTOR") return true;
+  const sectors = Array.isArray(userProfile?.authorizedSectors) ? userProfile.authorizedSectors : [];
+  const ok = sectors.some((s) => s?.unitId === unitId && s?.sectorId === sectorId);
+  if (!ok) {
+    throw new Error("Acesso negado: setor fora do escopo autorizado.");
   }
   return true;
 }
@@ -367,11 +771,24 @@ export function resolveAuthenticatedOperatorSession({
     throw new Error("Perfil de acesso inválido.");
   }
 
+  const scopeType =
+    registered.scopeType || ROLE_METADATA[role].defaultScopeType || "UNIT";
   const authorizedUnits = Array.isArray(registered.authorizedUnits)
     ? registered.authorizedUnits.filter(Boolean)
     : [];
-  if (role !== "MASTER" && authorizedUnits.length === 0) {
+  const authorizedSectors = Array.isArray(registered.authorizedSectors)
+    ? registered.authorizedSectors.filter((s) => s && s.unitId && s.sectorId)
+    : [];
+  const linkedEmployeeId = registered.linkedEmployeeId || null;
+
+  if (scopeType === "UNIT" && authorizedUnits.length === 0) {
     throw new Error("Conta sem unidades operacionais autorizadas.");
+  }
+  if (scopeType === "SECTOR" && authorizedSectors.length === 0) {
+    throw new Error("Conta de líder sem setores autorizados.");
+  }
+  if (scopeType === "SELF" && !linkedEmployeeId) {
+    throw new Error("Conta de colaborador sem vínculo individual.");
   }
 
   return {
@@ -382,9 +799,12 @@ export function resolveAuthenticatedOperatorSession({
     },
     role,
     roleProfile: role,
+    scopeType,
     status,
     authVerificationStatus,
     authorizedUnits,
+    authorizedSectors,
+    linkedEmployeeId,
     permissions: computeEffectivePermissions(
       role,
       registered.extraPermissions,
@@ -656,11 +1076,31 @@ export class ErpRepository {
     }
     purgeLegacyInsecureStorage();
 
-    const [{ data: partRows, error: partErr }, { data: settingRows, error: setErr }] =
-      await Promise.all([
-        client.from("erp_partitions").select("scope, kind, period, data, revision, updated_at"),
-        client.from("erp_settings").select("key, value, updated_at"),
-      ]);
+    let partRows = null;
+    let partErr = null;
+    if (typeof client.rpc === "function") {
+      const rpcRes = await client.rpc("erp_load_authorized_partitions");
+      if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+        partRows = rpcRes.data;
+      } else if (
+        rpcRes.error &&
+        !String(rpcRes.error.message || "").includes("erp_load_authorized_partitions")
+      ) {
+        partErr = rpcRes.error;
+      }
+    }
+
+    if (partRows === null && !partErr) {
+      const directRes = await client
+        .from("erp_partitions")
+        .select("scope, kind, period, data, revision, updated_at");
+      partRows = directRes.data;
+      partErr = directRes.error;
+    }
+
+    const { data: settingRows, error: setErr } = await client
+      .from("erp_settings")
+      .select("key, value, updated_at");
 
     if (partErr) {
       throw new Error(`Falha ao carregar dados operacionais: ${partErr.message}`);
@@ -671,10 +1111,11 @@ export class ErpRepository {
 
     const { db, revisionsByKey } = assembleDatabaseFromPartitions(partRows || []);
     if (Array.isArray(db.scheduleRules) && db.scheduleRules.length > 0) {
-      db.scheduleRules = ensureStandardScheduleRules(db.scheduleRules, db.deletedEntityIds);
+      db.scheduleRules = ensureStandardScheduleRules(
+        db.scheduleRules,
+        db.deletedRuleEntityIds?.length ? db.deletedRuleEntityIds : db.deletedEntityIds
+      );
     }
-    // Baseline canônico gerado pela mesma função determinística usada em saveMutation,
-    // garantindo que apenas partições efetivamente alteradas no estado entrem no diff.
     const baselinePartitionsMap = splitDatabaseIntoPartitions(db);
 
     const settings = {};
@@ -896,5 +1337,234 @@ export class ErpRepository {
       throw err;
     }
     return true;
+  }
+
+  /**
+   * Admissão transacional atômica (PII + partições na mesma transação SQL).
+   */
+  static async admitEmployeeAtomic({
+    client,
+    personalData = null,
+    prevPartitionsMap,
+    nextDb,
+    revisionsByKey,
+    auditPayload = null,
+  }) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const nextPartitionsMap = splitDatabaseIntoPartitions(nextDb);
+    const writes = diffChangedPartitions(prevPartitionsMap, nextPartitionsMap, revisionsByKey);
+    const auditArray = auditPayload
+      ? [
+          {
+            module: auditPayload.module || "COLABORADORES",
+            action: auditPayload.action || "ADMITIR_COLABORADOR",
+            entity_type: auditPayload.entityType || "EMPLOYEE",
+            entity_id: auditPayload.entityId ? String(auditPayload.entityId) : null,
+            unit_id: auditPayload.unitId || null,
+            summary: auditPayload.summary || "",
+            before_state: auditPayload.beforeState || null,
+            after_state: auditPayload.afterState || null,
+          },
+        ]
+      : [];
+
+    const { data: res, error: rpcErr } = await client.rpc("erp_admit_employee_atomic", {
+      p_personal_data: personalData,
+      p_writes: writes,
+      p_audit: auditArray,
+    });
+
+    if (rpcErr) throw buildFriendlyEmployeeRpcError(rpcErr, "Falha ao concluir admissão.");
+    if (!res?.ok) {
+      const code = res?.error || "SAVE_REJECTED";
+      const msgs = {
+        FORBIDDEN: "Seu perfil não possui permissão para admitir colaboradores.",
+        FORBIDDEN_UNIT: "Acesso negado à unidade informada.",
+        INVALID_CPF: "O CPF informado é inválido.",
+        DUPLICATE_CPF: "Já existe outro colaborador cadastrado com este CPF.",
+        INVALID_BIRTH_DATE: "A data de nascimento informada é inválida.",
+        REVISION_CONFLICT: "Conflito de revisão simultânea. Recarregue os dados.",
+        MAINTENANCE_MODE: "O sistema está em modo de manutenção.",
+      };
+      const err = new Error(msgs[code] || `Não foi possível concluir a admissão (${code}).`);
+      err.code = code;
+      throw err;
+    }
+
+    const nextRevisions = new Map(revisionsByKey);
+    for (const r of res.revisions || []) {
+      nextRevisions.set(partitionKey(r.scope, r.kind, r.period), Number(r.revision));
+    }
+    return { ok: true, partitionsMap: nextPartitionsMap, revisionsByKey: nextRevisions };
+  }
+
+  /**
+   * Exclusão transacional atômica de colaborador (partições + PII na mesma transação SQL).
+   */
+  static async deleteEmployeeAtomic({
+    client,
+    employeeId,
+    unitId,
+    prevPartitionsMap,
+    nextDb,
+    revisionsByKey,
+    auditPayload = null,
+  }) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const nextPartitionsMap = splitDatabaseIntoPartitions(nextDb);
+    const writes = diffChangedPartitions(prevPartitionsMap, nextPartitionsMap, revisionsByKey);
+    const auditArray = auditPayload
+      ? [
+          {
+            module: auditPayload.module || "COLABORADORES",
+            action: auditPayload.action || "EXCLUIR_COLABORADOR",
+            entity_type: auditPayload.entityType || "EMPLOYEE",
+            entity_id: auditPayload.entityId ? String(auditPayload.entityId) : String(employeeId),
+            unit_id: auditPayload.unitId || unitId || null,
+            summary: auditPayload.summary || "",
+            before_state: auditPayload.beforeState || null,
+            after_state: auditPayload.afterState || null,
+          },
+        ]
+      : [];
+
+    const { data: res, error: rpcErr } = await client.rpc("erp_delete_employee_atomic", {
+      p_employee_id: employeeId,
+      p_unit_id: unitId || "",
+      p_writes: writes,
+      p_audit: auditArray,
+    });
+
+    if (rpcErr) throw buildFriendlyEmployeeRpcError(rpcErr, "Falha ao excluir colaborador.");
+    if (!res?.ok) {
+      const err = new Error(
+        res?.error === "FORBIDDEN"
+          ? "Seu perfil não possui permissão para excluir colaboradores."
+          : `Exclusão recusada (${res?.error || "ERRO"}).`
+      );
+      err.code = res?.error;
+      throw err;
+    }
+
+    const nextRevisions = new Map(revisionsByKey);
+    for (const r of res.revisions || []) {
+      nextRevisions.set(partitionKey(r.scope, r.kind, r.period), Number(r.revision));
+    }
+    return { ok: true, partitionsMap: nextPartitionsMap, revisionsByKey: nextRevisions };
+  }
+
+  static async createSwapRequest(client, payload) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_create_swap_request", { p_payload: payload });
+    if (error) throw new Error(error.message);
+    if (!data?.ok) {
+      const msgs = {
+        FEATURE_DISABLED: "A funcionalidade de sugestões de troca está desabilitada pela Diretoria de RH.",
+        FORBIDDEN: "Seu perfil não tem permissão para encaminhar sugestões de troca.",
+        FORBIDDEN_UNIT: "Unidade fora do seu escopo autorizado.",
+        FORBIDDEN_SECTOR: "Colaboradores fora dos setores vinculados ao seu perfil.",
+        SCHEDULE_PUBLISHED: "Não é possível solicitar trocas para uma escala já publicada.",
+        REASON_REQUIRED: "Informe o Motivo da solicitação com pelo menos 10 caracteres.",
+        CONFLICTING_REQUEST: "Já existe uma solicitação ativa envolvendo estes colaboradores e datas.",
+        INVALID_SWAP_CELLS: "As datas selecionadas não correspondem a uma folga/trabalho válidos.",
+      };
+      const err = new Error(msgs[data?.error] || `Solicitação recusada (${data?.error}).`);
+      err.code = data?.error;
+      throw err;
+    }
+    return data.request;
+  }
+
+  static async listSwapRequests(client, filters = {}) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_list_swap_requests", { p_filters: filters });
+    if (error) throw new Error(error.message);
+    if (!data?.ok) throw new Error(data?.error || "Falha ao listar solicitações.");
+    return data.requests || [];
+  }
+
+  static async startSwapReview(client, requestId) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_start_swap_review", { p_request_id: requestId });
+    if (error) throw new Error(error.message);
+    if (!data?.ok) {
+      const err = new Error(`Não foi possível iniciar análise (${data?.error}).`);
+      err.code = data?.error;
+      throw err;
+    }
+    return data.request;
+  }
+
+  static async rejectSwapRequest(client, requestId, notes) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_reject_swap_request", {
+      p_request_id: requestId,
+      p_notes: notes,
+    });
+    if (error) throw new Error(error.message);
+    if (!data?.ok) {
+      const msgs = {
+        REASON_REQUIRED: "Informe uma justificativa com pelo menos 5 caracteres para recusar.",
+        ALREADY_DECIDED: "Esta solicitação já foi decidida ou encerrada.",
+        FORBIDDEN: "Apenas RH ou Diretoria de RH podem recusar solicitações.",
+      };
+      const err = new Error(msgs[data?.error] || `Recusa não concluída (${data?.error}).`);
+      err.code = data?.error;
+      throw err;
+    }
+    return data.request;
+  }
+
+  static async approveSwapRequest(
+    client,
+    { requestId, updatedScheduleData, expectedRevision, decisionNotes = null, allowRevalidated = false }
+  ) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_approve_swap_request", {
+      p_request_id: requestId,
+      p_updated_schedule_data: updatedScheduleData,
+      p_expected_revision: expectedRevision,
+      p_decision_notes: decisionNotes,
+      p_allow_revalidated: allowRevalidated,
+    });
+    if (error) throw new Error(error.message);
+    if (!data?.ok) {
+      const msgs = {
+        FORBIDDEN: "Apenas RH ou Diretoria de RH podem aprovar e efetivar trocas.",
+        ALREADY_DECIDED: "Esta solicitação já foi concluída anteriormente.",
+        SCHEDULE_PUBLISHED: "A escala foi publicada e não aceita mais alterações.",
+        REVISION_CONFLICT: "A escala foi alterada simultaneamente. Recarregue antes de aprovar.",
+        SCHEDULE_OUTDATED:
+          "A escala foi modificada após o envio desta solicitação. Revalide a proposta antes de aprovar.",
+        SCHEDULE_OUTDATED_CELLS:
+          "As folgas originais da proposta não existem mais nesta escala. Não é possível aprovar.",
+      };
+      const err = new Error(msgs[data?.error] || `Aprovação recusada (${data?.error}).`);
+      err.code = data?.error;
+      err.details = data;
+      throw err;
+    }
+    return data;
+  }
+
+  static async listNotifications(client, limit = 50) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_list_notifications", { p_limit: limit });
+    if (error) throw new Error(error.message);
+    if (!data?.ok) return { notifications: [], unreadCount: 0, pendingSwapCount: 0 };
+    return {
+      notifications: data.notifications || [],
+      unreadCount: Number(data.unreadCount || 0),
+      pendingSwapCount: Number(data.pendingSwapCount || 0),
+    };
+  }
+
+  static async markNotificationRead(client, notificationId = null) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_mark_notification_read", {
+      p_notification_id: notificationId,
+    });
+    if (error) throw new Error(error.message);
+    return Boolean(data?.ok);
   }
 }

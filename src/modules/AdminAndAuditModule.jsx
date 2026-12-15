@@ -19,6 +19,9 @@ import { Alert } from "../ui/index.jsx";
 export default function AdminAndAuditModule({
   section = "admin_audit",
   units = [],
+  allUnits = null,
+  sectors = [],
+  employees = [],
   currentUser,
   permissions = [],
   previewRole = null,
@@ -39,7 +42,9 @@ export default function AdminAndAuditModule({
     }
     return (
       <UsersAccessModule
-        units={units}
+        units={allUnits || units}
+        sectors={sectors}
+        employees={employees}
         currentUser={currentUser}
         supabaseClient={supabaseClient}
         onNotify={onNotify}
@@ -68,7 +73,7 @@ export default function AdminAndAuditModule({
     if (!hasPermission(permissions, "MANAGE_BACKUP")) {
       return (
         <Alert tone="danger" title="Acesso restrito">
-          As operações de backup e restauração são exclusivas do perfil MASTER autenticado com MFA.
+          As operações de backup e restauração são exclusivas do perfil MASTER.
         </Alert>
       );
     }

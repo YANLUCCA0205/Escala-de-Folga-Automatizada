@@ -6,10 +6,14 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import {
   ROLE_HIERARCHY,
+  LEGACY_ROLES,
   ROLE_METADATA,
+  ROLE_FORBIDDEN_PERMISSIONS,
   PERMISSIONS_CATALOG,
   PERMISSIONS_BY_ROLE,
+  resolveDefaultScopeForRole,
 } from "../../services/erpRepository.js";
+import { evaluatePassword } from "../../domain/passwordPolicy.js";
 import {
   listManagedUsers,
   invokeAdminUsers,
@@ -29,7 +33,15 @@ import {
   ConfirmDialog,
   PopoverMenu,
   EmptyState,
+  Icon,
 } from "../../ui/index.jsx";
+
+const SCOPE_LABELS = {
+  GLOBAL: "Global (todas as unidades)",
+  UNIT: "Unidades vinculadas",
+  SECTOR: "Setores vinculados",
+  SELF: "Individual (colaborador)",
+};
 
 const STATUS_META = {
   ACTIVE: { label: "Ativa", tone: "success" },
@@ -40,6 +52,8 @@ const STATUS_META = {
 
 export default function UsersAccessModule({
   units = [],
+  sectors = [],
+  employees = [],
   currentUser,
   supabaseClient,
   onNotify,
@@ -53,14 +67,18 @@ export default function UsersAccessModule({
   const [roleFilter, setRoleFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [unitFilter, setUnitFilter] = useState("");
+  const [onlyPendingReview, setOnlyPendingReview] = useState(false);
 
   // Painel Lateral de Criação / Edição
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editingUser, setEditingUser] = useState(null);
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
-  const [role, setRole] = useState("OPERATOR");
+  const [role, setRole] = useState("MANAGER");
+  const [scopeType, setScopeType] = useState("UNIT");
   const [selectedUnits, setSelectedUnits] = useState([]);
+  const [authorizedSectors, setAuthorizedSectors] = useState([]);
+  const [linkedEmployeeId, setLinkedEmployeeId] = useState("");
   const [extraPerms, setExtraPerms] = useState([]);
   const [deniedPerms, setDeniedPerms] = useState([]);
   const [deliveryMode, setDeliveryMode] = useState("temp_password");
@@ -111,12 +129,22 @@ export default function UsersAccessModule({
     };
   }, [supabaseClient]);
 
+  const pendingReviewCount = useMemo(
+    () => users.filter((u) => u.role_migration_status === "PENDING_REVIEW").length,
+    [users]
+  );
+
   const filteredUsers = useMemo(() => {
     return users.filter((u) => {
+      if (onlyPendingReview && u.role_migration_status !== "PENDING_REVIEW") return false;
       if (roleFilter && u.role !== roleFilter) return false;
       if (statusFilter && u.status !== statusFilter) return false;
-      if (unitFilter && u.role !== "MASTER" && !(u.authorized_units || []).includes(unitFilter)) {
-        return false;
+      if (unitFilter && u.scope_type !== "GLOBAL" && u.role !== "MASTER") {
+        const hasUnit = (u.authorized_units || []).includes(unitFilter);
+        const hasSectorInUnit =
+          Array.isArray(u.authorized_sectors) &&
+          u.authorized_sectors.some((s) => s && s.unitId === unitFilter);
+        if (!hasUnit && !hasSectorInUnit) return false;
       }
       if (search.trim()) {
         const q = search.trim().toLowerCase();
@@ -126,16 +154,32 @@ export default function UsersAccessModule({
       }
       return true;
     });
-  }, [users, roleFilter, statusFilter, unitFilter, search]);
+  }, [users, onlyPendingReview, roleFilter, statusFilter, unitFilter, search]);
 
-  const activeFilterCount = [roleFilter, statusFilter, unitFilter].filter(Boolean).length;
+  const activeFilterCount = [roleFilter, statusFilter, unitFilter, onlyPendingReview ? "1" : ""].filter(
+    Boolean
+  ).length;
+
+  const handleRoleSelectChange = (nextRole) => {
+    setRole(nextRole);
+    const defaultScope = resolveDefaultScopeForRole(nextRole);
+    setScopeType(defaultScope);
+    if (defaultScope === "UNIT" && selectedUnits.length === 0 && units[0]) {
+      setSelectedUnits([units[0].id]);
+    }
+    const forbidden = new Set(ROLE_FORBIDDEN_PERMISSIONS[nextRole] || []);
+    setExtraPerms((prev) => prev.filter((p) => !forbidden.has(p)));
+  };
 
   const openCreateDrawer = () => {
     setEditingUser(null);
     setFullName("");
     setEmail("");
-    setRole("OPERATOR");
+    setRole("MANAGER");
+    setScopeType("UNIT");
     setSelectedUnits(units[0] ? [units[0].id] : []);
+    setAuthorizedSectors([]);
+    setLinkedEmployeeId("");
     setExtraPerms([]);
     setDeniedPerms([]);
     setDeliveryMode("temp_password");
@@ -147,11 +191,16 @@ export default function UsersAccessModule({
   };
 
   const openEditDrawer = (u) => {
+    const initialRole = u.role || "MANAGER";
+    const initialScope = u.scope_type || resolveDefaultScopeForRole(initialRole);
     setEditingUser(u);
     setFullName(u.full_name || "");
     setEmail(u.email || "");
-    setRole(u.role || "OPERATOR");
+    setRole(initialRole);
+    setScopeType(initialScope);
     setSelectedUnits(u.authorized_units || []);
+    setAuthorizedSectors(Array.isArray(u.authorized_sectors) ? u.authorized_sectors : []);
+    setLinkedEmployeeId(u.linked_employee_id || "");
     setExtraPerms(u.extra_permissions || []);
     setDeniedPerms(u.denied_permissions || []);
     setShowAdvancedPerms(
@@ -165,6 +214,16 @@ export default function UsersAccessModule({
     setSelectedUnits((prev) =>
       prev.includes(unitId) ? prev.filter((id) => id !== unitId) : [...prev, unitId]
     );
+  };
+
+  const toggleAuthorizedSector = (unitId, sectorId) => {
+    setAuthorizedSectors((prev) => {
+      const exists = prev.some((s) => s.unitId === unitId && s.sectorId === sectorId);
+      if (exists) {
+        return prev.filter((s) => !(s.unitId === unitId && s.sectorId === sectorId));
+      }
+      return [...prev, { unitId, sectorId }];
+    });
   };
 
   const togglePermOverride = (code, targetListSetter, oppositeSetter) => {
@@ -181,14 +240,36 @@ export default function UsersAccessModule({
       setFormError("Informe o nome completo do operador.");
       return;
     }
-    if (role !== "MASTER" && selectedUnits.length === 0) {
+    if (scopeType === "UNIT" && selectedUnits.length === 0) {
       setFormError("Selecione pelo menos uma unidade operacional autorizada.");
       return;
     }
-    if (!editingUser && deliveryMode === "custom_password" && customPassword.trim().length < 8) {
-      setFormError("A senha definida manualmente deve possuir pelo menos 8 caracteres.");
+    if (scopeType === "SECTOR" && authorizedSectors.length === 0) {
+      setFormError("Selecione pelo menos um setor autorizado (unidade + setor).");
       return;
     }
+    if (scopeType === "SELF" && !linkedEmployeeId) {
+      setFormError("Selecione o colaborador vinculado a esta conta individual.");
+      return;
+    }
+    if (!editingUser && deliveryMode === "custom_password") {
+      const pwdCheck = evaluatePassword(customPassword.trim(), { email, fullName });
+      if (!pwdCheck.valid) {
+        setFormError(
+          "A senha definida manualmente deve atender à política corporativa (>= 12 caracteres, maiúsculas, minúsculas, números, símbolo e sem termos comuns ou pessoais)."
+        );
+        return;
+      }
+    }
+
+    const forbiddenForRole = new Set(ROLE_FORBIDDEN_PERMISSIONS[role] || []);
+    const cleanExtraPerms = extraPerms.filter((p) => !forbiddenForRole.has(p));
+    const effectiveUnits =
+      scopeType === "SECTOR"
+        ? Array.from(new Set(authorizedSectors.map((s) => s.unitId)))
+        : scopeType === "GLOBAL" || scopeType === "SELF"
+          ? []
+          : selectedUnits;
 
     setSubmitting(true);
     try {
@@ -199,9 +280,13 @@ export default function UsersAccessModule({
             userId: editingUser.id,
             fullName: fullName.trim(),
             role,
-            authorizedUnits: role === "MASTER" ? [] : selectedUnits,
-            extraPermissions: extraPerms,
+            scopeType,
+            authorizedUnits: effectiveUnits,
+            authorizedSectors: scopeType === "SECTOR" ? authorizedSectors : [],
+            linkedEmployeeId: scopeType === "SELF" ? linkedEmployeeId : null,
+            extraPermissions: cleanExtraPerms,
             deniedPermissions: deniedPerms,
+            confirmMigration: true,
           },
           supabaseClient
         );
@@ -213,8 +298,11 @@ export default function UsersAccessModule({
             email: email.trim().toLowerCase(),
             fullName: fullName.trim(),
             role,
-            authorizedUnits: role === "MASTER" ? [] : selectedUnits,
-            extraPermissions: extraPerms,
+            scopeType,
+            authorizedUnits: effectiveUnits,
+            authorizedSectors: scopeType === "SECTOR" ? authorizedSectors : [],
+            linkedEmployeeId: scopeType === "SELF" ? linkedEmployeeId : null,
+            extraPermissions: cleanExtraPerms,
             deniedPermissions: deniedPerms,
             deliveryMode,
             customPassword: deliveryMode === "custom_password" ? customPassword.trim() : undefined,
@@ -321,6 +409,29 @@ export default function UsersAccessModule({
         </div>
       )}
 
+      {pendingReviewCount > 0 && (
+        <div style={{ marginBottom: 12 }}>
+          <Alert
+            tone="warning"
+            title={`${pendingReviewCount} usuário(s) aguardando revisão da migração RBAC V2`}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+              <span>
+                Contas legadas foram preservadas em modo restrito até que o MASTER revise e
+                confirme o novo perfil funcional (RH, DP, Gerente, Líder ou Colaborador).
+              </span>
+              <Button
+                variant={onlyPendingReview ? "primary" : "secondary"}
+                size="sm"
+                onClick={() => setOnlyPendingReview((v) => !v)}
+              >
+                {onlyPendingReview ? "Exibir todas as contas" : "Filtrar pendentes de revisão"}
+              </Button>
+            </div>
+          </Alert>
+        </div>
+      )}
+
       <FilterBar
         primaryFilters={
           <SearchInput
@@ -375,6 +486,7 @@ export default function UsersAccessModule({
           setRoleFilter("");
           setStatusFilter("");
           setUnitFilter("");
+          setOnlyPendingReview(false);
         }}
       />
 
@@ -403,6 +515,11 @@ export default function UsersAccessModule({
                 const roleMeta = ROLE_METADATA[u.role] || ROLE_METADATA.VIEWER;
                 const statusMeta = STATUS_META[u.status] || { label: u.status, tone: "neutral" };
                 const isSelf = currentUser?.id === u.id;
+                const uScope = u.scope_type || resolveDefaultScopeForRole(u.role);
+                const uSectors = Array.isArray(u.authorized_sectors) ? u.authorized_sectors : [];
+                const uLinkedEmp = u.linked_employee_id
+                  ? employees.find((e) => e.id === u.linked_employee_id)
+                  : null;
 
                 return (
                   <tr key={u.id}>
@@ -416,15 +533,40 @@ export default function UsersAccessModule({
                     </td>
                     <td>{u.email}</td>
                     <td>
-                      <Badge tone={u.role === "MASTER" ? "brand" : "neutral"}>
-                        {roleMeta.label}
-                      </Badge>
+                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
+                        <Badge tone={u.role === "MASTER" ? "brand" : "neutral"}>
+                          {roleMeta.label}
+                        </Badge>
+                        {u.role_migration_status === "PENDING_REVIEW" && (
+                          <Badge tone="warning">Revisão V2 pendente</Badge>
+                        )}
+                      </div>
                     </td>
                     <td>
-                      {u.role === "MASTER" ? (
+                      {uScope === "GLOBAL" || u.role === "MASTER" ? (
                         <span style={{ fontSize: 12, color: "var(--erp-ink-secondary)" }}>
-                          Todas as unidades (Governança)
+                          {u.role === "MASTER" ? "Global (Governança)" : "Global (Todas as lojas)"}
                         </span>
+                      ) : uScope === "SECTOR" ? (
+                        uSectors.length > 0 ? (
+                          <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                            {uSectors.map((pair, idx) => {
+                              const uName = units.find((x) => x.id === pair.unitId)?.code || pair.unitId;
+                              const sName = sectors.find((x) => x.id === pair.sectorId)?.name || pair.sectorId;
+                              return (
+                                <Badge key={`${pair.unitId}_${pair.sectorId}_${idx}`} tone="info">
+                                  {uName} · {sName}
+                                </Badge>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <Badge tone="danger">Sem setores vinculados</Badge>
+                        )
+                      ) : uScope === "SELF" ? (
+                        <Badge tone="neutral">
+                          Individual: {uLinkedEmp?.fullName || u.linked_employee_id || "Sem vínculo"}
+                        </Badge>
                       ) : (u.authorized_units || []).length > 0 ? (
                         <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
                           {u.authorized_units.map((uid) => (
@@ -633,21 +775,53 @@ export default function UsersAccessModule({
             hint={ROLE_METADATA[role]?.description}
           >
             {(id) => (
-              <Select id={id} value={role} onChange={(e) => setRole(e.target.value)}>
+              <Select id={id} value={role} onChange={(e) => handleRoleSelectChange(e.target.value)}>
                 {ROLE_HIERARCHY.map((r) => (
                   <option key={r} value={r}>
                     {ROLE_METADATA[r].label} ({r})
                   </option>
                 ))}
+                {LEGACY_ROLES.includes(role) && (
+                  <option value={role}>
+                    {ROLE_METADATA[role]?.label || role} ({role} — legado)
+                  </option>
+                )}
               </Select>
             )}
           </Field>
 
-          {role !== "MASTER" && (
+          {editingUser?.role_migration_status === "PENDING_REVIEW" && (
+            <Alert tone="warning" title="Revisão de conta legada">
+              Selecione um dos 8 perfis funcionais V2 e salve para concluir a revisão desta conta.
+            </Alert>
+          )}
+
+          {["HR_DIRECTOR", "HR", "DP", "DP_ASSISTANT"].includes(role) && (
+            <Field label="Abrangência de acesso (escopo)">
+              {(id) => (
+                <Select
+                  id={id}
+                  value={scopeType}
+                  onChange={(e) => setScopeType(e.target.value)}
+                >
+                  <option value="GLOBAL">{SCOPE_LABELS.GLOBAL}</option>
+                  <option value="UNIT">{SCOPE_LABELS.UNIT}</option>
+                </Select>
+              )}
+            </Field>
+          )}
+
+          {role === "MASTER" && (
+            <Alert tone="info" title="Abrangência global">
+              O perfil MASTER opera com escopo GLOBAL sobre configurações técnicas, usuários e auditoria.
+            </Alert>
+          )}
+
+          {scopeType === "UNIT" && role !== "MASTER" && (
             <Field
               label="Unidades operacionais autorizadas"
               required
-              hint="O operador somente visualizará e editará registros das filiais marcadas."
+              hint="O operador somente visualizará e operará registros das filiais marcadas."
             >
               <div
                 style={{
@@ -683,6 +857,86 @@ export default function UsersAccessModule({
                   </label>
                 ))}
               </div>
+            </Field>
+          )}
+
+          {scopeType === "SECTOR" && (
+            <Field
+              label="Setores vinculados por unidade"
+              required
+              hint="O líder visualizará e sugerirá trocas exclusivamente para os setores selecionados."
+            >
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                  padding: "10px 12px",
+                  border: "1px solid var(--erp-border)",
+                  borderRadius: 6,
+                  background: "var(--erp-surface-subtle)",
+                  maxHeight: 220,
+                  overflowY: "auto",
+                }}
+              >
+                {units.map((u) => (
+                  <div key={u.id} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: "var(--erp-ink)" }}>
+                      {u.name} ({u.code})
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 10, paddingLeft: 6 }}>
+                      {sectors.map((sc) => {
+                        const checked = authorizedSectors.some(
+                          (pair) => pair.unitId === u.id && pair.sectorId === sc.id
+                        );
+                        return (
+                          <label
+                            key={`${u.id}_${sc.id}`}
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                              fontSize: 12,
+                              cursor: "pointer",
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleAuthorizedSector(u.id, sc.id)}
+                            />
+                            <span>{sc.name}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Field>
+          )}
+
+          {scopeType === "SELF" && (
+            <Field
+              label="Colaborador vinculado à conta"
+              required
+              hint="O colaborador consultará apenas a própria escala publicada e seus próprios dados."
+            >
+              {(id) => (
+                <Select
+                  id={id}
+                  value={linkedEmployeeId}
+                  onChange={(e) => setLinkedEmployeeId(e.target.value)}
+                  required
+                >
+                  <option value="">Selecione um colaborador...</option>
+                  {employees.map((emp) => (
+                    <option key={emp.id} value={emp.id}>
+                      {emp.fullName} ({emp.registrationCode})
+                    </option>
+                  ))}
+                </Select>
+              )}
             </Field>
           )}
 
@@ -729,7 +983,7 @@ export default function UsersAccessModule({
                   <Field
                     label="Senha inicial do operador"
                     required
-                    hint="Mínimo de 8 caracteres (maiúsculas, minúsculas, números e símbolos)."
+                    hint="Mínimo de 12 caracteres (maiúsculas, minúsculas, números e símbolos)."
                   >
                     {(id) => (
                       <TextInput
@@ -763,32 +1017,32 @@ export default function UsersAccessModule({
             </>
           )}
 
-          {role !== "MASTER" && (
-            <div>
-              <Button
-                variant="tertiary"
-                size="sm"
-                icon={showAdvancedPerms ? "chevronDown" : "chevronRight"}
-                onClick={() => setShowAdvancedPerms((v) => !v)}
+          <div>
+            <Button
+              variant="tertiary"
+              size="sm"
+              icon={showAdvancedPerms ? "chevronDown" : "chevronRight"}
+              onClick={() => setShowAdvancedPerms((v) => !v)}
+            >
+              Ajustes individuais de permissão (opcional)
+            </Button>
+            {showAdvancedPerms && (
+              <div
+                style={{
+                  marginTop: 8,
+                  padding: 12,
+                  border: "1px solid var(--erp-border)",
+                  borderRadius: 6,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
               >
-                Ajustes individuais de permissão (opcional)
-              </Button>
-              {showAdvancedPerms && (
-                <div
-                  style={{
-                    marginTop: 8,
-                    padding: 12,
-                    border: "1px solid var(--erp-border)",
-                    borderRadius: 6,
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 8,
-                  }}
-                >
-                  {operationalPerms.map((p) => {
+                {operationalPerms.map((p) => {
                     const isDefault = roleDefaultPerms.has(p.code);
                     const isExtra = extraPerms.includes(p.code);
                     const isDenied = deniedPerms.includes(p.code);
+                    const isForbidden = (ROLE_FORBIDDEN_PERMISSIONS[role] || []).includes(p.code);
                     return (
                       <div
                         key={p.code}
@@ -801,7 +1055,11 @@ export default function UsersAccessModule({
                         }}
                       >
                         <span>{p.label}</span>
-                        {isDefault ? (
+                        {isForbidden ? (
+                          <Badge tone="danger">
+                            <Icon name="lock" size={11} /> Vedada ao perfil
+                          </Badge>
+                        ) : isDefault ? (
                           <button
                             type="button"
                             onClick={() =>
@@ -826,11 +1084,10 @@ export default function UsersAccessModule({
                         )}
                       </div>
                     );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
+                })}
+              </div>
+            )}
+          </div>
         </form>
       </SidePanel>
 

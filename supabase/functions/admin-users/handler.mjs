@@ -3,14 +3,61 @@
 // Isolado de runtime (Deno/Node) para verificação automatizada em suíte de testes.
 // Regras invioláveis:
 //   1. O chamador é identificado exclusivamente pelo JWT verificado pelo GoTrue.
-//   2. Exige perfil MASTER com status ACTIVE e sessão MFA verificada (aal2).
+//   2. Exige perfil MASTER com status ACTIVE (política de MFA: aal2 opcional até
+//      definição administrativa em produção).
 //   3. Nenhuma chave service_role ou senha temporária é persistida em banco.
 //   4. Senhas temporárias (quando solicitadas sem SMTP) são geradas por CSPRNG,
 //      têm uso único (must_change_password = true) e jamais podem ser recuperadas.
 // =============================================================================
 
-const VALID_ROLES = new Set(["MASTER", "ADMIN", "MANAGER", "OPERATOR", "VIEWER"]);
+const BANNED_PWD_FRAGMENTS = [
+  "senha123", "uniao123", "uniao202", "admin123", "qwertyui",
+  "asdfghjk", "12345678", "87654321", "password123", "welcome@2026",
+];
+
+function evaluateCustomPassword(password, { email = "", fullName = "" } = {}) {
+  const pwd = String(password || "");
+  if (pwd.length < 12 || pwd.length > 128 || pwd.trim().length !== pwd.length) return false;
+  if (!/[A-ZÀ-Ý]/.test(pwd) || !/[a-zà-ÿ]/.test(pwd) || !/\d/.test(pwd) || !/[^A-Za-zÀ-ÿ0-9\s]/.test(pwd)) {
+    return false;
+  }
+  if (/(.)\1{3,}/.test(pwd)) return false;
+  const lower = pwd.toLowerCase();
+  const deleeted = lower.replace(/@/g, "a").replace(/0/g, "o").replace(/3/g, "e").replace(/\$/g, "s");
+  if (BANNED_PWD_FRAGMENTS.some((sub) => lower.includes(sub) || deleeted.includes(sub))) return false;
+  const emailLocal = String(email || "").trim().toLowerCase().split("@")[0];
+  if (emailLocal && emailLocal.length >= 3 && lower.includes(emailLocal)) return false;
+  const nameTokens = String(fullName || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").split(/\s+/).filter((t) => t.length >= 4);
+  if (nameTokens.some((tok) => lower.includes(tok))) return false;
+  return true;
+}
+
+const V2_ROLES = new Set([
+  "MASTER",
+  "HR_DIRECTOR",
+  "HR",
+  "DP",
+  "DP_ASSISTANT",
+  "MANAGER",
+  "SECTOR_LEADER",
+  "EMPLOYEE",
+]);
+const LEGACY_ROLES = new Set(["ADMIN", "OPERATOR", "VIEWER"]);
+const VALID_ROLES = new Set([...V2_ROLES, ...LEGACY_ROLES]);
 const VALID_STATUSES = new Set(["ACTIVE", "SUSPENDED", "DEACTIVATED"]);
+
+function resolveScopeForRole(role, requestedScopeType, authorizedUnits = []) {
+  if (role === "MASTER") return "GLOBAL";
+  if (role === "SECTOR_LEADER") return "SECTOR";
+  if (role === "EMPLOYEE") return "SELF";
+  if (role === "HR_DIRECTOR" || role === "HR" || role === "DP") {
+    return requestedScopeType === "UNIT" && authorizedUnits.length > 0 ? "UNIT" : "GLOBAL";
+  }
+  if (role === "DP_ASSISTANT") {
+    return requestedScopeType === "GLOBAL" ? "GLOBAL" : "UNIT";
+  }
+  return "UNIT";
+}
 
 /** Gera senha temporária forte por CSPRNG (20 caracteres, todas as classes exigidas). */
 export function generateCryptographicTempPassword(cryptoImpl = globalThis.crypto) {
@@ -115,18 +162,32 @@ export async function handleAdminUsersRequest({
 
   try {
     // -------------------------------------------------------------------------
-    // AÇÃO 1: PROVISIONAR NOVO OPERADOR (convite seguro ou senha temporária CSPRNG)
+    // AÇÃO 1: PROVISIONAR NOVO OPERADOR (convite, senha temporária ou customizada)
     // -------------------------------------------------------------------------
     if (action === "invite") {
       const email = normalizeEmail(body.email);
       const fullName = String(body.fullName || "").trim();
-      const role = String(body.role || "OPERATOR").toUpperCase();
+      const role = String(body.role || "EMPLOYEE").toUpperCase();
       const authorizedUnits = Array.isArray(body.authorizedUnits)
         ? body.authorizedUnits.map((u) => String(u).trim()).filter(Boolean)
         : [];
+      const authorizedSectors = Array.isArray(body.authorizedSectors)
+        ? body.authorizedSectors
+            .filter((s) => s && s.unitId && s.sectorId)
+            .map((s) => ({ unitId: String(s.unitId).trim(), sectorId: String(s.sectorId).trim() }))
+        : [];
+      const linkedEmployeeId = String(body.linkedEmployeeId || "").trim() || null;
+      const scopeType = resolveScopeForRole(
+        role,
+        body.scopeType ? String(body.scopeType).toUpperCase() : null,
+        authorizedUnits
+      );
       const extraPermissions = Array.isArray(body.extraPermissions) ? body.extraPermissions : [];
       const deniedPermissions = Array.isArray(body.deniedPermissions) ? body.deniedPermissions : [];
-      const deliveryMode = body.deliveryMode || "invite_email"; // 'invite_email' | 'invite_link' | 'temp_password'
+      const deliveryMode = body.deliveryMode || "invite_email"; // 'invite_email' | 'invite_link' | 'temp_password' | 'custom_password'
+      const customPassword = String(body.customPassword || "").trim();
+      const mustChangeOnCustom =
+        body.mustChangePassword !== undefined ? Boolean(body.mustChangePassword) : false;
 
       if (!isValidEmail(email)) {
         return { status: 400, payload: { ok: false, error: "INVALID_EMAIL" } };
@@ -134,18 +195,50 @@ export async function handleAdminUsersRequest({
       if (fullName.length < 3) {
         return { status: 400, payload: { ok: false, error: "INVALID_NAME" } };
       }
-      if (!VALID_ROLES.has(role)) {
+      if (!V2_ROLES.has(role)) {
         return { status: 400, payload: { ok: false, error: "INVALID_ROLE" } };
       }
-      if (role !== "MASTER" && authorizedUnits.length === 0) {
+      if (scopeType === "UNIT" && authorizedUnits.length === 0) {
         return { status: 400, payload: { ok: false, error: "UNITS_REQUIRED" } };
+      }
+      if (scopeType === "SECTOR" && authorizedSectors.length === 0) {
+        return { status: 400, payload: { ok: false, error: "SECTORS_REQUIRED" } };
+      }
+      if (scopeType === "SELF" && !linkedEmployeeId) {
+        return { status: 400, payload: { ok: false, error: "EMPLOYEE_LINK_REQUIRED" } };
+      }
+      if (deliveryMode === "custom_password") {
+        if (!evaluateCustomPassword(customPassword, { email, fullName })) {
+          return {
+            status: 400,
+            payload: {
+              ok: false,
+              error: "WEAK_PASSWORD",
+              message: "A senha definida manualmente deve atender à política corporativa (>= 12 caracteres).",
+            },
+          };
+        }
       }
 
       let createdUserId = null;
       let oneTimeInviteLink = null;
       let oneTimeTempPassword = null;
 
-      if (deliveryMode === "temp_password") {
+      if (deliveryMode === "custom_password") {
+        const { data: created, error: createErr } = await serviceClient.auth.admin.createUser({
+          email,
+          password: customPassword,
+          email_confirm: true,
+          user_metadata: { full_name: fullName },
+        });
+        if (createErr || !created?.user?.id) {
+          return {
+            status: 400,
+            payload: { ok: false, error: "AUTH_CREATE_FAILED", message: createErr?.message || "Falha ao criar conta." },
+          };
+        }
+        createdUserId = created.user.id;
+      } else if (deliveryMode === "temp_password") {
         oneTimeTempPassword = generateCryptographicTempPassword();
         const { data: created, error: createErr } = await serviceClient.auth.admin.createUser({
           email,
@@ -188,19 +281,28 @@ export async function handleAdminUsersRequest({
         createdUserId = invited.user.id;
       }
 
+      const effectiveUnits =
+        scopeType === "SECTOR"
+          ? Array.from(new Set(authorizedSectors.map((s) => s.unitId)))
+          : scopeType === "GLOBAL" || scopeType === "SELF"
+            ? []
+            : authorizedUnits;
+
       const { data: profile, error: rpcErr } = await serviceClient.rpc("admin_create_profile", {
         p_actor: actorId,
         p_user_id: createdUserId,
         p_email: email,
         p_full_name: fullName,
         p_role: role,
-        p_units: role === "MASTER" ? [] : authorizedUnits,
+        p_units: effectiveUnits,
         p_extra: extraPermissions,
         p_denied: deniedPermissions,
+        p_scope_type: scopeType,
+        p_authorized_sectors: authorizedSectors,
+        p_linked_employee_id: linkedEmployeeId,
       });
 
       if (rpcErr) {
-        // Desfaz usuário órfão no Auth para manter atomicidade lógica
         await serviceClient.auth.admin.deleteUser(createdUserId).catch(() => {});
         return {
           status: 400,
@@ -208,12 +310,37 @@ export async function handleAdminUsersRequest({
         };
       }
 
-      if (deliveryMode === "temp_password") {
-        // Marca troca obrigatória de senha no primeiro acesso
+      if (deliveryMode === "temp_password" || (deliveryMode === "custom_password" && mustChangeOnCustom)) {
         await serviceClient.rpc("admin_flag_credential_reset", {
           p_actor: actorId,
           p_user_id: createdUserId,
         });
+      } else if (deliveryMode === "custom_password" && !mustChangeOnCustom) {
+        const { data: activatedProfile, error: actErr } = await serviceClient.rpc(
+          "admin_activate_custom_user",
+          {
+            p_actor: actorId,
+            p_user_id: createdUserId,
+          }
+        );
+        if (actErr) {
+          return {
+            status: 400,
+            payload: { ok: false, error: "ACTIVATE_FAILED", message: actErr.message },
+          };
+        }
+        if (activatedProfile) {
+          return {
+            status: 200,
+            payload: {
+              ok: true,
+              profile: activatedProfile,
+              deliveryMode,
+              oneTimeInviteLink,
+              oneTimeTempPassword,
+            },
+          };
+        }
       }
 
       return {
@@ -222,7 +349,6 @@ export async function handleAdminUsersRequest({
           ok: true,
           profile,
           deliveryMode,
-          // Retornados UMA ÚNICA VEZ na resposta ao MASTER; jamais armazenados ou recuperáveis depois.
           oneTimeInviteLink,
           oneTimeTempPassword,
         },
@@ -230,28 +356,51 @@ export async function handleAdminUsersRequest({
     }
 
     // -------------------------------------------------------------------------
-    // AÇÃO 2: ATUALIZAR PERFIL, UNIDADES E PERMISSÕES INDIVIDUAIS
+    // AÇÃO 2: ATUALIZAR PERFIL, ESCOPO, UNIDADES, SETORES E PERMISSÕES
     // -------------------------------------------------------------------------
     if (action === "update_profile") {
       const userId = String(body.userId || "");
       const fullName = String(body.fullName || "").trim();
       const role = String(body.role || "").toUpperCase();
       const authorizedUnits = Array.isArray(body.authorizedUnits) ? body.authorizedUnits : [];
+      const authorizedSectors = Array.isArray(body.authorizedSectors)
+        ? body.authorizedSectors
+            .filter((s) => s && s.unitId && s.sectorId)
+            .map((s) => ({ unitId: String(s.unitId).trim(), sectorId: String(s.sectorId).trim() }))
+        : [];
+      const linkedEmployeeId = String(body.linkedEmployeeId || "").trim() || null;
+      const scopeType = resolveScopeForRole(
+        role,
+        body.scopeType ? String(body.scopeType).toUpperCase() : null,
+        authorizedUnits
+      );
       const extraPermissions = Array.isArray(body.extraPermissions) ? body.extraPermissions : [];
       const deniedPermissions = Array.isArray(body.deniedPermissions) ? body.deniedPermissions : [];
+      const confirmMigration = body.confirmMigration !== undefined ? Boolean(body.confirmMigration) : true;
 
       if (!userId || fullName.length < 3 || !VALID_ROLES.has(role)) {
         return { status: 400, payload: { ok: false, error: "INVALID_PAYLOAD" } };
       }
+
+      const effectiveUnits =
+        scopeType === "SECTOR"
+          ? Array.from(new Set(authorizedSectors.map((s) => s.unitId)))
+          : scopeType === "GLOBAL" || scopeType === "SELF"
+            ? []
+            : authorizedUnits;
 
       const { data: updated, error: rpcErr } = await serviceClient.rpc("admin_update_profile", {
         p_actor: actorId,
         p_user_id: userId,
         p_full_name: fullName,
         p_role: role,
-        p_units: role === "MASTER" ? [] : authorizedUnits,
+        p_units: effectiveUnits,
         p_extra: extraPermissions,
         p_denied: deniedPermissions,
+        p_scope_type: scopeType,
+        p_authorized_sectors: authorizedSectors,
+        p_linked_employee_id: linkedEmployeeId,
+        p_confirm_migration: confirmMigration,
       });
 
       if (rpcErr) {
