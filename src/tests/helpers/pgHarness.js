@@ -19,8 +19,10 @@ export async function createDatabase({ includeLockdown = false } = {}) {
   await db.exec(readSql("supabase/migrations/20261202000100_employee_registry_and_pii_security.sql"));
   await db.exec(readSql("supabase/migrations/20261208000100_rbac_v2_profiles_scopes_and_audit_fixes.sql"));
   await db.exec(readSql("supabase/migrations/20261208000200_swap_suggestions_and_notifications.sql"));
+  await db.exec(readSql("supabase/migrations/20261215000100_reconcile_prod_mfa_and_auth_drift.sql"));
   if (includeLockdown) {
     await db.exec(readSql("supabase/migrations/20261201000300_lockdown_legacy_tables.sql"));
+    await db.exec(readSql("supabase/migrations/20261215000200_lockdown_remaining_legacy_tables_and_escalas.sql"));
   }
   return db;
 }

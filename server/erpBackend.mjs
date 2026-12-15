@@ -158,6 +158,14 @@ export async function createErpBackend({
         "20261208000200_swap_suggestions_and_notifications",
         "supabase/migrations/20261208000200_swap_suggestions_and_notifications.sql",
       ],
+      [
+        "20261215000100_reconcile_prod_mfa_and_auth_drift",
+        "supabase/migrations/20261215000100_reconcile_prod_mfa_and_auth_drift.sql",
+      ],
+      [
+        "20261215000200_lockdown_remaining_legacy_tables_and_escalas",
+        "supabase/migrations/20261215000200_lockdown_remaining_legacy_tables_and_escalas.sql",
+      ],
     ];
 
     for (const [version, relFile] of migrations) {
@@ -178,10 +186,12 @@ export async function createErpBackend({
       .replace(/create extension if not exists pgcrypto[^;]*;/i, "");
     await db.exec(directAdminSql);
 
-    // Reaplica migrations V2 para preservar funções atualizadas após 20261201000400
+    // Reaplica migrations V2 e reconciliação para preservar funções atualizadas após 20261201000400
     for (const relFile of [
       "supabase/migrations/20261208000100_rbac_v2_profiles_scopes_and_audit_fixes.sql",
       "supabase/migrations/20261208000200_swap_suggestions_and_notifications.sql",
+      "supabase/migrations/20261215000100_reconcile_prod_mfa_and_auth_drift.sql",
+      "supabase/migrations/20261215000200_lockdown_remaining_legacy_tables_and_escalas.sql",
     ]) {
       const sql = fs.readFileSync(path.join(PROJECT_ROOT, relFile), "utf8");
       await db.exec(sql);
