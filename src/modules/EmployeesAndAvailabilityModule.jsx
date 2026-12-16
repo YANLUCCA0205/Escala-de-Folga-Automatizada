@@ -7,6 +7,11 @@
 
 import { useState, useMemo } from "react";
 import { computeDynamicEmploymentStatus } from "../domain/scheduleEngine.js";
+import { validateUnavailabilityMutation } from "../domain/businessRulesValidator.js";
+import {
+  applyUnavailabilitySaveToDraft,
+  applyUnavailabilityRemoveFromDraft,
+} from "../domain/scheduleOperations.js";
 import {
   EMPLOYMENT_STATUS_META,
   formatDateBR,
@@ -38,8 +43,10 @@ import EmployeeDetailPage from "./employees/EmployeeDetailPage.jsx";
 
 const UNAVAILABILITY_TYPE_LABELS = {
   VACATION: "Férias regulamentares",
-  MATERNITY_LEAVE: "Licença-maternidade",
+  MEDICAL_CERTIFICATE: "Atestado médico",
+  SOCIAL_SECURITY_LEAVE: "Afastamento previdenciário (INSS)",
   MEDICAL_LEAVE: "Afastamento previdenciário (INSS)",
+  MATERNITY_LEAVE: "Licença-maternidade",
   NOTICE_PERIOD: "Aviso prévio",
 };
 
@@ -196,6 +203,8 @@ export default function EmployeesAndAvailabilityModule({
   const [unavStart, setUnavStart] = useState(`${selectedYearMonth || "2026-11"}-01`);
   const [unavEnd, setUnavEnd] = useState(`${selectedYearMonth || "2026-11"}-30`);
   const [unavNotes, setUnavNotes] = useState("");
+  const [unavAccrualPeriod, setUnavAccrualPeriod] = useState("");
+  const [unavFeedback, setUnavFeedback] = useState({ errors: [], warnings: [] });
 
   const activeUnitFilter =
     authorizedUnitsList.length <= 1
@@ -458,100 +467,6 @@ export default function EmployeesAndAvailabilityModule({
     }
   };
 
-  const handleSaveUnavailability = async (e) => {
-    e.preventDefault();
-    if (!canManageUnavailability || !unavEmpId || !unavStart || !unavEnd || unavStart > unavEnd) return;
-    const emp = (db.employees || []).find((x) => x.id === unavEmpId);
-
-    try {
-      await onMutateDb({
-        permission: "MANAGE_UNAVAILABILITY",
-        module: "DISPONIBILIDADE_FERIAS",
-        action: editingUnavId ? "EDITAR_INDISPONIBILIDADE" : "REGISTRAR_INDISPONIBILIDADE",
-        entityType: "UNAVAILABILITY_EVENT",
-        entityId: editingUnavId || `${unavEmpId}_${unavStart}`,
-        unitId: emp?.homeUnitId || selectedUnitId,
-        summary: `${editingUnavId ? "Atualizado" : "Registrado"} evento ${UNAVAILABILITY_TYPE_LABELS[unavType] || unavType} para ${emp?.fullName} (${formatDateBR(unavStart)} até ${formatDateBR(unavEnd)}).`,
-        updater: (draft) => {
-          if (editingUnavId) {
-            const idx = draft.unavailabilityEvents.findIndex((x) => x.id === editingUnavId);
-            if (idx >= 0) {
-              draft.unavailabilityEvents[idx] = {
-                ...draft.unavailabilityEvents[idx],
-                employeeId: unavEmpId,
-                eventType: unavType,
-                startDate: unavStart,
-                endDate: unavEnd,
-                notes: unavNotes || "",
-              };
-            }
-          } else {
-            draft.unavailabilityEvents.push({
-              id: `UNAV_${unavEmpId}_${Date.now()}`,
-              employeeId: unavEmpId,
-              eventType: unavType,
-              startDate: unavStart,
-              endDate: unavEnd,
-              cycleBehavior: "RESET_ON_RETURN",
-              notes: unavNotes || "",
-            });
-          }
-
-          draft.employees.forEach((empItem) => {
-            if (unavType === "NOTICE_PERIOD" && empItem.id === unavEmpId) {
-              empItem.noticePeriodEndDate = unavEnd;
-              empItem.terminationDate = unavEnd;
-            }
-            empItem.employmentStatus = computeDynamicEmploymentStatus({
-              employee: empItem,
-              unavailabilityEvents: draft.unavailabilityEvents,
-              referenceDate: activeReferenceDate,
-            });
-          });
-        },
-      });
-
-      setEditingUnavId(null);
-      setUnavNotes("");
-    } catch (err) {
-      onNotify?.(err?.message || "Erro ao salvar afastamento.", "err");
-    }
-  };
-
-  const handleRemoveUnavailability = async (evId) => {
-    if (!canManageUnavailability) return;
-    const targetEv = (db.unavailabilityEvents || []).find((x) => x.id === evId);
-    const emp = (db.employees || []).find((x) => x.id === targetEv?.employeeId);
-
-    try {
-      await onMutateDb({
-        permission: "MANAGE_UNAVAILABILITY",
-        module: "DISPONIBILIDADE_FERIAS",
-        action: "EXCLUIR_INDISPONIBILIDADE",
-        entityType: "UNAVAILABILITY_EVENT",
-        entityId: evId,
-        unitId: emp?.homeUnitId || selectedUnitId,
-        summary: `Excluído evento de indisponibilidade de ${emp?.fullName || "colaborador"} e recalculado status funcional.`,
-        updater: (draft) => {
-          draft.unavailabilityEvents = draft.unavailabilityEvents.filter((x) => x.id !== evId);
-          draft.employees.forEach((empItem) => {
-            if (targetEv?.eventType === "NOTICE_PERIOD" && empItem.id === targetEv.employeeId) {
-              empItem.noticePeriodEndDate = null;
-              empItem.terminationDate = null;
-            }
-            empItem.employmentStatus = computeDynamicEmploymentStatus({
-              employee: empItem,
-              unavailabilityEvents: draft.unavailabilityEvents,
-              referenceDate: activeReferenceDate,
-            });
-          });
-        },
-      });
-    } catch (err) {
-      onNotify?.(err?.message || "Erro ao excluir afastamento.", "err");
-    }
-  };
-
   const unitScopedEmployeesForAvailability = useMemo(() => {
     const targetUnit = selectedUnitId || authorizedUnitsList[0]?.id || "";
     const rateioIdsForSelected = new Set(
@@ -579,6 +494,121 @@ export default function EmployeesAndAvailabilityModule({
     const allowedEmpIds = new Set(unitScopedEmployeesForAvailability.map((e) => e.id));
     return (db.unavailabilityEvents || []).filter((ev) => allowedEmpIds.has(ev.employeeId));
   }, [db.unavailabilityEvents, unitScopedEmployeesForAvailability]);
+
+  const handleSaveUnavailability = async (e) => {
+    e.preventDefault();
+    const effectiveEmpId = unitScopedEmployeesForAvailability.some((x) => x.id === unavEmpId)
+      ? unavEmpId
+      : unitScopedEmployeesForAvailability[0]?.id || unavEmpId;
+    if (!canManageUnavailability || !effectiveEmpId) return;
+    const emp = (db.employees || []).find((x) => x.id === effectiveEmpId);
+    const existingEv = editingUnavId
+      ? (db.unavailabilityEvents || []).find((x) => x.id === editingUnavId) || null
+      : null;
+
+    const validation = validateUnavailabilityMutation({
+      mode: editingUnavId ? "edit" : "create",
+      event: {
+        employeeId: effectiveEmpId,
+        eventType: unavType,
+        startDate: unavStart,
+        endDate: unavEnd,
+        accrualPeriod: unavType === "VACATION" ? unavAccrualPeriod.trim() || null : null,
+      },
+      existingEvent: existingEv,
+      employee: emp,
+      allEvents: db.unavailabilityEvents || [],
+      allocations: db.allocations || [],
+      monthlySchedules: db.monthlySchedules || [],
+      marketCalendarDays: db.marketCalendarDays || [],
+      dailyEntriesByMonth: db.dailyEntriesByMonth || {},
+      canManageContract,
+    });
+
+    setUnavFeedback({ errors: validation.errors, warnings: validation.warnings });
+    if (!validation.ok) {
+      onNotify?.(validation.errors[0]?.message || "Registro bloqueado pelas regras de negócio.", "err");
+      return;
+    }
+
+    const syncStatus = validation.requiresScheduleRevision ? "PENDING_SCHEDULE_REVISION" : "APPLIED";
+
+    try {
+      await onMutateDb({
+        permission: "MANAGE_UNAVAILABILITY",
+        module: "DISPONIBILIDADE_FERIAS",
+        action: editingUnavId ? "EDITAR_INDISPONIBILIDADE" : "REGISTRAR_INDISPONIBILIDADE",
+        entityType: "UNAVAILABILITY_EVENT",
+        entityId: editingUnavId || `${effectiveEmpId}_${unavStart}`,
+        unitId: emp?.homeUnitId || selectedUnitId,
+        summary: `${editingUnavId ? "Atualizado" : "Registrado"} evento ${UNAVAILABILITY_TYPE_LABELS[unavType] || unavType} para ${emp?.fullName} (${formatDateBR(unavStart)} até ${formatDateBR(unavEnd)})${syncStatus === "PENDING_SCHEDULE_REVISION" ? " [PENDENTE REVISÃO DA ESCALA PUBLICADA]" : ""}.`,
+        updater: (draft) => {
+          applyUnavailabilitySaveToDraft({
+            draft,
+            editingUnavId,
+            effectiveEmpId,
+            unavType,
+            unavStart,
+            unavEnd,
+            unavAccrualPeriod,
+            unavNotes,
+            syncStatus,
+            canManageContract,
+            activeReferenceDate,
+          });
+        },
+      });
+
+      setEditingUnavId(null);
+      setUnavNotes("");
+      setUnavAccrualPeriod("");
+    } catch (err) {
+      onNotify?.(err?.message || "Erro ao salvar afastamento.", "err");
+    }
+  };
+
+  const handleRemoveUnavailability = async (evId) => {
+    if (!canManageUnavailability) return;
+    const targetEv = (db.unavailabilityEvents || []).find((x) => x.id === evId);
+    const emp = (db.employees || []).find((x) => x.id === targetEv?.employeeId);
+
+    const validation = validateUnavailabilityMutation({
+      mode: "delete",
+      existingEvent: targetEv,
+      employee: emp,
+      allEvents: db.unavailabilityEvents || [],
+      allocations: db.allocations || [],
+      monthlySchedules: db.monthlySchedules || [],
+      canManageContract,
+    });
+    if (!validation.ok) {
+      onNotify?.(validation.errors[0]?.message || "Exclusão bloqueada pelas regras de negócio.", "err");
+      return;
+    }
+
+    try {
+      await onMutateDb({
+        permission: "MANAGE_UNAVAILABILITY",
+        module: "DISPONIBILIDADE_FERIAS",
+        action: "EXCLUIR_INDISPONIBILIDADE",
+        entityType: "UNAVAILABILITY_EVENT",
+        entityId: evId,
+        unitId: emp?.homeUnitId || selectedUnitId,
+        summary: `Excluído evento de indisponibilidade de ${emp?.fullName || "colaborador"} e recalculado status funcional.`,
+        updater: (draft) => {
+          applyUnavailabilityRemoveFromDraft({
+            draft,
+            evId,
+            targetEv,
+            canManageContract,
+            activeReferenceDate,
+          });
+        },
+      });
+    } catch (err) {
+      onNotify?.(err?.message || "Erro ao excluir afastamento.", "err");
+    }
+  };
 
   // Subview dedicada: Cadastro Progressivo
   if (subTab === "employees" && viewMode === "create") {
@@ -1083,9 +1113,12 @@ export default function EmployeesAndAvailabilityModule({
                         onChange={(e) => setUnavType(e.target.value)}
                       >
                         <option value="VACATION">Férias regulamentares</option>
+                        <option value="MEDICAL_CERTIFICATE">Atestado médico</option>
+                        <option value="SOCIAL_SECURITY_LEAVE">Afastamento previdenciário (INSS)</option>
                         <option value="MATERNITY_LEAVE">Licença-maternidade</option>
-                        <option value="MEDICAL_LEAVE">Afastamento previdenciário (INSS)</option>
-                        <option value="NOTICE_PERIOD">Aviso prévio / Desligamento programado</option>
+                        {canManageContract && (
+                          <option value="NOTICE_PERIOD">Aviso prévio / Desligamento programado</option>
+                        )}
                       </Select>
                     )}
                   </Field>
@@ -1114,13 +1147,26 @@ export default function EmployeesAndAvailabilityModule({
                     )}
                   </Field>
 
-                  <Field label="Observações">
+                  {unavType === "VACATION" && (
+                    <Field label="Período aquisitivo (opcional)">
+                      {(id) => (
+                        <TextInput
+                          id={id}
+                          value={unavAccrualPeriod}
+                          onChange={(e) => setUnavAccrualPeriod(e.target.value)}
+                          placeholder="Ex.: 2025/2026"
+                        />
+                      )}
+                    </Field>
+                  )}
+
+                  <Field label="Observações (sem dados clínicos sensíveis)">
                     {(id) => (
                       <TextInput
                         id={id}
                         value={unavNotes}
                         onChange={(e) => setUnavNotes(e.target.value)}
-                        placeholder="Ex.: Período aquisitivo 2025/2026"
+                        placeholder="Ex.: Referência administrativa / conferência DP"
                       />
                     )}
                   </Field>
@@ -1142,6 +1188,21 @@ export default function EmployeesAndAvailabilityModule({
                     )}
                   </div>
                 </form>
+
+                {unavFeedback.errors.length > 0 && (
+                  <div style={{ padding: "8px 12px", borderRadius: 8, background: "#fef2f2", border: "1px solid #fecaca", color: "#991b1b", fontSize: 13 }}>
+                    {unavFeedback.errors.map((err, i) => (
+                      <div key={i}>{err.message}</div>
+                    ))}
+                  </div>
+                )}
+                {unavFeedback.warnings.length > 0 && (
+                  <div style={{ padding: "8px 12px", borderRadius: 8, background: "#fffbeb", border: "1px solid #fde68a", color: "#92400e", fontSize: 13 }}>
+                    {unavFeedback.warnings.map((w, i) => (
+                      <div key={i}>{w.message}</div>
+                    ))}
+                  </div>
+                )}
               </div>
             </section>
           )}
@@ -1170,7 +1231,14 @@ export default function EmployeesAndAvailabilityModule({
                     return (
                       <tr key={ev.id}>
                         <td style={{ fontWeight: 700 }}>{emp?.fullName || "Colaborador"}</td>
-                        <td>{UNAVAILABILITY_TYPE_LABELS[ev.eventType] || ev.eventType}</td>
+                        <td>
+                          {UNAVAILABILITY_TYPE_LABELS[ev.eventType] || ev.eventType}
+                          {ev.scheduleSyncStatus === "PENDING_SCHEDULE_REVISION" && (
+                            <span style={{ marginLeft: 6 }}>
+                              <Badge tone="warning">Pendente revisão da escala</Badge>
+                            </span>
+                          )}
+                        </td>
                         <td>
                           {formatDateBR(ev.startDate)} até {formatDateBR(ev.endDate)}
                         </td>

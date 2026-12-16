@@ -90,12 +90,14 @@ export default function App() {
 
   // Estado operacional autorizado (carregado apenas após autenticação completa)
   const [db, setDb] = useState(null);
+  const dbRef = useRef(null);
   const [settings, setSettings] = useState({});
   const [dbLoading, setDbLoading] = useState(false);
   const [dbError, setDbError] = useState("");
   const partitionsRef = useRef(new Map());
   const revisionsRef = useRef(new Map());
   const saveQueueRef = useRef(Promise.resolve());
+  const queueEpochRef = useRef(0);
 
   // Navegação e contexto global único de unidade
   const [activeNavId, setActiveNavId] = useState("schedules");
@@ -179,6 +181,18 @@ export default function App() {
     };
   }, [supabaseClient]);
 
+  const refreshActiveProfile = useCallback(async () => {
+    if (!supabaseClient || typeof supabaseClient.rpc !== "function") return;
+    try {
+      const { data: freshProfile } = await supabaseClient.rpc("my_profile");
+      if (freshProfile && freshProfile.status === "ACTIVE") {
+        setAuthState((prev) => ({ ...prev, profile: freshProfile }));
+      }
+    } catch {
+      // Silencia erro secundário de atualização de perfil
+    }
+  }, [supabaseClient]);
+
   // Carrega partições autorizadas quando o portão liberar `authenticated`
   const reloadAuthorizedDatabase = useCallback(async () => {
     if (!supabaseClient) return;
@@ -189,6 +203,7 @@ export default function App() {
       partitionsRef.current = loaded.partitionsMap;
       revisionsRef.current = loaded.revisionsByKey;
       setSettings(loaded.settings || {});
+      dbRef.current = loaded.db;
       setDb(loaded.db);
     } catch (err) {
       setDbError(err?.message || "Não foi possível carregar os dados autorizados.");
@@ -206,6 +221,7 @@ export default function App() {
         partitionsRef.current = loaded.partitionsMap;
         revisionsRef.current = loaded.revisionsByKey;
         setSettings(loaded.settings || {});
+        dbRef.current = loaded.db;
         setDb(loaded.db);
         setDbError("");
       })
@@ -397,117 +413,139 @@ export default function App() {
       // Evita UnhandledPromiseRejection em chamadores síncronos que não usam `await`
       mutationPromise.catch(() => {});
 
-      setDb((prevDb) => {
-        if (!prevDb) {
-          rejectMutation(new Error("Base operacional não carregada."));
-          return prevDb;
-        }
-        const nextDb = structuredClone(prevDb);
-        updater(nextDb);
-        nextDb.schemaRevision = Number(nextDb.schemaRevision || 1) + 1;
+      const prevDb = dbRef.current;
+      if (!prevDb) {
+        const err = new Error("Base operacional não carregada.");
+        const p = Promise.reject(err);
+        p.catch(() => {});
+        return p;
+      }
 
-        if (
-          entityId &&
-          (String(action || "").includes("EXCLUIR") || String(action || "").includes("REMOVER"))
-        ) {
-          // INC-02: grava tombstones na partição de domínio correspondente (nunca em GLOBAL/structure para operações de unidade)
-          if (module === "ESTRUTURA_ORGANIZACIONAL") {
-            const tombstones = new Set(nextDb.deletedEntityIds || []);
-            tombstones.add(String(entityId));
-            nextDb.deletedEntityIds = Array.from(tombstones);
-          } else if (module === "MOTOR_DE_REGRAS") {
-            const ruleTombs = new Set(nextDb.deletedRuleEntityIds || []);
-            ruleTombs.add(String(entityId));
-            nextDb.deletedRuleEntityIds = Array.from(ruleTombs);
-          } else if (targetUnit) {
-            const kindMap = {
-              QUADRO_DE_VAGAS: "positions",
-              COLABORADORES: "employees",
-              DISPONIBILIDADE_FERIAS: "availability",
-              CALENDARIO_MERCADO: "calendar",
-            };
-            const partKind = kindMap[module];
-            if (partKind) {
-              const partKey = `${targetUnit}|${partKind}`;
-              if (!nextDb.deletedIdsByPartition) nextDb.deletedIdsByPartition = {};
-              const curTombs = new Set(nextDb.deletedIdsByPartition[partKey] || []);
-              curTombs.add(String(entityId));
-              nextDb.deletedIdsByPartition[partKey] = Array.from(curTombs);
-            }
+      const nextDb = structuredClone(prevDb);
+      updater(nextDb);
+      nextDb.schemaRevision = Number(nextDb.schemaRevision || 1) + 1;
+
+      if (
+        entityId &&
+        (String(action || "").includes("EXCLUIR") || String(action || "").includes("REMOVER"))
+      ) {
+        // INC-02: grava tombstones na partição de domínio correspondente (nunca em GLOBAL/structure para operações de unidade)
+        if (module === "ESTRUTURA_ORGANIZACIONAL") {
+          const tombstones = new Set(nextDb.deletedEntityIds || []);
+          tombstones.add(String(entityId));
+          nextDb.deletedEntityIds = Array.from(tombstones);
+        } else if (module === "MOTOR_DE_REGRAS") {
+          const ruleTombs = new Set(nextDb.deletedRuleEntityIds || []);
+          ruleTombs.add(String(entityId));
+          nextDb.deletedRuleEntityIds = Array.from(ruleTombs);
+        } else if (targetUnit) {
+          const kindMap = {
+            QUADRO_DE_VAGAS: "positions",
+            COLABORADORES: "employees",
+            DISPONIBILIDADE_FERIAS: "availability",
+            CALENDARIO_MERCADO: "calendar",
+          };
+          const partKind = kindMap[module];
+          if (partKind) {
+            const partKey = `${targetUnit}|${partKind}`;
+            if (!nextDb.deletedIdsByPartition) nextDb.deletedIdsByPartition = {};
+            const curTombs = new Set(nextDb.deletedIdsByPartition[partKey] || []);
+            curTombs.add(String(entityId));
+            nextDb.deletedIdsByPartition[partKey] = Array.from(curTombs);
           }
         }
+      }
 
-        setSyncStatus("saving");
-        saveQueueRef.current = saveQueueRef.current
-          .catch(() => {})
-          .then(() => {
-            const auditPayload = {
-              module,
-              action,
-              entityType,
-              entityId,
-              unitId: targetUnit || null,
-              summary,
-              beforeState,
-              afterState,
-            };
-            if (atomicMode === "admit") {
-              return ErpRepository.admitEmployeeAtomic({
-                client: supabaseClient,
-                personalData,
-                prevPartitionsMap: partitionsRef.current,
-                nextDb,
-                revisionsByKey: revisionsRef.current,
-                auditPayload,
-              });
-            }
-            if (atomicMode === "delete" && entityId) {
-              return ErpRepository.deleteEmployeeAtomic({
-                client: supabaseClient,
-                employeeId: String(entityId),
-                unitId: targetUnit || "",
-                prevPartitionsMap: partitionsRef.current,
-                nextDb,
-                revisionsByKey: revisionsRef.current,
-                auditPayload,
-              });
-            }
-            return ErpRepository.saveMutation({
+      dbRef.current = nextDb;
+      setDb(nextDb);
+      setSyncStatus("saving");
+
+      const enqueuedEpoch = queueEpochRef.current;
+      saveQueueRef.current = saveQueueRef.current
+        .catch(() => {})
+        .then(() => {
+          // REV-02: Se uma gravação anterior na fila falhou, aborta mutações dependentes obsoletas
+          if (queueEpochRef.current !== enqueuedEpoch) {
+            const abortErr = new Error("Operação cancelada automaticamente porque uma gravação anterior falhou. Recarregando estado atualizado.");
+            abortErr.code = "QUEUE_ABORTED_AFTER_ERROR";
+            throw abortErr;
+          }
+          const auditPayload = {
+            module,
+            action,
+            entityType,
+            entityId,
+            unitId: targetUnit || null,
+            summary,
+            beforeState,
+            afterState,
+          };
+          if (atomicMode === "admit") {
+            return ErpRepository.admitEmployeeAtomic({
               client: supabaseClient,
+              personalData,
               prevPartitionsMap: partitionsRef.current,
               nextDb,
               revisionsByKey: revisionsRef.current,
               auditPayload,
             });
-          })
-          .then((saved) => {
-            partitionsRef.current = saved.partitionsMap;
-            revisionsRef.current = saved.revisionsByKey;
-            setSyncStatus("saved");
-            setTimeout(() => setSyncStatus("idle"), 2000);
-            if (summary) showToast(summary, "ok");
-            resolveMutation(saved);
-          })
-          .catch((saveErr) => {
-            setSyncStatus("error");
-            // Reverte estado otimista em memória caso a gravação falhe
-            setDb((cur) => (cur && cur.schemaRevision === nextDb.schemaRevision ? prevDb : cur));
-            showToast(saveErr?.message || "Falha ao sincronizar com o servidor.", "err");
-            if (saveErr?.code === "UNAUTHENTICATED") {
-              setAuthState({ gate: "session_expired", profile: null, blockVariant: null });
-            } else if (
-              saveErr?.code === "REVISION_CONFLICT" ||
-              saveErr?.code === "SCHEDULE_LOCKED" ||
-              saveErr?.code === "FORBIDDEN" ||
-              saveErr?.code === "FORBIDDEN_UNIT"
-            ) {
-              reloadAuthorizedDatabase();
-            }
-            rejectMutation(saveErr);
+          }
+          if (atomicMode === "delete" && entityId) {
+            return ErpRepository.deleteEmployeeAtomic({
+              client: supabaseClient,
+              employeeId: String(entityId),
+              unitId: targetUnit || "",
+              prevPartitionsMap: partitionsRef.current,
+              nextDb,
+              revisionsByKey: revisionsRef.current,
+              auditPayload,
+            });
+          }
+          return ErpRepository.saveMutation({
+            client: supabaseClient,
+            prevPartitionsMap: partitionsRef.current,
+            nextDb,
+            revisionsByKey: revisionsRef.current,
+            auditPayload,
           });
-
-        return nextDb;
-      });
+        })
+        .then((saved) => {
+          partitionsRef.current = saved.partitionsMap;
+          revisionsRef.current = saved.revisionsByKey;
+          // REV-02: Reconcilia alterações produzidas pelo servidor (ex.: validatedEntriesHash, rebaixamento indireto)
+          if (saved.reconciledDb) {
+            dbRef.current = saved.reconciledDb;
+            setDb(saved.reconciledDb);
+          }
+          setSyncStatus("saved");
+          setTimeout(() => setSyncStatus("idle"), 2000);
+          if (summary) showToast(summary, "ok");
+          resolveMutation(saved);
+        })
+        .catch((saveErr) => {
+          if (saveErr?.code !== "QUEUE_ABORTED_AFTER_ERROR") {
+            queueEpochRef.current += 1;
+          }
+          setSyncStatus("error");
+          // Reverte estado otimista em memória caso a gravação falhe
+          if (dbRef.current && dbRef.current.schemaRevision === nextDb.schemaRevision) {
+            dbRef.current = prevDb;
+            setDb(prevDb);
+          }
+          showToast(saveErr?.message || "Falha ao sincronizar com o servidor.", "err");
+          if (saveErr?.code === "UNAUTHENTICATED") {
+            setAuthState({ gate: "session_expired", profile: null, blockVariant: null });
+          } else if (
+            saveErr?.code === "REVISION_CONFLICT" ||
+            saveErr?.code === "SCHEDULE_LOCKED" ||
+            saveErr?.code === "SCHEDULE_LOCKED_INDIRECT" ||
+            saveErr?.code === "FORBIDDEN" ||
+            saveErr?.code === "FORBIDDEN_UNIT"
+          ) {
+            reloadAuthorizedDatabase();
+          }
+          rejectMutation(saveErr);
+        });
 
       return mutationPromise;
     },
@@ -893,6 +931,8 @@ export default function App() {
               syncStatus={syncStatus}
               onMutateDb={handleMutateDb}
               onSwapRequestCreated={refreshServerNotifications}
+              onReloadDatabase={reloadAuthorizedDatabase}
+              onRefreshProfile={refreshActiveProfile}
               onNavigate={setActiveNavId}
               onNotify={showToast}
             />

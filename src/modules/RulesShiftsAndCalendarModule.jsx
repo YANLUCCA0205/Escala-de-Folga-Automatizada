@@ -3,6 +3,7 @@
 // =============================================================================
 
 import { useState, useMemo } from "react";
+import { validateCalendarMutation, validateRuleAssignmentMutation } from "../domain/businessRulesValidator.js";
 import {
   ABERTURA_MERCADO_META,
   DIAS_SEMANA_CURTO,
@@ -363,6 +364,16 @@ export default function RulesShiftsAndCalendarModule({
     e.preventDefault();
     if (!canManageCalendar || !calDate) return;
 
+    const calVal = validateCalendarMutation({
+      unitId: selectedUnitId,
+      calendarDate: calDate,
+      monthlySchedules: db.monthlySchedules || [],
+    });
+    if (!calVal.ok) {
+      onNotify?.(calVal.errors[0]?.message || "Alteração no calendário bloqueada.", "err");
+      return;
+    }
+
     const yearMonthAffected = calDate.slice(0, 7);
     const hasExistingSchedule = Boolean(db.dailyEntriesByMonth?.[yearMonthAffected]?.length);
 
@@ -406,6 +417,18 @@ export default function RulesShiftsAndCalendarModule({
 
   const handleRemoveCalendarDay = async (id) => {
     if (!canManageCalendar || !id) return;
+    const targetDay = (db.marketCalendarDays || []).find((c) => c.id === id);
+    if (targetDay?.calendarDate) {
+      const calVal = validateCalendarMutation({
+        unitId: targetDay.unitId || selectedUnitId,
+        calendarDate: targetDay.calendarDate,
+        monthlySchedules: db.monthlySchedules || [],
+      });
+      if (!calVal.ok) {
+        onNotify?.(calVal.errors[0]?.message || "Remoção no calendário bloqueada.", "err");
+        return;
+      }
+    }
     try {
       await onMutateDb({
         permission: "MANAGE_MARKET_CALENDAR",
@@ -575,6 +598,20 @@ export default function RulesShiftsAndCalendarModule({
     const emp = db.employees.find((x) => x.id === ovEmpId);
     const rule = db.scheduleRules.find((r) => r.id === ovRuleId);
     const assignUnitId = emp?.homeUnitId || selectedUnitId;
+
+    const raVal = validateRuleAssignmentMutation({
+      employee: emp,
+      unitId: assignUnitId,
+      effectiveFrom: ovFromDate,
+      effectiveTo: ovToDate || null,
+      existingAssignments: db.ruleAssignments || [],
+      allocations: db.allocations || [],
+      monthlySchedules: db.monthlySchedules || [],
+    });
+    if (!raVal.ok) {
+      onNotify?.(raVal.errors[0]?.message || "Vigência de regra bloqueada.", "err");
+      return;
+    }
 
     const newAssign = {
       id: `RA_${ovEmpId}_${Date.now()}`,

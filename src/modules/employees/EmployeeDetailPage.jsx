@@ -48,6 +48,7 @@ import {
   DIAS_SEMANA_CURTO,
   normalizeScheduleRule,
 } from "../../domain/scheduleEngine.js";
+import { validateContractDateChange } from "../../domain/businessRulesValidator.js";
 
 const DOW_LABELS = [
   ["1", "Segunda-feira"],
@@ -516,6 +517,18 @@ export default function EmployeeDetailPage({
       if (onNotify) onNotify("Seu perfil não possui permissão para criar novos postos.", "err");
       return;
     }
+    const movVal = validateContractDateChange({
+      employee,
+      targetDate: movStartDate,
+      allocations: db.allocations || [],
+      monthlySchedules: db.monthlySchedules || [],
+      kind: "TRANSFER",
+      targetUnitId: effectiveMovUnitId || mainUnitId,
+    });
+    if (!movVal.ok) {
+      if (onNotify) onNotify(movVal.errors[0]?.message || "Movimentação bloqueada.", "err");
+      return;
+    }
     const prevEndDate = addDaysISO(movStartDate, -1);
     try {
       await onMutateDb({
@@ -675,6 +688,19 @@ export default function EmployeeDetailPage({
 
   const handleConfirmTermination = async () => {
     if (!termDate) return;
+    const termVal = validateContractDateChange({
+      employee,
+      targetDate: termDate,
+      noticeEndDate: noticeEndDate || null,
+      allocations: db.allocations || [],
+      monthlySchedules: db.monthlySchedules || [],
+      kind: "TERMINATION",
+    });
+    if (!termVal.ok) {
+      if (onNotify) onNotify(termVal.errors[0]?.message || "Desligamento bloqueado.", "err");
+      return;
+    }
+    const todayISO = new Date().toISOString().slice(0, 10);
     await onMutateDb({
       permission: "MANAGE_EMPLOYEES_CONTRACT",
       module: "COLABORADORES",
@@ -702,9 +728,11 @@ export default function EmployeeDetailPage({
         (draft.allocations || []).forEach((a) => {
           if (a.employeeId === employee.id && (!a.endDate || a.endDate > termDate)) {
             a.endDate = termDate;
-            const pos = (draft.workPositions || []).find((p) => p.id === a.workPositionId);
-            if (pos && pos.status === "FILLED") {
-              pos.status = "OPEN_AUTHORIZED";
+            if (termDate <= todayISO) {
+              const pos = (draft.workPositions || []).find((p) => p.id === a.workPositionId);
+              if (pos && pos.status === "FILLED") {
+                pos.status = "OPEN_AUTHORIZED";
+              }
             }
           }
         });
@@ -883,6 +911,23 @@ export default function EmployeeDetailPage({
   };
 
   const handleConfirmDeleteEmployee = async () => {
+    const publishedHit = (db.monthlySchedules || []).find(
+      (ms) =>
+        ms.status === "PUBLISHED" &&
+        (db.dailyEntriesByMonth?.[ms.yearMonth] || []).some(
+          (e) => e.employeeId === employee.id && (!e.unitId || e.unitId === ms.unitId)
+        )
+    );
+    if (publishedHit) {
+      if (onNotify) {
+        onNotify(
+          `Não é permitido excluir fisicamente ${employee.fullName}: há histórico em escala PUBLICADA (${publishedHit.unitId}/${publishedHit.yearMonth}). Utilize o fluxo de Desligamento.`,
+          "err"
+        );
+      }
+      setEmpDeleteOpen(false);
+      return;
+    }
     try {
       await onMutateDb({
         permission: "DELETE_EMPLOYEES",

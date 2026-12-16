@@ -810,6 +810,16 @@ export default function OrganizationAndPositionsModule({
   // Excluir Unidade (Loja)
   const handleDeleteUnit = async (unit) => {
     if (!canManageStructure || !unit || (db.units || []).length <= 1) return;
+    const hasPublishedUnit = (db.monthlySchedules || []).some(
+      (ms) => ms.unitId === unit.id && ms.status === "PUBLISHED"
+    );
+    if (hasPublishedUnit) {
+      onNotify?.(
+        `Não é permitido excluir a unidade "${unit.name}": existem escalas PUBLICADAS vinculadas a ela.`,
+        "err"
+      );
+      return;
+    }
     const nextActiveUnit = (db.units || []).find((u) => u.id !== unit.id);
 
     try {
@@ -916,6 +926,20 @@ export default function OrganizationAndPositionsModule({
   // Excluir Posto de Trabalho / Vaga
   const handleDeletePosition = async (pos) => {
     if (!canManagePositions || !pos) return;
+    const pubHit = (db.monthlySchedules || []).find(
+      (ms) =>
+        ms.status === "PUBLISHED" &&
+        (db.dailyEntriesByMonth?.[ms.yearMonth] || []).some(
+          (e) => e.workPositionId === pos.id
+        )
+    );
+    if (pubHit) {
+      onNotify?.(
+        `Não é permitido excluir fisicamente o posto [${pos.code}]: há histórico em escala PUBLICADA (${pubHit.unitId}/${pubHit.yearMonth}). Desative o posto em vez de excluir.`,
+        "err"
+      );
+      return;
+    }
     try {
       await onMutateDb({
         permission: "CREATE_POSITIONS",

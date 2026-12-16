@@ -5,7 +5,7 @@
 // Construir Escala Manual, Limpar Mês, Validação em 10 Níveis e Governança Publicada
 // =============================================================================
 
-import { Fragment, useState, useMemo, useCallback } from "react";
+import { Fragment, useState, useMemo, useCallback, useEffect } from "react";
 import {
   listDatesInYearMonth,
   getPreviousYearMonth,
@@ -42,6 +42,10 @@ import {
 import { buildSchedulePrintDocument } from "../domain/schedulePrintDocument.js";
 import { downloadSchedulePdf } from "../domain/schedulePdfExporter.js";
 import { ErpRepository, hasPermission } from "../services/erpRepository.js";
+import {
+  computeUnitMonthGeneration,
+  applyUnitLifecycleUpdate,
+} from "../domain/scheduleOperations.js";
 import SchedulePrintPreviewModal, {
   ScheduleDefaultPrintPortal,
 } from "./schedule/SchedulePrintPreviewModal.jsx";
@@ -75,6 +79,8 @@ export default function ScheduleGridModule({
   syncStatus = "idle",
   onMutateDb,
   onSwapRequestCreated = null,
+  onReloadDatabase = null,
+  onRefreshProfile = null,
   onNavigate,
   onNotify = null,
 }) {
@@ -102,10 +108,143 @@ export default function ScheduleGridModule({
     isMasterUnrestricted ||
     hasPermission(effectivePerms, "VALIDATE_SCHEDULE") ||
     hasPermission(effectivePerms, "VALIDATE_PUBLISH_SCHEDULE");
-  const canPublishReopen =
+  const canPublish =
     isMasterUnrestricted ||
+    hasPermission(effectivePerms, "PUBLISH_SCHEDULE") ||
     hasPermission(effectivePerms, "PUBLISH_REOPEN_SCHEDULE") ||
     hasPermission(effectivePerms, "VALIDATE_PUBLISH_SCHEDULE");
+  const canReopen =
+    isMasterUnrestricted ||
+    hasPermission(effectivePerms, "REOPEN_SCHEDULE") ||
+    hasPermission(effectivePerms, "PUBLISH_REOPEN_SCHEDULE") ||
+    hasPermission(effectivePerms, "VALIDATE_PUBLISH_SCHEDULE") ||
+    Boolean(currentUser?.reopenDelegationActive && currentUserRole === "HR");
+  const canManageGovernance =
+    isMasterUnrestricted || currentUserRole === "HR_DIRECTOR" || currentUserRole === "MASTER";
+  const canRequestReopen =
+    !canReopen && (currentUserRole === "HR" || hasPermission(effectivePerms, "EDIT_SCHEDULE"));
+
+  // REV-01 & REV-06: Estados de solicitações de reabertura, delegação e alertas de revisão emergencial
+  const [reopenRequestModalOpen, setReopenRequestModalOpen] = useState(false);
+  const [reopenRequestReason, setReopenRequestReason] = useState("");
+  const [reopenRequestSubmitting, setReopenRequestSubmitting] = useState(false);
+  const [governanceModalOpen, setGovernanceModalOpen] = useState(false);
+  const [reopenRequestsList, setReopenRequestsList] = useState([]);
+  const [hrReopenDelegated, setHrReopenDelegated] = useState(false);
+  const [revisionAlerts, setRevisionAlerts] = useState([]);
+
+  const refreshGovernanceState = useCallback(async () => {
+    if (!supabaseClient || !selectedUnitId) return;
+    try {
+      const [reqs, alerts] = await Promise.all([
+        canManageGovernance || currentUserRole === "HR"
+          ? ErpRepository.listReopenRequests(supabaseClient, { unitId: selectedUnitId })
+          : Promise.resolve([]),
+        ErpRepository.listRevisionAlerts(supabaseClient, {
+          unitId: selectedUnitId,
+          yearMonth: selectedYearMonth,
+          status: "PENDING",
+        }),
+      ]);
+      setReopenRequestsList(reqs || []);
+      setRevisionAlerts(alerts || []);
+    } catch {
+      // Silencia erro de telemetria secundária
+    }
+  }, [supabaseClient, selectedUnitId, selectedYearMonth, canManageGovernance, currentUserRole]);
+
+  useEffect(() => {
+    Promise.resolve().then(() => {
+      refreshGovernanceState();
+    });
+  }, [refreshGovernanceState]);
+
+  const handleCreateReopenRequest = async () => {
+    if (!supabaseClient) return;
+    const reason = String(reopenRequestReason || "").trim();
+    if (reason.length < 10) {
+      onNotify?.("Informe o motivo da solicitação com pelo menos 10 caracteres.", "err");
+      return;
+    }
+    setReopenRequestSubmitting(true);
+    try {
+      await ErpRepository.createReopenRequest(supabaseClient, {
+        unitId: selectedUnitId,
+        yearMonth: selectedYearMonth,
+        reason,
+      });
+      onNotify?.("Solicitação formal de reabertura enviada à Diretoria de RH.", "ok");
+      setReopenRequestModalOpen(false);
+      setReopenRequestReason("");
+      await refreshGovernanceState();
+      onSwapRequestCreated?.();
+    } catch (err) {
+      onNotify?.(err?.message || "Falha ao solicitar reabertura.", "err");
+    } finally {
+      setReopenRequestSubmitting(false);
+    }
+  };
+
+  const handleReviewReopenRequest = async (requestId, approve) => {
+    if (!supabaseClient) return;
+    try {
+      await ErpRepository.reviewReopenRequest(supabaseClient, {
+        requestId,
+        approve,
+        decisionNotes: approve ? "Aprovado pela Diretoria de RH" : "Recusado pela Diretoria de RH",
+      });
+      onNotify?.(
+        approve
+          ? "Reabertura aprovada. Versão oficial anterior preservada."
+          : "Solicitação de reabertura recusada.",
+        "ok"
+      );
+      await refreshGovernanceState();
+      await onReloadDatabase?.();
+      onSwapRequestCreated?.();
+    } catch (err) {
+      onNotify?.(err?.message || "Falha ao processar solicitação de reabertura.", "err");
+    }
+  };
+
+  const handleToggleHrReopenDelegation = async (nextEnabled) => {
+    if (!supabaseClient) return;
+    try {
+      await ErpRepository.setHrReopenDelegation(supabaseClient, {
+        enabled: nextEnabled,
+        targetUserId: null,
+        reason: nextEnabled
+          ? "Delegação controlada habilitada pela Diretoria de RH"
+          : "Delegação revogada pela Diretoria de RH",
+      });
+      setHrReopenDelegated(nextEnabled);
+      onNotify?.(
+        nextEnabled
+          ? "Delegação de reabertura habilitada para o perfil RH."
+          : "Delegação de reabertura revogada para o perfil RH.",
+        "ok"
+      );
+      await onRefreshProfile?.();
+    } catch (err) {
+      onNotify?.(err?.message || "Falha ao atualizar delegação de reabertura.", "err");
+    }
+  };
+
+  const handleResolveRevisionAlert = async (alertId, status = "INCORPORATED") => {
+    if (!supabaseClient) return;
+    try {
+      await ErpRepository.resolveRevisionAlert(supabaseClient, {
+        alertId,
+        status,
+        notes: status === "INCORPORATED" ? "Incorporado na escala após reabertura autorizada" : "Dispensado pelo RH",
+      });
+      onNotify?.("Pendência de afastamento emergencial encerrada e auditada.", "ok");
+      await refreshGovernanceState();
+      await onReloadDatabase?.();
+    } catch (err) {
+      onNotify?.(err?.message || "Não foi possível encerrar a pendência.", "err");
+    }
+  };
   const canExport =
     isMasterUnrestricted || hasPermission(effectivePerms, "EXPORT_SCHEDULE");
   const isSelfEmployeeView =
@@ -393,23 +532,37 @@ export default function ScheduleGridModule({
   const collapseAllSectors = () =>
     setCollapsedSectorIds(new Set((db.sectors || []).map((s) => s.id)));
 
-  // Empilha snapshot para Desfazer / Refazer na sessão
+  // Empilha snapshot isolado por unidade para Desfazer / Refazer na sessão
   const pushUndoSnapshot = useCallback(
     (label) => {
-      const snapshot = structuredClone(db.dailyEntriesByMonth[selectedYearMonth] || []);
-      setUndoStack((prev) => [...prev.slice(-24), { label, yearMonth: selectedYearMonth, entries: snapshot }]);
+      const empHomeById = new Map((db.employees || []).map((e) => [e.id, e.homeUnitId]));
+      const snapshot = structuredClone(
+        (db.dailyEntriesByMonth[selectedYearMonth] || []).filter(
+          (e) => (e.unitId || empHomeById.get(e.employeeId) || selectedUnitId) === selectedUnitId
+        )
+      );
+      setUndoStack((prev) => [
+        ...prev.slice(-24),
+        { label, unitId: selectedUnitId, yearMonth: selectedYearMonth, entries: snapshot },
+      ]);
       setRedoStack([]);
     },
-    [db.dailyEntriesByMonth, selectedYearMonth]
+    [db.dailyEntriesByMonth, db.employees, selectedUnitId, selectedYearMonth]
   );
 
   const handleUndo = () => {
     if (!canEditSchedule || isLockedPublished || undoStack.length === 0) return;
     const last = undoStack[undoStack.length - 1];
-    const currentSnapshot = structuredClone(db.dailyEntriesByMonth[last.yearMonth] || []);
+    if (last.unitId && last.unitId !== selectedUnitId) return;
+    const empHomeById = new Map((db.employees || []).map((e) => [e.id, e.homeUnitId]));
+    const currentSnapshot = structuredClone(
+      (db.dailyEntriesByMonth[last.yearMonth] || []).filter(
+        (e) => (e.unitId || empHomeById.get(e.employeeId) || selectedUnitId) === selectedUnitId
+      )
+    );
     setRedoStack((prev) => [
       ...prev,
-      { label: last.label, yearMonth: last.yearMonth, entries: currentSnapshot },
+      { label: last.label, unitId: selectedUnitId, yearMonth: last.yearMonth, entries: currentSnapshot },
     ]);
     setUndoStack((prev) => prev.slice(0, -1));
 
@@ -423,7 +576,11 @@ export default function ScheduleGridModule({
       yearMonth: last.yearMonth,
       summary: `Desfeita ação na escala (${last.label}) em ${last.yearMonth}.`,
       updater: (draft) => {
-        draft.dailyEntriesByMonth[last.yearMonth] = last.entries;
+        const homeMap = new Map((draft.employees || []).map((e) => [e.id, e.homeUnitId]));
+        const otherUnits = (draft.dailyEntriesByMonth[last.yearMonth] || []).filter(
+          (e) => (e.unitId || homeMap.get(e.employeeId) || selectedUnitId) !== selectedUnitId
+        );
+        draft.dailyEntriesByMonth[last.yearMonth] = [...otherUnits, ...last.entries];
       },
     });
   };
@@ -431,10 +588,16 @@ export default function ScheduleGridModule({
   const handleRedo = () => {
     if (!canEditSchedule || isLockedPublished || redoStack.length === 0) return;
     const next = redoStack[redoStack.length - 1];
-    const currentSnapshot = structuredClone(db.dailyEntriesByMonth[next.yearMonth] || []);
+    if (next.unitId && next.unitId !== selectedUnitId) return;
+    const empHomeById = new Map((db.employees || []).map((e) => [e.id, e.homeUnitId]));
+    const currentSnapshot = structuredClone(
+      (db.dailyEntriesByMonth[next.yearMonth] || []).filter(
+        (e) => (e.unitId || empHomeById.get(e.employeeId) || selectedUnitId) === selectedUnitId
+      )
+    );
     setUndoStack((prev) => [
       ...prev,
-      { label: next.label, yearMonth: next.yearMonth, entries: currentSnapshot },
+      { label: next.label, unitId: selectedUnitId, yearMonth: next.yearMonth, entries: currentSnapshot },
     ]);
     setRedoStack((prev) => prev.slice(0, -1));
 
@@ -448,127 +611,35 @@ export default function ScheduleGridModule({
       yearMonth: next.yearMonth,
       summary: `Refeita ação na escala (${next.label}) em ${next.yearMonth}.`,
       updater: (draft) => {
-        draft.dailyEntriesByMonth[next.yearMonth] = next.entries;
+        const homeMap = new Map((draft.employees || []).map((e) => [e.id, e.homeUnitId]));
+        const otherUnits = (draft.dailyEntriesByMonth[next.yearMonth] || []).filter(
+          (e) => (e.unitId || homeMap.get(e.employeeId) || selectedUnitId) !== selectedUnitId
+        );
+        draft.dailyEntriesByMonth[next.yearMonth] = [...otherUnits, ...next.entries];
       },
     });
   };
 
-  // Gera ou Recalcula a escala do mês selecionado com Continuidade Histórica do mês anterior
+  // Gera ou Recalcula a escala do mês selecionado com Continuidade Histórica do mês anterior (isolado na unidade ativa)
   const handleGenerateMonthSchedule = (preserveManual = true) => {
     if ((!canEditSchedule && !canRecalculate) || isLockedPublished) return;
     pushUndoSnapshot("Gerar Escala com Continuidade");
 
     const initialPreserve = Boolean(preserveManual);
 
-    // Simula a geração para medir quantas células mudam e exibir resumo operacional preciso
-    const computeGenerationForDraft = (draft, shouldPreserve) => {
-      const prevAll = draft.dailyEntriesByMonth[prevYearMonth] || [];
-      const existingCur = draft.dailyEntriesByMonth[selectedYearMonth] || [];
-      const otherUnitsEntries = existingCur.filter(
-        (e) => e.unitId && e.unitId !== selectedUnitId
-      );
-      const unitGeneratedEntries = [];
-      const nextCycleStates = (draft.cycleStates || []).filter(
-        (cs) => !(cs.yearMonth === selectedYearMonth)
-      );
-
-      const draftRanks = computeEmployeeRotationRanks({
-        employees: draft.employees,
-        allocations: draft.allocations,
-        workPositions: draft.workPositions,
-        ruleAssignments: draft.ruleAssignments || [],
+    // Simula a geração estritamente para `selectedUnitId` via operação pura compartilhada (REV-09)
+    const computeGenerationForDraft = (draft, shouldPreserve) =>
+      computeUnitMonthGeneration({
+        draft,
+        selectedUnitId,
+        selectedYearMonth,
+        prevYearMonth,
+        monthDates,
         rulesById,
-        unitId: selectedUnitId,
-        yearMonth: selectedYearMonth,
-      });
-
-      draft.employees.forEach((emp, empIdx) => {
-        const empPrev = prevAll.filter((e) => e.employeeId === emp.id);
-        const empCurManualMap = {};
-        if (shouldPreserve) {
-          existingCur
-            .filter(
-              (e) =>
-                e.employeeId === emp.id &&
-                e.origin === "MANUAL_OVERRIDE" &&
-                e.status !== "EMPTY"
-            )
-            .forEach((e) => {
-              empCurManualMap[e.workDate] = e;
-            });
-        }
-
-        const prevCycle = (draft.cycleStates || []).find(
-          (cs) => cs.employeeId === emp.id && cs.yearMonth === prevYearMonth
-        );
-
-        const res = generateEmployeeScheduleForMonth({
-          employee: emp,
-          yearMonth: selectedYearMonth,
-          allocations: draft.allocations,
-          ruleAssignments: draft.ruleAssignments || [],
-          rulesById,
-          unavailabilityEvents: draft.unavailabilityEvents,
-          marketCalendarByDate,
-          previousMonthEntries: empPrev,
-          previousCycleState: prevCycle || null,
-          employeeRotationRank: draftRanks[emp.id] ?? empIdx,
-          existingManualEntriesByDate: empCurManualMap,
-          preserveManualOverrides: shouldPreserve,
-        });
-
-        unitGeneratedEntries.push(
-          ...res.entries.filter((e) => !e.unitId || e.unitId === selectedUnitId)
-        );
-        nextCycleStates.push({
-          ...res.endCycleState,
-          yearMonth: selectedYearMonth,
-        });
-      });
-
-      const balancedAll = balanceSectorSundayLunchSlots({
-        entries: [...otherUnitsEntries, ...unitGeneratedEntries],
-        allocations: draft.allocations,
         shiftsById,
-        preserveManual: shouldPreserve,
+        marketCalendarByDate,
+        shouldPreserve,
       });
-
-      const prevByEmpDate = new Map(
-        existingCur
-          .filter((e) => !e.unitId || e.unitId === selectedUnitId)
-          .map((e) => [`${e.employeeId}_${e.workDate}`, e])
-      );
-
-      let changedCellsCount = 0;
-      let restCount = 0;
-      let sundayIntervalCount = 0;
-      const processedEmployees = new Set();
-
-      for (const entry of balancedAll) {
-        if (entry.unitId && entry.unitId !== selectedUnitId) continue;
-        processedEmployees.add(entry.employeeId);
-        if (entry.status === "F" || entry.status === "A") restCount += 1;
-        if (entry.lunchSlot) sundayIntervalCount += 1;
-        const old = prevByEmpDate.get(`${entry.employeeId}_${entry.workDate}`);
-        if (
-          !old ||
-          old.status !== entry.status ||
-          (old.lunchSlot || null) !== (entry.lunchSlot || null)
-        ) {
-          changedCellsCount += 1;
-        }
-      }
-
-      return {
-        balancedAll,
-        nextCycleStates,
-        changedCellsCount,
-        restCount,
-        sundayIntervalCount,
-        employeesCount: processedEmployees.size,
-        effectivePreserve: shouldPreserve,
-      };
-    };
 
     const previewResult = computeGenerationForDraft(db, initialPreserve);
 
@@ -656,6 +727,7 @@ export default function ScheduleGridModule({
           ruleAssignments: db.ruleAssignments || [],
           rulesById,
           marketCalendarByDate,
+          unavailabilityEvents: db.unavailabilityEvents || [],
         });
         if (!editValidation.allowed) {
           notifyBlocked(editValidation.message);
@@ -752,7 +824,12 @@ export default function ScheduleGridModule({
             draft.dailyEntriesByMonth[selectedYearMonth] = [];
           }
           const list = draft.dailyEntriesByMonth[selectedYearMonth];
-          const idx = list.findIndex((e) => e.employeeId === emp.id && e.workDate === isoDate);
+          const idx = list.findIndex(
+            (e) =>
+              e.employeeId === emp.id &&
+              e.workDate === isoDate &&
+              (!e.unitId || e.unitId === selectedUnitId)
+          );
           const updatedEntry = {
             employeeId: emp.id,
             workPositionId: pos.id,
@@ -815,6 +892,7 @@ export default function ScheduleGridModule({
       marketCalendarByDate,
       db.allocations,
       db.ruleAssignments,
+      db.unavailabilityEvents,
       notifyBlocked,
       onMutateDb,
       selectedUnitId,
@@ -1044,9 +1122,10 @@ export default function ScheduleGridModule({
       summary: `Limpos ${affectedCount} lançamentos operacionais de ${selectedYearMonth} (${selectedUnitId}), preservando férias, afastamentos, admissões e feriados fechados.`,
       updater: (draft) => {
         const list = draft.dailyEntriesByMonth[selectedYearMonth] || [];
+        const homeMap = new Map((draft.employees || []).map((e) => [e.id, e.homeUnitId]));
         draft.dailyEntriesByMonth[selectedYearMonth] = list.map((e) => {
-          if (e.unitId && e.unitId !== selectedUnitId) return e;
-          if (["V", "LM", "INSS", "ADM", "DEM", "FECHADO"].includes(e.status)) return e;
+          if ((e.unitId || homeMap.get(e.employeeId) || selectedUnitId) !== selectedUnitId) return e;
+          if (["V", "LM", "INSS", "AT", "ADM", "DEM", "FECHADO"].includes(e.status)) return e;
           return {
             ...e,
             status: "EMPTY",
@@ -1066,6 +1145,15 @@ export default function ScheduleGridModule({
   // Propagar recálculo para o mês seguinte impactado preservando edições manuais (Seção 14)
   const handleApplyImpactRecalculation = () => {
     if (!impactReport) return;
+    const nextHeaderCur = (db.monthlySchedules || []).find(
+      (ms) => ms.unitId === selectedUnitId && ms.yearMonth === impactReport.nextYearMonth
+    );
+    if (isScheduleLockedForEditing(nextHeaderCur)) {
+      notifyBlocked(
+        `A competência ${impactReport.nextYearMonth} (${selectedUnitId}) já está PUBLICADA. Solicite ou execute a reabertura formal antes de propagar o recálculo.`
+      );
+      return;
+    }
     const emp = db.employees.find((e) => e.id === impactReport.employeeId);
     if (!emp) return;
 
@@ -1118,9 +1206,14 @@ export default function ScheduleGridModule({
           existingManualEntriesByDate: manualNextMap,
         });
 
+        const unitNextEntries = res.entries.filter(
+          (e) => (e.unitId || emp.homeUnitId) === selectedUnitId
+        );
         draft.dailyEntriesByMonth[impactReport.nextYearMonth] = [
-          ...nextList.filter((e) => e.employeeId !== emp.id),
-          ...res.entries,
+          ...nextList.filter(
+            (e) => !(e.employeeId === emp.id && (!e.unitId || e.unitId === selectedUnitId))
+          ),
+          ...unitNextEntries,
         ];
       },
     });
@@ -1133,11 +1226,11 @@ export default function ScheduleGridModule({
   };
 
   const handleConfirmLifecycleChange = (newStatus) => {
-    if (newStatus === "PUBLISHED" && !canPublishReopen) {
+    if (newStatus === "PUBLISHED" && !canPublish) {
       notifyBlocked("A publicação oficial de escalas é exclusiva da Diretoria de RH.");
       return;
     }
-    if (newStatus === "VALIDATED" && !canValidate && !canPublishReopen) {
+    if (newStatus === "VALIDATED" && !canValidate && !canPublish) {
       notifyBlocked("Seu perfil não possui permissão para validar escalas.");
       return;
     }
@@ -1147,7 +1240,7 @@ export default function ScheduleGridModule({
     }
 
     onMutateDb({
-      permission: newStatus === "PUBLISHED" ? "PUBLISH_REOPEN_SCHEDULE" : "VALIDATE_SCHEDULE",
+      permission: newStatus === "PUBLISHED" ? "PUBLISH_SCHEDULE" : "VALIDATE_SCHEDULE",
       module: "ESCALA_MENSAL",
       action: newStatus === "PUBLISHED" ? "PUBLICAR_ESCALA" : "VALIDAR_ESCALA",
       entityType: "MONTHLY_SCHEDULE",
@@ -1156,36 +1249,12 @@ export default function ScheduleGridModule({
       yearMonth: selectedYearMonth,
       summary: `Escala mensal ${selectedYearMonth} (${selectedUnitId}) ${newStatus === "PUBLISHED" ? "PUBLICADA oficialmente" : "VALIDADA no checklist de 10 níveis"} (Versão #${currentMonthlySchedule.versionNumber || 1}).`,
       updater: (draft) => {
-        let ms = draft.monthlySchedules.find(
-          (x) => x.unitId === selectedUnitId && x.yearMonth === selectedYearMonth
-        );
-        if (!ms) {
-          ms = {
-            id: `MS_${selectedUnitId}_${selectedYearMonth}`,
-            unitId: selectedUnitId,
-            yearMonth: selectedYearMonth,
-            status: newStatus,
-            versionNumber: 1,
-            versionHistory: [],
-          };
-          draft.monthlySchedules.push(ms);
-        } else {
-          ms.status = newStatus;
-          ms.impactWarning = null;
-        }
-        if (newStatus === "VALIDATED") ms.validatedAt = new Date().toISOString();
-        if (newStatus === "PUBLISHED") ms.publishedAt = new Date().toISOString();
-
-        // Persiste o snapshot de cycleStates consolidado ao fim do mês
-        draft.cycleStates = (draft.cycleStates || []).filter(
-          (cs) => cs.yearMonth !== selectedYearMonth
-        );
-        draft.cycleStates.push(...validationChecklist.computedCycleStates);
-
-        (draft.dailyEntriesByMonth[selectedYearMonth] || []).forEach((e) => {
-          if (e.unitId === selectedUnitId && e.origin === "AUTO_GENERATED") {
-            e.origin = newStatus;
-          }
+        applyUnitLifecycleUpdate({
+          draft,
+          selectedUnitId,
+          selectedYearMonth,
+          newStatus,
+          validationChecklist,
         });
       },
     });
@@ -1194,8 +1263,8 @@ export default function ScheduleGridModule({
 
   // Reabrir Escala Publicada com Justificativa Obrigatória e Nova Versão (Seção 15)
   const handleConfirmReopenPublished = () => {
-    if (!canPublishReopen) {
-      notifyBlocked("A reabertura de escalas publicadas é exclusiva da Diretoria de RH.");
+    if (!canReopen) {
+      notifyBlocked("A reabertura direta de escalas publicadas exige permissão REOPEN_SCHEDULE ou delegação ativa da Diretoria de RH.");
       return;
     }
     try {
@@ -1207,7 +1276,7 @@ export default function ScheduleGridModule({
       });
 
       onMutateDb({
-        permission: "PUBLISH_REOPEN_SCHEDULE",
+        permission: "REOPEN_SCHEDULE",
         module: "ESCALA_MENSAL",
         action: "REABRIR_ESCALA_PUBLICADA",
         entityType: "MONTHLY_SCHEDULE",
@@ -1294,7 +1363,13 @@ export default function ScheduleGridModule({
       summary: `Troca de folga realizada: ${targetEmp.fullName} cedeu folga do dia ${targetRestDate.slice(8, 10)} para ${candidateEmp.fullName} em troca do dia ${candidateRestDate.slice(8, 10)}.`,
       updater: (draft) => {
         const list = draft.dailyEntriesByMonth[selectedYearMonth] || [];
-        const findEntry = (eId, dt) => list.find((x) => x.employeeId === eId && x.workDate === dt);
+        const findEntry = (eId, dt) =>
+          list.find(
+            (x) =>
+              x.employeeId === eId &&
+              x.workDate === dt &&
+              (!x.unitId || x.unitId === selectedUnitId)
+          );
 
         const aRest = findEntry(targetEmp.id, targetRestDate);
         const aWork = findEntry(targetEmp.id, candidateRestDate);
@@ -1535,12 +1610,20 @@ export default function ScheduleGridModule({
       summary: `Redistribuídas faixas de almoço (1..4) por setor e turno em ${selectedYearMonth} (${selectedUnitId}).`,
       updater: (draft) => {
         const cur = draft.dailyEntriesByMonth[selectedYearMonth] || [];
-        draft.dailyEntriesByMonth[selectedYearMonth] = balanceSectorSundayLunchSlots({
-          entries: cur,
+        const homeMap = new Map((draft.employees || []).map((e) => [e.id, e.homeUnitId]));
+        const otherUnits = cur.filter(
+          (e) => (e.unitId || homeMap.get(e.employeeId) || selectedUnitId) !== selectedUnitId
+        );
+        const unitEntries = cur.filter(
+          (e) => (e.unitId || homeMap.get(e.employeeId) || selectedUnitId) === selectedUnitId
+        );
+        const balancedUnit = balanceSectorSundayLunchSlots({
+          entries: unitEntries,
           allocations: draft.allocations,
           shiftsById,
           preserveManual: true,
         });
+        draft.dailyEntriesByMonth[selectedYearMonth] = [...otherUnits, ...balancedUnit];
       },
     });
   };
@@ -1965,8 +2048,24 @@ export default function ScheduleGridModule({
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {(canManageGovernance || currentUserRole === "HR") && supabaseClient && (
+            <Button
+              variant="secondary"
+              size="sm"
+              icon="shield"
+              onClick={() => {
+                refreshGovernanceState();
+                setGovernanceModalOpen(true);
+              }}
+            >
+              Governança
+              {reopenRequestsList.filter((r) => r.status === "PENDING").length > 0
+                ? ` (${reopenRequestsList.filter((r) => r.status === "PENDING").length})`
+                : ""}
+            </Button>
+          )}
           {isLockedPublished ? (
-            canPublishReopen && (
+            canReopen ? (
               <Button
                 variant="secondary"
                 size="sm"
@@ -1975,10 +2074,18 @@ export default function ScheduleGridModule({
               >
                 Reabrir escala (nova versão)
               </Button>
-            )
-          ) : currentMonthlySchedule.status === "VALIDATED" ||
-            validationChecklist.blockingErrors.length === 0 ? (
-            canPublishReopen ? (
+            ) : canRequestReopen && supabaseClient ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                icon="unlock"
+                onClick={() => setReopenRequestModalOpen(true)}
+              >
+                Solicitar reabertura
+              </Button>
+            ) : null
+          ) : currentMonthlySchedule.status === "VALIDATED" ? (
+            canPublish ? (
               <Button
                 variant="primary"
                 size="sm"
@@ -1991,28 +2098,19 @@ export default function ScheduleGridModule({
               >
                 Publicar escala oficial
               </Button>
-            ) : canValidate ? (
-              <Button
-                variant="primary"
-                size="sm"
-                icon="shield"
-                onClick={handleOpenValidationModal}
-              >
-                Validar escala mensal
-              </Button>
             ) : null
-          ) : (
-            (canValidate || canPublishReopen) && (
-              <Button
-                variant="primary"
-                size="sm"
-                icon="shield"
-                onClick={handleOpenValidationModal}
-              >
-                Revisar pendências ({validationChecklist.blockingErrors.length})
-              </Button>
-            )
-          )}
+          ) : canValidate ? (
+            <Button
+              variant="primary"
+              size="sm"
+              icon="shield"
+              onClick={handleOpenValidationModal}
+            >
+              {validationChecklist.blockingErrors.length > 0
+                ? `Revisar pendências (${validationChecklist.blockingErrors.length})`
+                : "Validar escala mensal"}
+            </Button>
+          ) : null}
 
           <Button
             variant="tertiary"
@@ -2025,6 +2123,63 @@ export default function ScheduleGridModule({
           </Button>
         </div>
       </div>
+
+      {/* REV-06: Banner operacional de afastamentos emergenciais pendentes de revisão */}
+      {revisionAlerts.length > 0 && (
+        <div
+          className="no-print"
+          style={{
+            padding: "10px 14px",
+            borderRadius: 10,
+            background: "#fffbeb",
+            border: "1px solid #f59e0b",
+            color: "#78350f",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+          }}
+        >
+          <div style={{ fontWeight: 700, fontSize: 13 }}>
+            Atenção operacional: {revisionAlerts.length} afastamento(s) emergencial(is) confirmado(s) aguardando revisão da escala ({selectedYearMonth})
+          </div>
+          {revisionAlerts.map((al) => {
+            const empObj = (db.employees || []).find((e) => e.id === al.employee_id);
+            return (
+              <div
+                key={al.id}
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  fontSize: 12,
+                  padding: "6px 10px",
+                  borderRadius: 6,
+                  background: "#ffffff",
+                  border: "1px solid #fde68a",
+                }}
+              >
+                <span>
+                  <strong>{empObj?.fullName || al.employee_id}</strong> — Indisponível ({al.event_type}) de{" "}
+                  <strong>{al.start_date}</strong> até <strong>{al.end_date}</strong> (não considerar disponível operacionalmente).
+                </span>
+                {!isLockedPublished && (canEditSchedule || canRecalculate) && (
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => handleResolveRevisionAlert(al.id, "INCORPORATED")}
+                    >
+                      Incorporar e encerrar pendência
+                    </Button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* 2. BARRA DE FILTROS + FERRAMENTAS ORGANIZADAS POR FINALIDADE */}
       <div
@@ -2283,7 +2438,7 @@ export default function ScheduleGridModule({
                     label: "Exportar competência (CSV)",
                     onClick: handleExportCsv,
                   },
-                  ...(isLockedPublished && canPublishReopen
+                  ...(isLockedPublished && canReopen
                     ? [
                         { separator: true },
                         {
@@ -3758,7 +3913,7 @@ export default function ScheduleGridModule({
               </button>
               {validationModalData.canValidate && !isLockedPublished && (
                 <>
-                  {(canValidate || canPublishReopen) && (
+                  {canValidate && currentMonthlySchedule.status !== "VALIDATED" && (
                     <button
                       onClick={() => handleConfirmLifecycleChange("VALIDATED")}
                       style={{ ...ui.btnPrimary, background: "#1d4ed8" }}
@@ -3766,7 +3921,7 @@ export default function ScheduleGridModule({
                       Confirmar validação e salvar ciclo p/ {nextYearMonth}
                     </button>
                   )}
-                  {canPublishReopen && (
+                  {canPublish && currentMonthlySchedule.status === "VALIDATED" && (
                     <button
                       onClick={() => handleConfirmLifecycleChange("PUBLISHED")}
                       style={{ ...ui.btnPrimary, background: "#166534" }}
@@ -3782,7 +3937,7 @@ export default function ScheduleGridModule({
       )}
 
       {/* MODAL: REABRIR ESCALA PUBLICADA COM JUSTIFICATIVA OBRIGATÓRIA (Seção 15) */}
-      {reopenModalOpen && canPublishReopen && (
+      {reopenModalOpen && canReopen && (
         <div style={ui.modalBackdrop}>
           <div style={ui.modalCard}>
             <div style={{ fontSize: 15, fontWeight: 800, color: "#0f172a", marginBottom: 6 }}>
@@ -3807,6 +3962,144 @@ export default function ScheduleGridModule({
               </button>
               <button onClick={handleConfirmReopenPublished} style={ui.btnPrimary}>
                 Confirmar Reabertura Auditada
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* REV-01: Modal de Solicitação Formal de Reabertura pelo RH */}
+      {reopenRequestModalOpen && (
+        <div style={ui.modalBackdrop}>
+          <div style={ui.modalCard}>
+            <div style={{ fontSize: 15, fontWeight: 800, color: "#0f172a", marginBottom: 6 }}>
+              Solicitar Reabertura de Escala Publicada ({selectedUnitId} · {selectedYearMonth})
+            </div>
+            <div style={{ fontSize: 12, color: "#475569", marginBottom: 12 }}>
+              A solicitação será encaminhada formalmente à Diretoria de RH. A versão oficial atual permanece preservada até aprovação e nova publicação.
+            </div>
+            <div>
+              <label style={ui.label}>Justificativa da Solicitação (mínimo 10 caracteres) *</label>
+              <textarea
+                rows={3}
+                value={reopenRequestReason}
+                onChange={(e) => setReopenRequestReason(e.target.value)}
+                placeholder="Descreva o motivo operacional ou afastamento emergencial que exige reabertura..."
+                style={{ ...ui.input, width: "100%", boxSizing: "border-box" }}
+              />
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
+              <button onClick={() => setReopenRequestModalOpen(false)} style={ui.btnSecondary}>
+                Cancelar
+              </button>
+              <button
+                disabled={reopenRequestSubmitting}
+                onClick={handleCreateReopenRequest}
+                style={ui.btnPrimary}
+              >
+                {reopenRequestSubmitting ? "Enviando..." : "Enviar Solicitação"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* REV-01: Modal de Governança — Solicitações de Reabertura e Delegação Controlada */}
+      {governanceModalOpen && (
+        <div style={ui.modalBackdrop}>
+          <div style={{ ...ui.modalCard, maxWidth: 640 }}>
+            <div style={{ fontSize: 15, fontWeight: 800, color: "#0f172a", marginBottom: 6 }}>
+              Governança de Reaberturas — {selectedUnitId}
+            </div>
+
+            {canManageGovernance && (
+              <div
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: 8,
+                  background: "#f8fafc",
+                  border: "1px solid #cbd5e1",
+                  marginBottom: 12,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                }}
+              >
+                <div style={{ fontSize: 12, color: "#334155" }}>
+                  <strong>Delegação controlada de reabertura ao RH:</strong> permite que analistas RH reabram escalas publicadas com justificativa (a publicação permanece exclusiva da Diretoria).
+                </div>
+                <Button
+                  size="sm"
+                  variant={hrReopenDelegated ? "secondary" : "primary"}
+                  onClick={() => handleToggleHrReopenDelegation(!hrReopenDelegated)}
+                >
+                  {hrReopenDelegated ? "Revogar delegação RH" : "Delegar reabertura ao RH"}
+                </Button>
+              </div>
+            )}
+
+            <div style={{ fontSize: 12, fontWeight: 700, color: "#334155", marginBottom: 6 }}>
+              Solicitações de Reabertura ({reopenRequestsList.length})
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 280, overflowY: "auto" }}>
+              {reopenRequestsList.length === 0 ? (
+                <div style={{ fontSize: 12, color: "#64748b" }}>Nenhuma solicitação registrada para esta unidade.</div>
+              ) : (
+                reopenRequestsList.map((req) => (
+                  <div
+                    key={req.id}
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      border: "1px solid #e2e8f0",
+                      background: "#ffffff",
+                      fontSize: 12,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <strong>
+                        {req.year_month} (v{req.version_number}) — {req.requested_by_name}
+                      </strong>
+                      <Badge
+                        tone={
+                          req.status === "APPROVED"
+                            ? "success"
+                            : req.status === "REJECTED"
+                              ? "danger"
+                              : "warning"
+                        }
+                      >
+                        {req.status}
+                      </Badge>
+                    </div>
+                    <div style={{ color: "#475569", marginTop: 4 }}>{req.reason}</div>
+                    {canManageGovernance && req.status === "PENDING" && (
+                      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          onClick={() => handleReviewReopenRequest(req.id, true)}
+                        >
+                          Aprovar e reabrir
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => handleReviewReopenRequest(req.id, false)}
+                        >
+                          Recusar
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 14 }}>
+              <button onClick={() => setGovernanceModalOpen(false)} style={ui.btnSecondary}>
+                Fechar
               </button>
             </div>
           </div>

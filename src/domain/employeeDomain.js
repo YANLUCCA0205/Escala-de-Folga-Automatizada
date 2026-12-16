@@ -547,6 +547,8 @@ export function buildEmployeeFunctionalTimeline({
     VACATION: "Férias regulamentares",
     MATERNITY_LEAVE: "Licença-maternidade",
     MEDICAL_LEAVE: "Afastamento previdenciário (INSS)",
+    SOCIAL_SECURITY_LEAVE: "Afastamento previdenciário (INSS)",
+    MEDICAL_CERTIFICATE: "Atestado médico",
     NOTICE_PERIOD: "Aviso prévio",
   };
   (unavailabilityEvents || [])

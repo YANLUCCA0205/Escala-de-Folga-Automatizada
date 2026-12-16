@@ -335,10 +335,24 @@ export const PERMISSIONS_CATALOG = [
     isGovernance: false,
   },
   {
+    code: "PUBLISH_SCHEDULE",
+    category: "Escalas Mensais",
+    label: "Publicar escalas oficiais",
+    description: "Publica oficialmente escalas previamente validadas (exclusivo Diretoria de RH / MASTER).",
+    isGovernance: false,
+  },
+  {
+    code: "REOPEN_SCHEDULE",
+    category: "Escalas Mensais",
+    label: "Reabrir escalas publicadas",
+    description: "Reabre escalas publicadas mediante justificativa formal e versionamento (delegável pela Diretoria de RH ao perfil HR).",
+    isGovernance: false,
+  },
+  {
     code: "PUBLISH_REOPEN_SCHEDULE",
     category: "Escalas Mensais",
-    label: "Publicar e reabrir escalas oficiais",
-    description: "Publica oficialmente escalas validadas e reabre escalas publicadas com justificativa.",
+    label: "Publicar e reabrir escalas oficiais (Consolidado)",
+    description: "Permissão consolidada legada de publicação e reabertura (substituída por PUBLISH_SCHEDULE e REOPEN_SCHEDULE).",
     isGovernance: false,
   },
   {
@@ -425,6 +439,8 @@ export const PERMISSIONS_BY_ROLE = {
     "EDIT_SCHEDULE",
     "RECALCULATE_PROJECTIONS",
     "VALIDATE_SCHEDULE",
+    "PUBLISH_SCHEDULE",
+    "REOPEN_SCHEDULE",
     "PUBLISH_REOPEN_SCHEDULE",
     "REVIEW_SCHEDULE_SWAPS",
     "TOGGLE_SWAP_SUGGESTIONS",
@@ -520,6 +536,7 @@ export const ROLE_FORBIDDEN_PERMISSIONS = {
     "MANAGE_STRUCTURE",
     "MANAGE_RULES_SHIFTS",
     "PUBLISH_REOPEN_SCHEDULE",
+    "PUBLISH_SCHEDULE",
     "DELETE_EMPLOYEES",
   ]),
   DP: new Set([
@@ -533,6 +550,8 @@ export const ROLE_FORBIDDEN_PERMISSIONS = {
     "RECALCULATE_PROJECTIONS",
     "VALIDATE_SCHEDULE",
     "PUBLISH_REOPEN_SCHEDULE",
+    "PUBLISH_SCHEDULE",
+    "REOPEN_SCHEDULE",
     "SUGGEST_SCHEDULE_SWAP",
     "REVIEW_SCHEDULE_SWAPS",
   ]),
@@ -553,6 +572,8 @@ export const ROLE_FORBIDDEN_PERMISSIONS = {
     "RECALCULATE_PROJECTIONS",
     "VALIDATE_SCHEDULE",
     "PUBLISH_REOPEN_SCHEDULE",
+    "PUBLISH_SCHEDULE",
+    "REOPEN_SCHEDULE",
     "SUGGEST_SCHEDULE_SWAP",
     "REVIEW_SCHEDULE_SWAPS",
   ]),
@@ -575,6 +596,8 @@ export const ROLE_FORBIDDEN_PERMISSIONS = {
     "RECALCULATE_PROJECTIONS",
     "VALIDATE_SCHEDULE",
     "PUBLISH_REOPEN_SCHEDULE",
+    "PUBLISH_SCHEDULE",
+    "REOPEN_SCHEDULE",
     "REVIEW_SCHEDULE_SWAPS",
   ]),
   SECTOR_LEADER: new Set([
@@ -596,6 +619,8 @@ export const ROLE_FORBIDDEN_PERMISSIONS = {
     "RECALCULATE_PROJECTIONS",
     "VALIDATE_SCHEDULE",
     "PUBLISH_REOPEN_SCHEDULE",
+    "PUBLISH_SCHEDULE",
+    "REOPEN_SCHEDULE",
     "REVIEW_SCHEDULE_SWAPS",
   ]),
   EMPLOYEE: new Set(
@@ -1188,9 +1213,37 @@ export class ErpRepository {
         FORBIDDEN: "Operação recusada pelo servidor: seu perfil não possui permissão para esta alteração.",
         FORBIDDEN_UNIT: `Operação recusada pelo servidor: acesso não autorizado à unidade ${res?.scope || ""}.`,
         SCHEDULE_LOCKED:
-          "Operação recusada: a escala mensal encontra-se PUBLICADA e bloqueada contra alterações diretas.",
+          `Operação recusada: a escala mensal${res?.period ? ` ${res.period}` : ""}${res?.scope ? ` (${res.scope})` : ""} encontra-se PUBLICADA e bloqueada contra alterações diretas.`,
+        SCHEDULE_LOCKED_INDIRECT:
+          `Operação recusada: os dados alterados impactam uma escala já PUBLICADA${res?.period ? ` (${res.period}` : ""}${res?.scope ? ` / ${res.scope})` : res?.period ? ")" : ""}. Solicite ou execute a reabertura formal antes de alterar.`,
         REVISION_CONFLICT:
-          "Outro operador atualizou estes registros simultaneamente. Os dados serão recarregados para evitar perda de informações.",
+          `Outro operador atualizou estes registros simultaneamente${res?.conflicts?.[0]?.scope ? ` (${res.conflicts[0].scope}/${res.conflicts[0].kind})` : ""}. Os dados serão recarregados para evitar perda de informações.`,
+        VALIDATION_REQUIRED_BEFORE_PUBLISH:
+          "Operação recusada: a escala precisa estar VALIDADA antes de ser publicada oficialmente.",
+        VALIDATION_HASH_MISMATCH:
+          "Operação recusada: os lançamentos enviados divergem da versão previamente validada. Revalide antes de publicar.",
+        REOPEN_REASON_REQUIRED:
+          "Operação recusada: é obrigatório informar justificativa formal (>= 5 caracteres) para reabrir a escala.",
+        INVALID_VERSION_INCREMENT:
+          "Operação recusada: o número da versão deve ser incrementado ao reabrir uma escala publicada.",
+        BEFORE_HIRE_DATE:
+          "Operação recusada pelo servidor: não é permitido registrar evento anterior à data de admissão.",
+        AFTER_TERMINATION_DATE:
+          "Operação recusada pelo servidor: não é permitido registrar evento posterior ao desligamento.",
+        OVERLAPPING_UNAVAILABILITY:
+          "Operação recusada pelo servidor: o período informado sobrepõe outro evento já registrado.",
+        DUPLICATE_EVENT_ID:
+          "Operação recusada pelo servidor: identificador de evento duplicado.",
+        EMPLOYEE_NOT_FOUND:
+          "Operação recusada pelo servidor: colaborador não encontrado na base.",
+        DUPLICATE_PARTITION_IN_BATCH:
+          "Operação recusada pelo servidor: partição duplicada no mesmo lote transacional.",
+        VALIDATION_HASH_REQUIRED:
+          "Operação recusada: escala validada sem hash criptográfico de integridade. Revalide antes de publicar.",
+        VERSION_CONFLICT:
+          "Operação recusada: conflito de versão oficial detectado no servidor.",
+        SCHEDULE_STILL_PUBLISHED:
+          "A escala ainda encontra-se PUBLICADA. Reabra a competência antes de incorporar a pendência.",
         MAINTENANCE_MODE:
           "O sistema encontra-se temporariamente em modo de manutenção administrativa.",
         REGISTRATION_CODE_IMMUTABLE:
@@ -1207,11 +1260,39 @@ export class ErpRepository {
       nextRevisions.set(partitionKey(r.scope, r.kind, r.period), Number(r.revision));
     }
 
+    // REV-02: Reconcilia todas as partições alteradas/enriquecidas pelo servidor (incl. rebaixamento indireto e validatedEntriesHash)
+    const reconciledPartitionsMap = new Map(nextPartitionsMap);
+    let hasServerSideMutation = false;
+    for (const up of res.updatedPartitions || []) {
+      const k = partitionKey(up.scope, up.kind, up.period);
+      reconciledPartitionsMap.set(k, {
+        scope: up.scope,
+        kind: up.kind,
+        period: up.period || "",
+        data: up.data,
+      });
+      if (up.revision !== undefined && up.revision !== null) {
+        nextRevisions.set(k, Number(up.revision));
+      }
+      hasServerSideMutation = true;
+    }
+
+    let reconciledDb = null;
+    if (hasServerSideMutation) {
+      const rows = Array.from(reconciledPartitionsMap.entries()).map(([k, p]) => ({
+        ...p,
+        revision: nextRevisions.get(k) ?? 1,
+      }));
+      reconciledDb = assembleDatabaseFromPartitions(rows).db;
+    }
+
     return {
       ok: true,
       noOp: false,
-      partitionsMap: nextPartitionsMap,
+      partitionsMap: reconciledPartitionsMap,
       revisionsByKey: nextRevisions,
+      reconciledDb,
+      pendingRevisionAlerts: Number(res.pendingRevisionAlerts || 0),
     };
   }
 
@@ -1566,5 +1647,85 @@ export class ErpRepository {
     });
     if (error) throw new Error(error.message);
     return Boolean(data?.ok);
+  }
+
+  static async setHrReopenDelegation(client, { enabled, targetUserId = null, reason = null }) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_set_hr_reopen_delegation", {
+      p_enabled: Boolean(enabled),
+      p_target_user_id: targetUserId,
+      p_reason: reason,
+    });
+    if (error) throw new Error(error.message);
+    if (!data?.ok) {
+      const err = new Error(`Delegação recusada (${data?.error || "FORBIDDEN"}).`);
+      err.code = data?.error;
+      throw err;
+    }
+    return data;
+  }
+
+  static async createReopenRequest(client, { unitId, yearMonth, reason }) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_create_reopen_request", {
+      p_unit_id: unitId,
+      p_year_month: yearMonth,
+      p_reason: reason,
+    });
+    if (error) throw new Error(error.message);
+    if (!data?.ok) {
+      const err = new Error(`Solicitação de reabertura recusada (${data?.error || "ERRO"}).`);
+      err.code = data?.error;
+      throw err;
+    }
+    return data.request;
+  }
+
+  static async listReopenRequests(client, filters = {}) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_list_reopen_requests", { p_filters: filters });
+    if (error) throw new Error(error.message);
+    if (!data?.ok) return [];
+    return data.requests || [];
+  }
+
+  static async reviewReopenRequest(client, { requestId, approve, decisionNotes = null }) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_review_reopen_request", {
+      p_request_id: requestId,
+      p_approve: Boolean(approve),
+      p_decision_notes: decisionNotes,
+    });
+    if (error) throw new Error(error.message);
+    if (!data?.ok) {
+      const err = new Error(`Decisão sobre reabertura recusada (${data?.error || "FORBIDDEN"}).`);
+      err.code = data?.error;
+      throw err;
+    }
+    return data;
+  }
+
+  static async listRevisionAlerts(client, filters = {}) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_list_revision_alerts", { p_filters: filters });
+    if (error) throw new Error(error.message);
+    if (!data?.ok) return [];
+    return data.alerts || [];
+  }
+
+  static async resolveRevisionAlert(client, { alertId, status = "INCORPORATED", notes = null }) {
+    if (!client) throw new Error("Serviço de dados indisponível.");
+    const { data, error } = await client.rpc("erp_resolve_revision_alert", {
+      p_alert_id: alertId,
+      p_status: status,
+      p_notes: notes,
+    });
+    if (error) throw new Error(error.message);
+    if (!data?.ok) {
+      const err = new Error(`Resolução de pendência recusada (${data?.error || "ERRO"}).`);
+      err.code = data?.error;
+      throw err;
+    }
+    return data;
   }
 }

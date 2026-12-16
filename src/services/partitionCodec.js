@@ -237,7 +237,7 @@ export function splitDatabaseIntoPartitions(db) {
       activeUnitsInMonth.add(u);
     }
     for (const cs of monthCycles) {
-      const u = employeesById.get(cs.employeeId)?.homeUnitId || fallbackUnitId;
+      const u = cs.unitId || employeesById.get(cs.employeeId)?.homeUnitId || fallbackUnitId;
       activeUnitsInMonth.add(u);
     }
 
@@ -251,14 +251,10 @@ export function splitDatabaseIntoPartitions(db) {
           fallbackUnitId;
         return u === unitId;
       });
-      const unitEmpIds = new Set(
-        (map.get(partitionKey(unitId, "employees", ""))?.data?.employees || []).map((e) => e.id)
-      );
-      const cycleStates = monthCycles.filter(
-        (cs) =>
-          unitEmpIds.has(cs.employeeId) ||
-          (employeesById.get(cs.employeeId)?.homeUnitId || fallbackUnitId) === unitId
-      );
+      const cycleStates = monthCycles.filter((cs) => {
+        const u = cs.unitId || employeesById.get(cs.employeeId)?.homeUnitId || fallbackUnitId;
+        return u === unitId;
+      });
 
       if (header || entries.length > 0 || cycleStates.length > 0) {
         map.set(partitionKey(unitId, "schedule", ym), {
@@ -396,7 +392,9 @@ export function assembleDatabaseFromPartitions(rows = []) {
       if (d.monthlySchedule) rawMonthlySchedules.push(d.monthlySchedule);
       if (!db.dailyEntriesByMonth[row.period]) db.dailyEntriesByMonth[row.period] = [];
       db.dailyEntriesByMonth[row.period].push(...(d.entries || []));
-      rawCycleStates.push(...(d.cycleStates || []));
+      rawCycleStates.push(
+        ...(d.cycleStates || []).map((cs) => (cs.unitId ? cs : { ...cs, unitId: row.scope }))
+      );
     }
   }
 
@@ -412,7 +410,10 @@ export function assembleDatabaseFromPartitions(rows = []) {
     (x) => x.id || `${x.employeeId}_${x.ruleId}_${x.effectiveFrom}`
   );
   db.monthlySchedules = dedupeById(rawMonthlySchedules, (x) => x.id || `${x.unitId}_${x.yearMonth}`);
-  db.cycleStates = dedupeById(rawCycleStates, (x) => x.id || `${x.employeeId}_${x.yearMonth}`);
+  db.cycleStates = dedupeById(
+    rawCycleStates,
+    (x) => x.id || `${x.unitId || ""}_${x.employeeId}_${x.yearMonth}`
+  );
 
   // Deduplica lançamentos diários por (unitId, employeeId, workDate)
   for (const ym of Object.keys(db.dailyEntriesByMonth)) {

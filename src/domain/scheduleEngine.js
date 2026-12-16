@@ -23,7 +23,8 @@ export const STATUS_CELULA_META = {
   FECHADO:  { code: "FECHADO", label: "Mercado Fechado", shortLabel: "FECH", bg: "#fee2e2", color: "#991b1b", border: "#fecaca" },
   V:        { code: "V", label: "Férias (FÉRIAS)", shortLabel: "FÉR", bg: "#ffedd5", color: "#c2410c", border: "#fed7aa" },
   LM:       { code: "LM", label: "Licença Maternidade (LM)", shortLabel: "LM", bg: "#fce7f3", color: "#be185d", border: "#fbcfe8" },
-  INSS:     { code: "INSS", label: "Afastamento INSS", shortLabel: "INSS", bg: "#f3e8ff", color: "#7e22ce", border: "#e9d5ff" },
+  INSS:     { code: "INSS", label: "Afastamento Previdenciário (INSS)", shortLabel: "INSS", bg: "#f3e8ff", color: "#7e22ce", border: "#e9d5ff" },
+  AT:       { code: "AT", label: "Atestado Médico (AT)", shortLabel: "AT", bg: "#fef2f2", color: "#b91c1c", border: "#fecaca" },
   ADM:      { code: "ADM", label: "Pré-Admissão", shortLabel: "ADM", bg: "#f1f5f9", color: "#64748b", border: "#e2e8f0" },
   DEM:      { code: "DEM", label: "Desligado / Pós-Aviso", shortLabel: "DEM", bg: "#f1f5f9", color: "#94a3b8", border: "#e2e8f0" },
   EMPTY:    { code: "EMPTY", label: "Célula Vazia (Pendente)", shortLabel: "—", bg: "#ffffff", color: "#94a3b8", border: "#cbd5e1" },
@@ -478,10 +479,19 @@ export function getEffectiveRuleForDate({
   ruleAssignments = [],
   rulesById,
 }) {
-  // 1. Verifica se há mudança explícita de regra com vigência temporal (Cenário 3)
+  // 1. Verifica se há mudança explícita de regra com vigência temporal (ordenado deterministicamente)
   const override = (ruleAssignments || [])
-    .filter((ra) => ra.employeeId === employeeId)
-    .find((ra) => ra.effectiveFrom <= isoDate && (!ra.effectiveTo || ra.effectiveTo >= isoDate));
+    .filter(
+      (ra) =>
+        ra.employeeId === employeeId &&
+        ra.effectiveFrom <= isoDate &&
+        (!ra.effectiveTo || ra.effectiveTo >= isoDate)
+    )
+    .sort(
+      (a, b) =>
+        String(b.effectiveFrom || "").localeCompare(String(a.effectiveFrom || "")) ||
+        String(b.id || "").localeCompare(String(a.id || ""))
+    )[0];
   if (override && rulesById[override.ruleId]) {
     return rulesById[override.ruleId];
   }
@@ -495,15 +505,32 @@ export function getEffectiveRuleForDate({
   return null;
 }
 
+const UNAV_PRECEDENCE_RANK = {
+  SOCIAL_SECURITY_LEAVE: 5,
+  MEDICAL_LEAVE: 5,
+  MATERNITY_LEAVE: 4,
+  MEDICAL_CERTIFICATE: 3,
+  VACATION: 2,
+  NOTICE_PERIOD: 1,
+};
+
 export function getUnavailabilityOnDate(unavailabilityEvents, employeeId, isoDate) {
-  return (
-    (unavailabilityEvents || []).find(
-      (ev) =>
-        ev.employeeId === employeeId &&
-        ev.startDate <= isoDate &&
-        ev.endDate >= isoDate
-    ) || null
+  const matches = (unavailabilityEvents || []).filter(
+    (ev) =>
+      ev.employeeId === employeeId &&
+      ev.startDate <= isoDate &&
+      ev.endDate >= isoDate
   );
+  if (matches.length === 0) return null;
+  if (matches.length === 1) return matches[0];
+  matches.sort((a, b) => {
+    const rankDiff = (UNAV_PRECEDENCE_RANK[b.eventType] || 0) - (UNAV_PRECEDENCE_RANK[a.eventType] || 0);
+    if (rankDiff !== 0) return rankDiff;
+    const startDiff = String(a.startDate || "").localeCompare(String(b.startDate || ""));
+    if (startDiff !== 0) return startDiff;
+    return String(a.id || "").localeCompare(String(b.id || ""));
+  });
+  return matches[0];
 }
 
 export function computeDynamicEmploymentStatus({
@@ -524,8 +551,11 @@ export function computeDynamicEmploymentStatus({
       ev.startDate <= referenceDate &&
       ev.endDate >= referenceDate
   );
-  if (activeEvents.some((ev) => ev.eventType === "MEDICAL_LEAVE")) return "MEDICAL_LEAVE";
+  if (activeEvents.some((ev) => ev.eventType === "SOCIAL_SECURITY_LEAVE" || ev.eventType === "MEDICAL_LEAVE")) {
+    return "MEDICAL_LEAVE";
+  }
   if (activeEvents.some((ev) => ev.eventType === "MATERNITY_LEAVE")) return "MATERNITY_LEAVE";
+  if (activeEvents.some((ev) => ev.eventType === "MEDICAL_CERTIFICATE")) return "MEDICAL_LEAVE";
   if (activeEvents.some((ev) => ev.eventType === "VACATION")) return "ON_VACATION";
   if (
     activeEvents.some((ev) => ev.eventType === "NOTICE_PERIOD") ||
@@ -594,7 +624,7 @@ export function computeCycleStateFromEntries({
       consecutiveRestDays = 0;
       if (dow === 0) sundaysWorkedStreak += 1;
       if (entry.lunchSlot) lastLunchSlot = entry.lunchSlot;
-    } else if (st === "V" || st === "LM" || st === "INSS") {
+    } else if (st === "V" || st === "LM" || st === "INSS" || st === "AT") {
       const unav = getUnavailabilityOnDate(unavailabilityEvents, employee?.id, entry.workDate);
       if (unav?.cycleBehavior === "PRESERVE_PHASE") {
         // Preserva consecutiveWorkDays anterior ao afastamento
@@ -624,7 +654,7 @@ export function computeCycleStateFromEntries({
         weekEntries.some(
           (e) =>
             !e ||
-            ["V", "LM", "INSS", "ADM", "DEM", "EMPTY"].includes(e.status)
+            ["V", "LM", "INSS", "AT", "ADM", "DEM", "EMPTY"].includes(e.status)
         )
       ) {
         continue;
@@ -1231,7 +1261,7 @@ function solveConstrainedWeeklyRestDows({
         if (countsClosed && baseRule.fixedRestDows.includes(d)) closedFixedCount += 1;
       } else if (st === "T" || st === "MEIO_EXP") {
         dayKinds[d] = "WORK";
-      } else if (st === "V" || st === "LM" || st === "INSS") {
+      } else if (st === "V" || st === "LM" || st === "INSS" || st === "AT") {
         const unavPrev = getUnavailabilityOnDate(unavailabilityEvents, employee.id, dt);
         dayKinds[d] =
           unavPrev?.cycleBehavior === "PRESERVE_PHASE" ? "NEUTRAL_PRESERVE" : "NEUTRAL_RESET";
@@ -1646,7 +1676,7 @@ export function generateEmployeeScheduleForMonth({
       generatedEntries.push({
         employeeId: employee.id,
         workPositionId: alloc?.workPositionId || null,
-        unitId: alloc?.unitId || null,
+        unitId: alloc?.unitId || employee.homeUnitId || null,
         sectorId: alloc?.sectorId || null,
         workDate: isoDate,
         status: "ADM",
@@ -1665,7 +1695,7 @@ export function generateEmployeeScheduleForMonth({
       generatedEntries.push({
         employeeId: employee.id,
         workPositionId: alloc?.workPositionId || null,
-        unitId: alloc?.unitId || null,
+        unitId: alloc?.unitId || employee.homeUnitId || null,
         sectorId: alloc?.sectorId || null,
         workDate: isoDate,
         status: "DEM",
@@ -1690,13 +1720,15 @@ export function generateEmployeeScheduleForMonth({
     });
     const normRule = normalizeScheduleRule(rule);
 
-    // 1. Verifica eventos de indisponibilidade (Férias, Licença Maternidade, INSS)
+    // 1. Verifica eventos de indisponibilidade (Férias, Licença Maternidade, Atestado Médico, INSS)
     const unav = getUnavailabilityOnDate(unavailabilityEvents, employee.id, isoDate);
     if (unav && unav.eventType !== "NOTICE_PERIOD") {
       const codeMap = {
         VACATION: "V",
         MATERNITY_LEAVE: "LM",
         MEDICAL_LEAVE: "INSS",
+        SOCIAL_SECURITY_LEAVE: "INSS",
+        MEDICAL_CERTIFICATE: "AT",
       };
       const st = codeMap[unav.eventType] || "V";
       generatedEntries.push({
@@ -1956,7 +1988,12 @@ export function balanceSectorSundayLunchSlots({
     const autoEntries = [];
 
     for (const entry of group) {
-      if (preserveManual && (entry.origin === "MANUAL_OVERRIDE" || entry.origin === "VALIDATED")) {
+      if (
+        preserveManual &&
+        (entry.origin === "MANUAL_OVERRIDE" ||
+          entry.origin === "VALIDATED" ||
+          entry.origin === "PUBLISHED")
+      ) {
         if (slotCounts[entry.lunchSlot] !== undefined) {
           slotCounts[entry.lunchSlot] += 1;
         }
@@ -2083,9 +2120,37 @@ export function validateManualCellEdit({
   ruleAssignments = [],
   rulesById = {},
   marketCalendarByDate = {},
+  unavailabilityEvents = [],
 }) {
   if (!employee || !isoDate) {
     return { allowed: false, code: "INVALID_PARAMS", message: "Dados inválidos para edição." };
+  }
+
+  if (employee.hireDate && isoDate < employee.hireDate) {
+    return {
+      allowed: false,
+      code: "BEFORE_HIRE_DATE",
+      message: `Não é permitido editar manualmente ${isoDate}: data anterior à admissão (${employee.hireDate}).`,
+    };
+  }
+  if (
+    (employee.terminationDate && isoDate > employee.terminationDate) ||
+    (employee.noticePeriodEndDate && isoDate > employee.noticePeriodEndDate)
+  ) {
+    return {
+      allowed: false,
+      code: "AFTER_TERMINATION_DATE",
+      message: `Não é permitido editar manualmente ${isoDate}: data posterior ao desligamento.`,
+    };
+  }
+
+  const unavOnDay = getUnavailabilityOnDate(unavailabilityEvents, employee.id, isoDate);
+  if (unavOnDay && unavOnDay.eventType !== "NOTICE_PERIOD") {
+    return {
+      allowed: false,
+      code: "UNAVAILABILITY_BLOCKED",
+      message: `Não é permitido sobrescrever manualmente ${isoDate}: colaborador possui afastamento/férias registrado nesta data.`,
+    };
   }
 
   const marketDay = marketCalendarByDate[isoDate];
@@ -2440,12 +2505,12 @@ export function verifyScheduleConflicts({
         });
       }
 
-      // Check 3: Escalado para trabalhar durante Férias ou Afastamento
+      // Check 3: Escalado para trabalhar ou folgar em divergência com Férias ou Afastamento
       const unav = getUnavailabilityOnDate(unavailabilityEvents, emp.id, entry.workDate);
       if (
         unav &&
         unav.eventType !== "NOTICE_PERIOD" &&
-        (entry.status === "T" || entry.status === "MEIO_EXP") &&
+        !["V", "LM", "INSS", "AT"].includes(entry.status) &&
         inCurrentMonth
       ) {
         conflicts.push({
@@ -2457,7 +2522,7 @@ export function verifyScheduleConflicts({
           employeeId: emp.id,
           employeeName: emp.fullName,
           sectorId: entry.sectorId,
-          message: `${emp.fullName} está escalado para trabalhar em ${entry.workDate} durante período de ${unav.eventType === "VACATION" ? "Férias" : "Afastamento"}.`,
+          message: `${emp.fullName} possui lançamento "${entry.status}" em ${entry.workDate} divergente de ${unav.eventType === "VACATION" ? "Férias" : "Afastamento"} registrado.`,
         });
       }
 
@@ -2781,6 +2846,7 @@ export function validateMonthlyScheduleChecklist({
       });
       computedCycleStates.push({
         ...cs,
+        unitId,
         yearMonth,
       });
     }
@@ -2947,7 +3013,9 @@ export function computeWorkforceAnalytics({
         bucket.onVacationOnRefDate += 1;
       } else if (
         unavOnDate &&
-        ["MATERNITY_LEAVE", "MEDICAL_LEAVE", "UNPAID_LEAVE"].includes(unavOnDate.eventType)
+        ["MATERNITY_LEAVE", "MEDICAL_LEAVE", "SOCIAL_SECURITY_LEAVE", "MEDICAL_CERTIFICATE", "UNPAID_LEAVE"].includes(
+          unavOnDate.eventType
+        )
       ) {
         bucket.onLeaveOnRefDate += 1;
       } else {

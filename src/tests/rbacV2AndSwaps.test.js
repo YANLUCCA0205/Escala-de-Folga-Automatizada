@@ -500,7 +500,8 @@ test("RBAC-V2-07..11: Sugestões de troca (default OFF, toggle exclusivo HR_DIRE
   assert.equal(reqCxRes.rows[0].r.ok, true);
   const reqCxId = reqCxRes.rows[0].r.request.id;
 
-  const pub = await asUser(db, claims(hrDirector), () =>
+  // Primeiro valida (DRAFT -> VALIDATED) e depois publica (VALIDATED -> PUBLISHED)
+  const valBeforePub = await asUser(db, claims(hr), () =>
     rpc(db, "erp_save_batch", [
       JSON.stringify([
         {
@@ -508,6 +509,22 @@ test("RBAC-V2-07..11: Sugestões de troca (default OFF, toggle exclusivo HR_DIRE
           kind: "schedule",
           period: "2026-11",
           expected_revision: 2,
+          data: { monthlySchedule: { id: "MS_LOJA_03_2026-11", status: "VALIDATED" }, entries: updatedEntries, cycleStates: [] },
+        },
+      ]),
+      "[]",
+    ])
+  );
+  assert.equal(valBeforePub.rows[0].r.ok, true);
+
+  const pub = await asUser(db, claims(hrDirector), () =>
+    rpc(db, "erp_save_batch", [
+      JSON.stringify([
+        {
+          scope: "LOJA_03",
+          kind: "schedule",
+          period: "2026-11",
+          expected_revision: 3,
           data: { monthlySchedule: { id: "MS_LOJA_03_2026-11", status: "PUBLISHED" }, entries: updatedEntries, cycleStates: [] },
         },
       ]),
@@ -531,8 +548,8 @@ test("RBAC-V2-07..11: Sugestões de troca (default OFF, toggle exclusivo HR_DIRE
           scope: "LOJA_03",
           kind: "schedule",
           period: "2026-11",
-          expected_revision: 3,
-          data: { monthlySchedule: { id: "MS_LOJA_03_2026-11", status: "DRAFT", versionNumber: 2 }, entries: updatedEntries, cycleStates: [] },
+          expected_revision: 4,
+          data: { monthlySchedule: { id: "MS_LOJA_03_2026-11", status: "DRAFT", versionNumber: 2, reopenReason: "Reabertura para teste de recusa de troca" }, entries: updatedEntries, cycleStates: [] },
         },
       ]),
       "[]",

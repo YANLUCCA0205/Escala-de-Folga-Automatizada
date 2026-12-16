@@ -243,25 +243,32 @@ test("DB-09: concorrência otimista — revisão desatualizada é rejeitada sem 
   assert.equal(d.rows[0].data.employees[0].id, "A");
 });
 
-test("DB-10: escala PUBLICADA é imutável no servidor; publicar/reabrir é exclusivo de HR_DIRECTOR/MASTER", async () => {
+test("DB-10: escala PUBLICADA é imutável no servidor; publicar/reabrir exige validação prévia, justificativa e permissão", async () => {
   const { db, hrDirector, hr } = await buildWorld();
-  const sched = (status, entries = [{ employeeId: "E3", status: "T" }]) => ({
+  const sched = (status, entries = [{ employeeId: "E3", status: "T" }], extraMs = {}) => ({
     scope: "LOJA_03", kind: "schedule", period: "2026-11",
-    data: { monthlySchedule: { id: "MS", status }, entries, cycleStates: [] },
+    data: { monthlySchedule: { id: "MS", status, versionNumber: 1, versionHistory: [], ...extraMs }, entries, cycleStates: [] },
   });
   // HR não publica oficialmente
   const noPub = await save(db, claims(hr), [{ ...sched("PUBLISHED"), expected_revision: 1 }]);
   assert.equal(noPub.rows[0].r.error, "FORBIDDEN");
-  // HR_DIRECTOR publica
-  const pub = await save(db, claims(hrDirector), [{ ...sched("PUBLISHED"), expected_revision: 1 }]);
+  // HR_DIRECTOR não pode publicar direto de DRAFT (precisa validar antes)
+  const noDirectPub = await save(db, claims(hrDirector), [{ ...sched("PUBLISHED"), expected_revision: 1 }]);
+  assert.equal(noDirectPub.rows[0].r.error, "VALIDATION_REQUIRED_BEFORE_PUBLISH");
+  // Valida (rev 1 -> 2) e depois publica (rev 2 -> 3)
+  const val = await save(db, claims(hr), [{ ...sched("VALIDATED"), expected_revision: 1 }]);
+  assert.equal(val.rows[0].r.ok, true);
+  const pub = await save(db, claims(hrDirector), [{ ...sched("PUBLISHED"), expected_revision: 2 }]);
   assert.equal(pub.rows[0].r.ok, true);
   // Edição de célula em escala publicada: recusada
-  const edit = await save(db, claims(hrDirector), [{ ...sched("PUBLISHED", [{ employeeId: "E3", status: "F" }]), expected_revision: 2 }]);
+  const edit = await save(db, claims(hrDirector), [{ ...sched("PUBLISHED", [{ employeeId: "E3", status: "F" }]), expected_revision: 3 }]);
   assert.equal(edit.rows[0].r.error, "SCHEDULE_LOCKED");
-  // Reabertura por HR: negada; por HR_DIRECTOR: permitida
-  const reopenHr = await save(db, claims(hr), [{ ...sched("DRAFT"), expected_revision: 2 }]);
+  // Reabertura por HR (sem delegação): negada; por HR_DIRECTOR sem justificativa: negada; com justificativa e v2: permitida
+  const reopenHr = await save(db, claims(hr), [{ ...sched("DRAFT", undefined, { versionNumber: 2, reopenReason: "Ajuste formal" }), expected_revision: 3 }]);
   assert.equal(reopenHr.rows[0].r.error, "FORBIDDEN");
-  const reopenDir = await save(db, claims(hrDirector), [{ ...sched("DRAFT"), expected_revision: 2 }]);
+  const reopenNoReason = await save(db, claims(hrDirector), [{ ...sched("DRAFT", undefined, { versionNumber: 2 }), expected_revision: 3 }]);
+  assert.equal(reopenNoReason.rows[0].r.error, "REOPEN_REASON_REQUIRED");
+  const reopenDir = await save(db, claims(hrDirector), [{ ...sched("DRAFT", undefined, { versionNumber: 2, reopenReason: "Ajuste operacional aprovado" }), expected_revision: 3 }]);
   assert.equal(reopenDir.rows[0].r.ok, true);
 });
 
