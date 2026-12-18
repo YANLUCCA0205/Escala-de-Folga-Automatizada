@@ -17,6 +17,14 @@ dist-ssr
 .env.*
 !.env.example
 backups/*.local.json
+backups/*.local.sql
+backups/*.sql
+backups/*.dump
+backups/*.bak
+backups/prod_*
+integridade_v2_review.zip
+*.dump
+*.secret
 *.secret.*
 supabase/.temp/
 
