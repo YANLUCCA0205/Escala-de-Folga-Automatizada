@@ -40,6 +40,10 @@ import {
   applyUnavailabilitySaveToDraft,
   applyUnavailabilityRemoveFromDraft,
 } from "../domain/scheduleOperations.js";
+import {
+  planMultiUnitCalendarSave,
+  applyMultiUnitCalendarSaveToDraft,
+} from "../domain/calendarVisuals.js";
 import { ErpRepository } from "../services/erpRepository.js";
 
 const rpc = async (db, fn, args = []) => {
@@ -756,4 +760,143 @@ test("REV-09 (Fluxos Reais): Operações puras dos componentes + reconciliação
   );
   assert.equal(resInc.ok, true);
   assert.equal(resInc.alert.status, "INCORPORATED");
+});
+
+test("CAL-MULTI-01 (P2): Cadastro multiunidade atômico do calendário, decisão explícita de conflito, bloqueio de cor em PUBLISHED, rollback integral e auditoria por unidade", async () => {
+  const { db, users } = await buildThreeStoreWorld();
+
+  // 1) Cadastro simultâneo de Natal (2026-12-25) nas 3 unidades (nenhuma está PUBLISHED em 2026-12) -> atômico!
+  let st = await loadState(db, users.hr);
+  const hrProf = await asUser(db, claims(users.hr), () => rpc(db, "my_profile", []));
+
+  const planAll3 = planMultiUnitCalendarSave({
+    db: st.memDb,
+    profile: hrProf,
+    targetUnitIds: ["LOJA_01", "LOJA_02", "LOJA_03"],
+    calendarDate: "2026-12-25",
+    conflictMode: "PROMPT",
+  });
+  assert.equal(planAll3.ok, true);
+  assert.deepEqual(planAll3.unitsToWrite, ["LOJA_01", "LOJA_02", "LOJA_03"]);
+
+  let nd = structuredClone(st.memDb);
+  applyMultiUnitCalendarSaveToDraft({
+    draft: nd,
+    plan: planAll3,
+    calendarDate: "2026-12-25",
+    dayType: "HOLIDAY",
+    openingMode: "CLOSED",
+    description: "Natal",
+    headerColor: "RED",
+  });
+  const save3 = await saveDiff(db, users.hr, st.partitionsMap, nd, st.revisionsByKey);
+  assert.equal(save3.ok, true);
+  assert.equal(save3.writes.length, 3, "Deve gravar atomicamente as 3 partições calendar em um único lote");
+
+  // Auditoria server-side registrada individualmente para cada uma das 3 unidades
+  const calAud = await asService(db, () =>
+    db.query(
+      "select unit_id from public.erp_audit_logs where module = 'PERSISTENCIA' and action = 'GRAVAR_PARTICAO_CALENDAR' order by unit_id"
+    )
+  );
+  assert.deepEqual(
+    calAud.rows.map((r) => r.unit_id),
+    ["LOJA_01", "LOJA_02", "LOJA_03"]
+  );
+
+  // 2) Conflito explícito: 2026-12-25 já existe na LOJA_01..03; ao tentar em 2026-12-24 só na LOJA_01 primeiro, depois multiunidade -> PROMPT -> SKIP_EXISTING vs OVERWRITE
+  st = await loadState(db, users.hr);
+  nd = structuredClone(st.memDb);
+  const planL1Only = planMultiUnitCalendarSave({
+    db: nd,
+    profile: hrProf,
+    targetUnitIds: ["LOJA_01"],
+    calendarDate: "2026-12-24",
+    conflictMode: "PROMPT",
+  });
+  applyMultiUnitCalendarSaveToDraft({
+    draft: nd,
+    plan: planL1Only,
+    calendarDate: "2026-12-24",
+    dayType: "CRITICAL_OFFER",
+    openingMode: "HALF_DAY",
+    description: "Véspera Loja 1",
+    headerColor: "YELLOW",
+  });
+  assert.equal((await saveDiff(db, users.hr, st.partitionsMap, nd, st.revisionsByKey)).ok, true);
+
+  st = await loadState(db, users.hr);
+  const planPrompt = planMultiUnitCalendarSave({
+    db: st.memDb,
+    profile: hrProf,
+    targetUnitIds: ["LOJA_01", "LOJA_02", "LOJA_03"],
+    calendarDate: "2026-12-24",
+    conflictMode: "PROMPT",
+  });
+  assert.equal(planPrompt.ok, false);
+  assert.equal(planPrompt.needsConflictDecision, true);
+  assert.deepEqual(planPrompt.conflictUnits.map((c) => c.unitId), ["LOJA_01"]);
+
+  // Opção 2: Preservar existentes (SKIP_EXISTING) -> grava somente em LOJA_02 e LOJA_03
+  const planSkip = planMultiUnitCalendarSave({
+    db: st.memDb,
+    profile: hrProf,
+    targetUnitIds: ["LOJA_01", "LOJA_02", "LOJA_03"],
+    calendarDate: "2026-12-24",
+    conflictMode: "SKIP_EXISTING",
+  });
+  assert.equal(planSkip.ok, true);
+  assert.deepEqual(planSkip.unitsToWrite, ["LOJA_02", "LOJA_03"]);
+  assert.deepEqual(planSkip.skippedUnits.map((s) => s.unitId), ["LOJA_01"]);
+
+  nd = structuredClone(st.memDb);
+  applyMultiUnitCalendarSaveToDraft({
+    draft: nd,
+    plan: planSkip,
+    calendarDate: "2026-12-24",
+    dayType: "CRITICAL_OFFER",
+    openingMode: "HALF_DAY",
+    description: "Véspera Padrão",
+    headerColor: "GREEN",
+  });
+  const saveSkip = await saveDiff(db, users.hr, st.partitionsMap, nd, st.revisionsByKey);
+  assert.equal(saveSkip.ok, true);
+  assert.deepEqual(
+    saveSkip.writes.map((w) => w.scope),
+    ["LOJA_02", "LOJA_03"]
+  );
+  // LOJA_01 manteve "Véspera Loja 1" (YELLOW) intacta!
+  const afterSkip = await loadState(db, users.hr);
+  assert.equal(
+    afterSkip.memDb.marketCalendarDays.find((c) => c.unitId === "LOJA_01" && c.calendarDate === "2026-12-24")?.description,
+    "Véspera Loja 1"
+  );
+
+  // 3) Governança aprovada (Seção 5.3): alterar evento/cor em mês PUBLISHED (LOJA_01/2026-11) bloqueia no planner E no servidor (rollback integral do lote multiunidade!)
+  const planPubBlocked = planMultiUnitCalendarSave({
+    db: afterSkip.memDb,
+    profile: hrProf,
+    targetUnitIds: ["LOJA_01", "LOJA_02"],
+    calendarDate: "2026-11-15",
+    conflictMode: "OVERWRITE",
+  });
+  assert.equal(planPubBlocked.ok, false);
+  assert.deepEqual(planPubBlocked.publishedBlockedUnits.map((u) => u.unitId), ["LOJA_01"]);
+
+  // Força envio direto ao servidor tentando gravar LOJA_02 + LOJA_01 (PUBLISHED) no mesmo lote -> rollback atômico total!
+  const snapBeforeAtom = await snapshotRevisions(db);
+  const ndAtom = structuredClone(afterSkip.memDb);
+  ndAtom.marketCalendarDays.push(
+    { id: "MC_LOJA_01_2026-11-15", unitId: "LOJA_01", calendarDate: "2026-11-15", dayType: "HOLIDAY", openingMode: "FULL_DAY", headerColor: "BLUE" },
+    { id: "MC_LOJA_02_2026-11-15", unitId: "LOJA_02", calendarDate: "2026-11-15", dayType: "HOLIDAY", openingMode: "FULL_DAY", headerColor: "BLUE" }
+  );
+  const resAtomFail = await saveDiff(db, users.hr, afterSkip.partitionsMap, ndAtom, afterSkip.revisionsByKey);
+  assert.equal(resAtomFail.ok, false);
+  assert.equal(resAtomFail.error, "SCHEDULE_LOCKED_INDIRECT");
+  const snapAfterAtom = await snapshotRevisions(db);
+  assert.deepEqual(
+    snapAfterAtom["LOJA_02|calendar|"],
+    snapBeforeAtom["LOJA_02|calendar|"],
+    "Rollback integral: LOJA_02 não pode gravar se LOJA_01 falhou no lote multiunidade"
+  );
 });

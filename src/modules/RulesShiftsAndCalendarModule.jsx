@@ -15,8 +15,16 @@ import {
   parseTimeToMinutes,
   validateScheduleRuleConfig,
 } from "../domain/scheduleEngine.js";
-import { hasPermission } from "../services/erpRepository.js";
+import { hasPermission, getAuthorizedUnitIdsForProfile, resolveUserScopeType } from "../services/erpRepository.js";
 import { createUniaoModuleUi } from "../theme/uniaoTheme.js";
+import {
+  CALENDAR_COLOR_OPTIONS,
+  CALENDAR_COLOR_BY_KEY,
+  normalizeCalendarColorKey,
+  resolveCalendarDayVisual,
+  planMultiUnitCalendarSave,
+  applyMultiUnitCalendarSaveToDraft,
+} from "../domain/calendarVisuals.js";
 
 const SHIFT_COLUMNS = [
   { key: "shiftPeriod", num: null, label: "Turno", kind: "text", align: "center" },
@@ -34,6 +42,7 @@ const SHIFT_COLUMNS = [
 export default function RulesShiftsAndCalendarModule({
   db,
   selectedUnitId,
+  availableUnits = null,
   initialTab = "rules",
   currentUser = null,
   permissions = null,
@@ -63,7 +72,7 @@ export default function RulesShiftsAndCalendarModule({
     unitsById[selectedUnitId]?.name || unitsById[selectedUnitId]?.code || selectedUnitId || "Unidade";
 
   // ───────────────────────────────────────────────────────────────────────────
-  // 1. ESTADO DO CALENDÁRIO OPERACIONAL
+  // 1. ESTADO DO CALENDÁRIO OPERACIONAL (CORES PADRONIZADAS + MULTIUNIDADE)
   // ───────────────────────────────────────────────────────────────────────────
   const [editingCalId, setEditingCalId] = useState(null);
   const [calDate, setCalDate] = useState("2026-11-15");
@@ -72,6 +81,57 @@ export default function RulesShiftsAndCalendarModule({
   const [calDesc, setCalDesc] = useState("");
   const [calHalfTime, setCalHalfTime] = useState("13:00");
   const [calLunch, setCalLunch] = useState(true);
+  const [calColor, setCalColor] = useState("AUTO");
+  const [selectedCalUnitIds, setSelectedCalUnitIds] = useState(() =>
+    selectedUnitId ? [selectedUnitId] : []
+  );
+  const [calConflictPrompt, setCalConflictPrompt] = useState(null);
+  const [calFormError, setCalFormError] = useState("");
+
+  const authorizedCalendarUnits = useMemo(() => {
+    if (Array.isArray(availableUnits) && availableUnits.length > 0) {
+      return availableUnits.filter((u) => u.active !== false);
+    }
+    const activeAll = (db.units || []).filter((u) => u.active !== false);
+    if (!currentUser) return activeAll;
+    const scopeType = resolveUserScopeType(currentUser);
+    if (scopeType === "GLOBAL") return activeAll;
+    const allowedIds = getAuthorizedUnitIdsForProfile(currentUser) || [];
+    return activeAll.filter((u) => allowedIds.includes(u.id));
+  }, [availableUnits, db.units, currentUser]);
+
+  const effectiveSelectedCalUnitIds = useMemo(() => {
+    const allowedSet = new Set(authorizedCalendarUnits.map((u) => u.id));
+    const valid = selectedCalUnitIds.filter((id) => allowedSet.has(id));
+    if (valid.length > 0) return valid;
+    if (selectedUnitId && allowedSet.has(selectedUnitId)) return [selectedUnitId];
+    return authorizedCalendarUnits[0]?.id ? [authorizedCalendarUnits[0].id] : [];
+  }, [selectedCalUnitIds, authorizedCalendarUnits, selectedUnitId]);
+
+  const toggleCalendarTargetUnit = (uId) => {
+    setCalFormError("");
+    setCalConflictPrompt(null);
+    setSelectedCalUnitIds((prev) => {
+      const base = prev.length > 0 ? prev : effectiveSelectedCalUnitIds;
+      return base.includes(uId) ? base.filter((id) => id !== uId) : [...base, uId];
+    });
+  };
+
+  const liveCalPreview = useMemo(() => {
+    const dow = calDate ? new Date(`${calDate}T12:00:00Z`).getUTCDay() : 0;
+    return resolveCalendarDayVisual({
+      isoDate: calDate || "2026-11-15",
+      dow: Number.isNaN(dow) ? 0 : dow,
+      marketDay: {
+        calendarDate: calDate,
+        dayType: calType,
+        openingMode: calMode,
+        description: calDesc || calType,
+        requiresLunchScale: Boolean(calLunch && calMode !== "CLOSED"),
+        headerColor: calColor,
+      },
+    });
+  }, [calDate, calType, calMode, calDesc, calLunch, calColor]);
 
   // ───────────────────────────────────────────────────────────────────────────
   // 2. ESTADO DAS REGRAS DE ESCALA (FORMULÁRIO ÚNICO + VIGÊNCIAS)
@@ -359,60 +419,124 @@ export default function RulesShiftsAndCalendarModule({
     }
   };
 
-  // Salvar dia no Calendário Operacional
-  const handleSaveCalendarDay = async (e) => {
-    e.preventDefault();
+  // Salvar dia no Calendário Operacional (uma ou múltiplas unidades atomicamente)
+  const executeCalendarSave = async (conflictMode = "PROMPT") => {
     if (!canManageCalendar || !calDate) return;
+    setCalFormError("");
 
-    const calVal = validateCalendarMutation({
-      unitId: selectedUnitId,
+    const targetUnits = editingCalId
+      ? [selectedUnitId]
+      : effectiveSelectedCalUnitIds;
+
+    const plan = planMultiUnitCalendarSave({
+      db,
+      profile: currentUser,
+      permissions: effectivePerms,
+      targetUnitIds: targetUnits,
       calendarDate: calDate,
-      monthlySchedules: db.monthlySchedules || [],
+      editingCalId,
+      conflictMode,
     });
-    if (!calVal.ok) {
-      onNotify?.(calVal.errors[0]?.message || "Alteração no calendário bloqueada.", "err");
+
+    if (plan.needsConflictDecision) {
+      setCalConflictPrompt({
+        conflictUnits: plan.conflictUnits,
+        allTargetUnits: targetUnits,
+      });
       return;
     }
 
-    const yearMonthAffected = calDate.slice(0, 7);
-    const hasExistingSchedule = Boolean(db.dailyEntriesByMonth?.[yearMonthAffected]?.length);
+    if (!plan.ok) {
+      const msg = plan.errors[0]?.message || "Alteração no calendário bloqueada.";
+      setCalFormError(msg);
+      onNotify?.(msg, "err");
+      return;
+    }
 
-    const newEntry = {
-      id: editingCalId || `MC_${selectedUnitId}_${calDate}`,
-      unitId: selectedUnitId,
-      calendarDate: calDate,
-      dayType: calType,
-      openingMode: calMode,
-      description: calDesc.trim() || `Configuração operacional (${calType})`,
-      halfDayClosingTime: calHalfTime,
-      requiresLunchScale: Boolean(calLunch && calMode !== "CLOSED"),
-      weight: calType === "HOLIDAY" ? 2.5 : 1.8,
-    };
+    setCalConflictPrompt(null);
+    const yearMonthAffected = calDate.slice(0, 7);
+    const colorMeta = CALENDAR_COLOR_BY_KEY[normalizeCalendarColorKey(calColor)] || CALENDAR_COLOR_BY_KEY.AUTO;
+    const targetNames = plan.unitsToWrite.map(
+      (uId) => unitsById[uId]?.name || unitsById[uId]?.code || uId
+    );
+    const skippedNames = plan.skippedUnits.map((u) => u.unitName);
+    const downgradeNote =
+      plan.validatedDowngradeUnits.length > 0
+        ? ` Escala VALIDADA rebaixada para RASCUNHO em: ${plan.validatedDowngradeUnits.map((u) => u.unitName).join(", ")}.`
+        : "";
 
     try {
       await onMutateDb({
         permission: "MANAGE_MARKET_CALENDAR",
         module: "CALENDARIO_MERCADO",
-        action: editingCalId ? "EDITAR_DIA_CALENDARIO" : "CONFIGURAR_DIA_ABERTURA",
+        action: editingCalId
+          ? "EDITAR_DIA_CALENDARIO"
+          : plan.unitsToWrite.length > 1
+            ? "CONFIGURAR_DIA_CALENDARIO_MULTIUNIDADE"
+            : "CONFIGURAR_DIA_ABERTURA",
         entityType: "MARKET_CALENDAR_DAY",
-        entityId: newEntry.id,
-        unitId: selectedUnitId,
-        summary: `Data ${calDate} (${selectedUnitId}) salva como ${calType} — "${ABERTURA_MERCADO_META[calMode]?.label}"${hasExistingSchedule ? ` (Competência ${yearMonthAffected} possui escala ativa: use 'Gerar com continuidade' para aplicar nas células automáticas)` : ""}.`,
+        entityId:
+          plan.unitsToWrite.length === 1
+            ? editingCalId || `MC_${plan.unitsToWrite[0]}_${calDate}`
+            : `MULTI_${calDate}_${plan.unitsToWrite.join("_")}`,
+        unitId: plan.unitsToWrite[0],
+        unitIds: plan.unitsToWrite,
+        afterState: {
+          calendarDate: calDate,
+          dayType: calType,
+          openingMode: calMode,
+          headerColor: normalizeCalendarColorKey(calColor),
+          unitsWritten: plan.unitsToWrite,
+          unitsSkipped: plan.skippedUnits.map((u) => u.unitId),
+          conflictMode,
+        },
+        summary: `Calendário ${calDate} (${calType} · ${ABERTURA_MERCADO_META[calMode]?.label} · Cor: ${colorMeta.shortLabel}) salvo em ${targetNames.join(", ")}${skippedNames.length > 0 ? ` (preservado existente em: ${skippedNames.join(", ")})` : ""}.${downgradeNote}`,
         updater: (draft) => {
-          draft.marketCalendarDays = draft.marketCalendarDays.filter(
-            (c) =>
-              c.id !== editingCalId &&
-              !(c.unitId === selectedUnitId && c.calendarDate === calDate)
-          );
-          draft.marketCalendarDays.push(newEntry);
-          draft.marketCalendarDays.sort((a, b) => a.calendarDate.localeCompare(b.calendarDate));
+          // Revalida contra o estado mais recente no momento da persistência
+          const freshPlan = planMultiUnitCalendarSave({
+            db: draft,
+            profile: currentUser,
+            permissions: effectivePerms,
+            targetUnitIds: plan.unitsToWrite,
+            calendarDate: calDate,
+            editingCalId,
+            conflictMode: "OVERWRITE",
+          });
+          if (!freshPlan.ok) {
+            throw new Error(
+              freshPlan.errors[0]?.message ||
+                "Estado alterado concorrentemente: gravação no calendário bloqueada."
+            );
+          }
+          applyMultiUnitCalendarSaveToDraft({
+            draft,
+            plan: freshPlan,
+            calendarDate: calDate,
+            dayType: calType,
+            openingMode: calMode,
+            description: calDesc,
+            halfDayClosingTime: calHalfTime,
+            requiresLunchScale: calLunch,
+            headerColor: calColor,
+            editingCalId,
+          });
         },
       });
       setEditingCalId(null);
       setCalDesc("");
+      setCalColor("AUTO");
+      setCalFormError("");
+      setCalConflictPrompt(null);
     } catch (err) {
-      onNotify?.(err?.message || "Erro ao salvar data do calendário.", "err");
+      const msg = err?.message || `Erro ao salvar data do calendário (${yearMonthAffected}).`;
+      setCalFormError(msg);
+      onNotify?.(msg, "err");
     }
+  };
+
+  const handleSaveCalendarDay = async (e) => {
+    e.preventDefault();
+    await executeCalendarSave("PROMPT");
   };
 
   const handleRemoveCalendarDay = async (id) => {
@@ -708,7 +832,14 @@ export default function RulesShiftsAndCalendarModule({
                 <label style={ui.label}>Classificação do dia</label>
                 <select
                   value={calType}
-                  onChange={(e) => setCalType(e.target.value)}
+                  onChange={(e) => {
+                    const nextType = e.target.value;
+                    setCalType(nextType);
+                    setCalConflictPrompt(null);
+                    if (!editingCalId) {
+                      setCalLunch(!["CRITICAL_OFFER", "PAYDAY"].includes(nextType));
+                    }
+                  }}
                   style={ui.select}
                 >
                   <option value="HOLIDAY">Feriado Nacional / Local</option>
@@ -752,6 +883,338 @@ export default function RulesShiftsAndCalendarModule({
                 />
               </div>
 
+              {/* SELETOR DE CORES PADRONIZADAS (ESTRITAMENTE VISUAL) + PRÉ-VISUALIZAÇÃO */}
+              <div
+                style={{
+                  gridColumn: "1 / -1",
+                  padding: "10px 12px",
+                  borderRadius: 8,
+                  background: "#F8FAFC",
+                  border: "1px solid #E2E8F0",
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                }}
+              >
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <label style={{ ...ui.label, marginBottom: 0 }}>
+                    Cor visual do cabeçalho (não altera regras operacionais)
+                  </label>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {CALENDAR_COLOR_OPTIONS.map((opt) => {
+                      const active = calColor === opt.key;
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          onClick={() => setCalColor(opt.key)}
+                          aria-pressed={active}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            padding: "5px 10px",
+                            borderRadius: 999,
+                            fontSize: 12,
+                            fontWeight: active ? 700 : 600,
+                            cursor: "pointer",
+                            background: active ? "#EFF6FF" : "#FFFFFF",
+                            color: "#0F172A",
+                            border: active ? "2px solid #2B5690" : "1px solid #CBD5E1",
+                          }}
+                        >
+                          <span
+                            aria-hidden="true"
+                            style={{
+                              width: 12,
+                              height: 12,
+                              borderRadius: "50%",
+                              background:
+                                opt.key === "AUTO"
+                                  ? "conic-gradient(#2B5690 0 120deg, #E9403C 120deg 240deg, #FDE68A 240deg 360deg)"
+                                  : opt.swatchHex,
+                              border: `1px solid ${opt.borderHex}`,
+                              display: "inline-block",
+                            }}
+                          />
+                          <span>{opt.shortLabel}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontSize: 11.5, color: "#64748B", fontWeight: 600 }}>Prévia:</span>
+                  <div
+                    title="Pré-visualização na grade mensal"
+                    style={{
+                      minWidth: 44,
+                      padding: "4px 8px",
+                      borderRadius: 6,
+                      textAlign: "center",
+                      background: liveCalPreview.gridBgHex,
+                      color: liveCalPreview.gridTextHex,
+                      border: `1.5px solid ${liveCalPreview.borderHex}`,
+                      fontSize: 10.5,
+                      fontWeight: 800,
+                      lineHeight: 1.15,
+                    }}
+                  >
+                    <div>{calDate ? calDate.slice(8, 10) : "15"}</div>
+                    {liveCalPreview.headerSubTag && (
+                      <div style={{ fontSize: 8.5 }}>{liveCalPreview.headerSubTag}</div>
+                    )}
+                  </div>
+                  <div
+                    title="Pré-visualização na impressão / PDF"
+                    style={{
+                      minWidth: 44,
+                      padding: "4px 8px",
+                      borderRadius: 6,
+                      textAlign: "center",
+                      background: liveCalPreview.headerBgHex,
+                      color: liveCalPreview.headerTextHex,
+                      border: `1.5px solid ${liveCalPreview.borderHex}`,
+                      fontSize: 10.5,
+                      fontWeight: 800,
+                      lineHeight: 1.15,
+                    }}
+                  >
+                    <div>PDF</div>
+                    {liveCalPreview.headerSubTag && (
+                      <div style={{ fontSize: 8.5 }}>{liveCalPreview.headerSubTag}</div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* SELEÇÃO DE UNIDADES (CADASTRO SIMULTÂNEO MULTIUNIDADE) */}
+              {!editingCalId && authorizedCalendarUnits.length > 0 && (
+                <div
+                  style={{
+                    gridColumn: "1 / -1",
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    background: "#FFFFFF",
+                    border: "1px solid #CBD5E1",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <span style={{ fontSize: 12, fontWeight: 700, color: "#0F172A" }}>
+                      Aplicar evento nas unidades ({effectiveSelectedCalUnitIds.length} de{" "}
+                      {authorizedCalendarUnits.length} selecionada(s)):
+                    </span>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCalFormError("");
+                          setCalConflictPrompt(null);
+                          setSelectedCalUnitIds(authorizedCalendarUnits.map((u) => u.id));
+                        }}
+                        style={ui.btnSmall}
+                      >
+                        Selecionar todas autorizadas
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCalFormError("");
+                          setCalConflictPrompt(null);
+                          setSelectedCalUnitIds(selectedUnitId ? [selectedUnitId] : []);
+                        }}
+                        style={ui.btnSmall}
+                      >
+                        Somente unidade ativa
+                      </button>
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    {authorizedCalendarUnits.map((u) => {
+                      const checked = effectiveSelectedCalUnitIds.includes(u.id);
+                      const existingOnDate = (db.marketCalendarDays || []).find(
+                        (c) => c.unitId === u.id && c.calendarDate === calDate
+                      );
+                      const ms = (db.monthlySchedules || []).find(
+                        (m) => m.unitId === u.id && m.yearMonth === (calDate || "").slice(0, 7)
+                      );
+                      const isPub = ms?.status === "PUBLISHED";
+                      const isVal = ms?.status === "VALIDATED";
+
+                      return (
+                        <label
+                          key={u.id}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            padding: "6px 10px",
+                            borderRadius: 6,
+                            fontSize: 12,
+                            cursor: "pointer",
+                            background: checked ? "#EFF6FF" : "#F8FAFC",
+                            border: isPub
+                              ? "1px solid #FCA5A5"
+                              : checked
+                                ? "1.5px solid #2B5690"
+                                : "1px solid #CBD5E1",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleCalendarTargetUnit(u.id)}
+                          />
+                          <span style={{ fontWeight: 700, color: "#0F172A" }}>
+                            {u.name || u.code || u.id}
+                          </span>
+                          {existingOnDate && (
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 700,
+                                padding: "1px 6px",
+                                borderRadius: 999,
+                                background: "#FEF3C7",
+                                color: "#92400E",
+                              }}
+                              title={`Já cadastrado: ${existingOnDate.description}`}
+                            >
+                              Já cadastrado
+                            </span>
+                          )}
+                          {isPub && (
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 700,
+                                padding: "1px 6px",
+                                borderRadius: 999,
+                                background: "#FEE2E2",
+                                color: "#991B1B",
+                              }}
+                            >
+                              Publicada (bloqueada)
+                            </span>
+                          )}
+                          {isVal && (
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 700,
+                                padding: "1px 6px",
+                                borderRadius: 999,
+                                background: "#E0F2FE",
+                                color: "#075985",
+                              }}
+                            >
+                              Validada → Rascunho
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {calFormError && (
+                <div
+                  role="alert"
+                  style={{
+                    gridColumn: "1 / -1",
+                    padding: "8px 12px",
+                    borderRadius: 6,
+                    background: "#FEF2F2",
+                    border: "1px solid #FECACA",
+                    color: "#991B1B",
+                    fontSize: 12,
+                    fontWeight: 600,
+                  }}
+                >
+                  {calFormError}
+                </div>
+              )}
+
+              {calConflictPrompt && (
+                <div
+                  role="region"
+                  aria-label="Decisão de conflito de calendário"
+                  style={{
+                    gridColumn: "1 / -1",
+                    padding: "12px 14px",
+                    borderRadius: 8,
+                    background: "#FFFBEB",
+                    border: "1.5px solid #D97706",
+                    color: "#78350F",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                    fontSize: 12,
+                  }}
+                >
+                  <div style={{ fontWeight: 800 }}>
+                    Conflito detectado em {calDate.split("-").reverse().join("/")}: já existe evento cadastrado em{" "}
+                    {calConflictPrompt.conflictUnits.map((c) => c.unitName).join(", ")}.
+                  </div>
+                  <div>
+                    Escolha explicitamente como deseja prosseguir antes de gravar:
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "#92400E" }}>
+                    • <strong>Sobrescrever existentes</strong> modificará:{" "}
+                    {calConflictPrompt.allTargetUnits
+                      .map((id) => unitsById[id]?.name || unitsById[id]?.code || id)
+                      .join(", ")}
+                    <br />• <strong>Preservar existentes</strong> gravará somente em:{" "}
+                    {(() => {
+                      const cSet = new Set(calConflictPrompt.conflictUnits.map((c) => c.unitId));
+                      const remaining = calConflictPrompt.allTargetUnits.filter((id) => !cSet.has(id));
+                      return remaining.length > 0
+                        ? remaining.map((id) => unitsById[id]?.name || unitsById[id]?.code || id).join(", ")
+                        : "Nenhuma unidade adicional";
+                    })()}
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, paddingTop: 2 }}>
+                    <button
+                      type="button"
+                      onClick={() => executeCalendarSave("OVERWRITE")}
+                      style={{ ...ui.btnPrimary, background: "#B45309" }}
+                    >
+                      1. Sobrescrever eventos existentes
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => executeCalendarSave("SKIP_EXISTING")}
+                      style={ui.btnPrimary}
+                    >
+                      2. Preservar existentes e cadastrar nas demais
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCalConflictPrompt(null)}
+                      style={ui.btnSecondary}
+                    >
+                      Cancelar e revisar seleção
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div
                 style={{
                   gridColumn: "1 / -1",
@@ -794,6 +1257,9 @@ export default function RulesShiftsAndCalendarModule({
                       onClick={() => {
                         setEditingCalId(null);
                         setCalDesc("");
+                        setCalColor("AUTO");
+                        setCalFormError("");
+                        setCalConflictPrompt(null);
                       }}
                       style={ui.btnSecondary}
                     >
@@ -817,6 +1283,7 @@ export default function RulesShiftsAndCalendarModule({
                     <th style={{ ...ui.th, textAlign: "center", whiteSpace: "nowrap" }}>Data</th>
                     <th style={{ ...ui.th, textAlign: "center", whiteSpace: "nowrap" }}>Unidade</th>
                     <th style={{ ...ui.th, textAlign: "center", whiteSpace: "nowrap" }}>Tipo</th>
+                    <th style={{ ...ui.th, textAlign: "center", whiteSpace: "nowrap" }}>Cor visual</th>
                     <th style={{ ...ui.th, textAlign: "center", whiteSpace: "nowrap" }}>Regime de abertura</th>
                     <th style={{ ...ui.th, textAlign: "left" }}>Descrição</th>
                     <th style={{ ...ui.th, textAlign: "center", whiteSpace: "nowrap" }}>Escala almoço</th>
@@ -826,6 +1293,14 @@ export default function RulesShiftsAndCalendarModule({
                 <tbody>
                   {unitCalendarDays.map((c) => {
                     const meta = ABERTURA_MERCADO_META[c.openingMode] || ABERTURA_MERCADO_META.FULL_DAY;
+                    const colorKey = normalizeCalendarColorKey(c.headerColor);
+                    const colorMeta = CALENDAR_COLOR_BY_KEY[colorKey] || CALENDAR_COLOR_BY_KEY.AUTO;
+                    const dayDow = new Date(`${c.calendarDate}T12:00:00Z`).getUTCDay();
+                    const dayVis = resolveCalendarDayVisual({
+                      isoDate: c.calendarDate,
+                      dow: Number.isNaN(dayDow) ? 0 : dayDow,
+                      marketDay: c,
+                    });
                     return (
                       <tr key={c.id} style={{ borderBottom: "1px solid #e2e8f0" }}>
                         <td style={{ ...ui.td, textAlign: "center", fontWeight: 700, whiteSpace: "nowrap" }}>
@@ -835,6 +1310,34 @@ export default function RulesShiftsAndCalendarModule({
                           {unitsById[c.unitId]?.name || unitsById[c.unitId]?.code || c.unitId}
                         </td>
                         <td style={{ ...ui.td, textAlign: "center", fontSize: 11.5, whiteSpace: "nowrap" }}>{c.dayType}</td>
+                        <td style={{ ...ui.td, textAlign: "center", whiteSpace: "nowrap" }}>
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 5,
+                              padding: "2px 8px",
+                              borderRadius: 999,
+                              fontSize: 11,
+                              fontWeight: 700,
+                              background: dayVis.gridBgHex,
+                              color: dayVis.gridTextHex,
+                              border: `1px solid ${dayVis.borderHex}`,
+                            }}
+                          >
+                            <span
+                              aria-hidden="true"
+                              style={{
+                                width: 8,
+                                height: 8,
+                                borderRadius: "50%",
+                                background: dayVis.headerBgHex,
+                                display: "inline-block",
+                              }}
+                            />
+                            {colorMeta.shortLabel}
+                          </span>
+                        </td>
                         <td style={{ ...ui.td, textAlign: "center", whiteSpace: "nowrap" }}>
                           <span
                             style={{
@@ -869,6 +1372,10 @@ export default function RulesShiftsAndCalendarModule({
                                 setCalDesc(c.description);
                                 setCalHalfTime(c.halfDayClosingTime || "13:00");
                                 setCalLunch(Boolean(c.requiresLunchScale));
+                                setCalColor(normalizeCalendarColorKey(c.headerColor));
+                                setSelectedCalUnitIds([c.unitId || selectedUnitId]);
+                                setCalFormError("");
+                                setCalConflictPrompt(null);
                               }}
                               style={ui.btnSmall}
                             >

@@ -378,6 +378,7 @@ export default function App() {
       entityType,
       entityId,
       unitId,
+      unitIds = null,
       summary,
       beforeState = null,
       afterState = null,
@@ -394,8 +395,14 @@ export default function App() {
         if (permission) {
           assertPermission(activeProfile, permission);
         }
-        if (targetUnit && module !== "ESTRUTURA_ORGANIZACIONAL" && module !== "MOTOR_DE_REGRAS") {
-          assertUnitAccess(activeProfile, targetUnit);
+        if (module !== "ESTRUTURA_ORGANIZACIONAL" && module !== "MOTOR_DE_REGRAS") {
+          if (Array.isArray(unitIds) && unitIds.length > 0) {
+            for (const uId of unitIds) {
+              assertUnitAccess(activeProfile, uId);
+            }
+          } else if (targetUnit) {
+            assertUnitAccess(activeProfile, targetUnit);
+          }
         }
       } catch (permErr) {
         showToast(permErr.message, "err");
@@ -1019,6 +1026,7 @@ export default function App() {
               key={`rul_${effectiveNavItem?.id || activeModuleKey}`}
               db={db}
               selectedUnitId={effectiveUnitId}
+              availableUnits={availableUnits}
               initialTab={activeParams.initialTab || "rules"}
               currentUser={activeProfile}
               permissions={visualPermissions}

@@ -427,34 +427,20 @@ export function SchedulePrintSheet({ doc, page, idPrefix = "preview" }) {
 
           <div className="erp-print-legend-row">
             <strong style={{ color: "#0F172A" }}>CABEÇALHOS:</strong>
-            <span className="erp-print-legend-item">
-              <span
-                className="erp-print-swatch"
-                style={{ background: "#CBD5E1", border: "0.3mm solid #475569" }}
-              />
-              <span>Domingo</span>
-            </span>
-            <span className="erp-print-legend-item">
-              <span
-                className="erp-print-swatch"
-                style={{ background: "#2B5690", border: "0.3mm solid #1E3A8A" }}
-              />
-              <span>Feriado</span>
-            </span>
-            <span className="erp-print-legend-item">
-              <span
-                className="erp-print-swatch"
-                style={{ background: "#E9403C", border: "0.3mm solid #991B1B" }}
-              />
-              <span>Data Especial / Maior Movimento</span>
-            </span>
-            <span className="erp-print-legend-item">
-              <span
-                className="erp-print-swatch"
-                style={{ background: "#FDE68A", border: "0.3mm solid #B45309" }}
-              />
-              <span>Meio Expediente (1/2)</span>
-            </span>
+            {(doc.headerLegendItems || [
+              { key: "sunday", bgHex: "#CBD5E1", borderHex: "#475569", label: "Domingo" },
+              { key: "holiday", bgHex: "#2B5690", borderHex: "#1E3A8A", label: "Feriado" },
+              { key: "special_peak", bgHex: "#E9403C", borderHex: "#991B1B", label: "Oferta / Especial" },
+              { key: "half_day", bgHex: "#FDE68A", borderHex: "#B45309", label: "Meio Exp. (1/2)" },
+            ]).map((item) => (
+              <span key={item.key} className="erp-print-legend-item">
+                <span
+                  className="erp-print-swatch"
+                  style={{ background: item.bgHex, border: `0.3mm solid ${item.borderHex || "#475569"}` }}
+                />
+                <span>{item.label}</span>
+              </span>
+            ))}
             <span className="erp-print-legend-item">
               <span
                 className="erp-print-swatch"

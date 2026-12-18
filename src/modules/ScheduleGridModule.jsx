@@ -42,6 +42,10 @@ import {
 } from "../ui/index.jsx";
 import { buildSchedulePrintDocument, mapUnavailabilityEventToCellStatus } from "../domain/schedulePrintDocument.js";
 import { sortSectorsPtBr } from "../domain/sectorSort.js";
+import {
+  resolveCalendarDayVisual,
+  isOperationalSundayOrHolidayDay,
+} from "../domain/calendarVisuals.js";
 import { downloadSchedulePdf } from "../domain/schedulePdfExporter.js";
 import { ErpRepository, hasPermission } from "../services/erpRepository.js";
 import {
@@ -705,7 +709,10 @@ export default function ScheduleGridModule({
       if (["V", "LM", "INSS", "AT", "ADM", "DEM"].includes(curStatus)) return;
 
       const dow = getDayOfWeekISO(isoDate);
-      const isSundayOrHoliday = dow === 0 || Boolean(marketCalendarByDate[isoDate]);
+      const isSundayOrHoliday = isOperationalSundayOrHolidayDay({
+        dow,
+        marketDay: marketCalendarByDate[isoDate],
+      });
 
       if (
         isCellModificationNoOp({
@@ -2877,30 +2884,17 @@ export default function ScheduleGridModule({
                 {monthDates.map((d) => {
                   const dow = getDayOfWeekISO(d);
                   const mDay = marketCalendarByDate[d];
-                  const isSunday = dow === 0;
-                  const isSaturday = dow === 6;
-                  const bgHeader =
-                    mDay?.openingMode === "CLOSED"
-                      ? "#FEE2E2"
-                      : mDay?.openingMode === "HALF_DAY"
-                        ? "#FEF3C7"
-                        : mDay || isSunday
-                          ? "#DBEAFE"
-                          : isSaturday
-                            ? "#EEF2F6"
-                            : "#F8FAFC";
-                  const colorHeader =
-                    mDay?.openingMode === "CLOSED"
-                      ? "#991B1B"
-                      : mDay?.openingMode === "HALF_DAY"
-                        ? "#92400E"
-                        : mDay || isSunday
-                          ? "#1E3A8A"
-                          : "#1E293B";
+                  const visual = resolveCalendarDayVisual({
+                    isoDate: d,
+                    dow,
+                    marketDay: mDay,
+                  });
 
                   return (
                     <th
                       key={d}
+                      data-header-tone={visual.headerTone}
+                      data-header-color={visual.colorKey}
                       style={{
                         ...ui.thGrid,
                         position: "sticky",
@@ -2908,17 +2902,19 @@ export default function ScheduleGridModule({
                         zIndex: 20,
                         width: dayColWidth,
                         minWidth: dayColWidth,
-                        background: bgHeader,
-                        color: colorHeader,
+                        background: visual.gridBgHex,
+                        color: visual.gridTextHex,
+                        borderBottom: visual.isCustomColor || mDay ? `2px solid ${visual.borderHex}` : undefined,
                       }}
-                      title={
-                        mDay
-                          ? `${mDay.description} (${mDay.openingMode})`
-                          : `${DIAS_SEMANA_CURTO[dow]}, ${d}`
-                      }
+                      title={visual.tooltip}
                     >
                       <div style={{ fontSize: 10, fontWeight: 600 }}>{DIAS_SEMANA_CURTO[dow]}</div>
                       <div style={{ fontSize: 11.5, fontWeight: 700 }}>{Number(d.slice(8, 10))}</div>
+                      {visual.headerSubTag && (
+                        <div style={{ fontSize: 8.5, fontWeight: 800, lineHeight: 1 }}>
+                          {visual.headerSubTag}
+                        </div>
+                      )}
                     </th>
                   );
                 })}
@@ -3206,7 +3202,10 @@ export default function ScheduleGridModule({
                                 entry?.status || (monthEntries.length === 0 ? "EMPTY" : "T");
                               const dow = getDayOfWeekISO(d);
                               const mDay = marketCalendarByDate[d];
-                              const isSunOrHoliday = dow === 0 || Boolean(mDay);
+                              const isSunOrHoliday = isOperationalSundayOrHolidayDay({
+                                dow,
+                                marketDay: mDay,
+                              });
                               const isManual = entry?.origin === "MANUAL_OVERRIDE";
                               const cellConflicts = conflictsByEmpDate[emp.id]?.[d] || [];
                               const hasBlockingErr = cellConflicts.some(

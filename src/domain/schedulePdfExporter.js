@@ -722,74 +722,55 @@ function renderSchedulePageContentStream(doc, page) {
     colorHex: "#1E293B",
   });
 
-  // Linha 2 da Legenda: Cores dos cabeçalhos de data + Faixas de férias/afastamento
+  // Linha 2 da Legenda: Cores dos cabeçalhos de data (dinâmicas conforme cores utilizadas) + Faixas de férias/afastamento
   const row2Y = footerTop + 4.45;
   drawText(cmds, pageH, "CABEÇALHOS:", left + 2.0, row2Y + 2.0, {
     font: "F2",
-    sizePt: 5.3,
+    sizePt: 5.1,
     colorHex: "#0F172A",
   });
 
-  // Domingo (Cinza)
-  drawRect(cmds, pageH, left + 19.5, row2Y, 2.8, 2.3, {
-    fillHex: "#CBD5E1",
-    strokeHex: "#475569",
-    lineWidthPt: 0.35,
-  });
-  drawText(cmds, pageH, "Domingo", left + 23.0, row2Y + 1.9, {
-    font: "F1",
-    sizePt: 5.2,
-    colorHex: "#1E293B",
-  });
+  const legendItems =
+    Array.isArray(doc.headerLegendItems) && doc.headerLegendItems.length > 0
+      ? doc.headerLegendItems
+      : [
+          { bgHex: "#CBD5E1", borderHex: "#475569", label: "Domingo" },
+          { bgHex: "#2B5690", borderHex: "#1E3A8A", label: "Feriado" },
+          { bgHex: "#E9403C", borderHex: "#991B1B", label: "Oferta / Especial" },
+          { bgHex: "#FDE68A", borderHex: "#B45309", label: "Meio Exp. (1/2)" },
+        ];
 
-  // Feriado (Azul)
-  drawRect(cmds, pageH, left + 35.0, row2Y, 2.8, 2.3, {
-    fillHex: "#2B5690",
-    strokeHex: "#1E3A8A",
-    lineWidthPt: 0.35,
-  });
-  drawText(cmds, pageH, "Feriado", left + 38.5, row2Y + 1.9, {
-    font: "F1",
-    sizePt: 5.2,
-    colorHex: "#1E293B",
-  });
-
-  // Data Especial / Maior Movimento (Vermelho)
-  drawRect(cmds, pageH, left + 49.0, row2Y, 2.8, 2.3, {
-    fillHex: "#E9403C",
-    strokeHex: "#991B1B",
-    lineWidthPt: 0.35,
-  });
-  drawText(cmds, pageH, "Data Especial / Pico", left + 52.5, row2Y + 1.9, {
-    font: "F1",
-    sizePt: 5.2,
-    colorHex: "#1E293B",
-  });
-
-  // Meio Expediente (Âmbar)
-  drawRect(cmds, pageH, left + 74.5, row2Y, 2.8, 2.3, {
-    fillHex: "#FDE68A",
-    strokeHex: "#B45309",
-    lineWidthPt: 0.35,
-  });
-  drawText(cmds, pageH, "Meio Expediente (1/2)", left + 78.0, row2Y + 1.9, {
-    font: "F1",
-    sizePt: 5.2,
-    colorHex: "#1E293B",
-  });
+  let curX = left + 18.8;
+  const maxLegendX = right - 120.0;
+  for (const item of legendItems) {
+    const labelW = estimateHelveticaWidthPt(item.label, 5.0, false) / PT_PER_MM;
+    if (curX + 3.2 + labelW > maxLegendX) break;
+    drawRect(cmds, pageH, curX, row2Y, 2.5, 2.2, {
+      fillHex: item.bgHex,
+      strokeHex: item.borderHex || "#475569",
+      lineWidthPt: 0.35,
+    });
+    drawText(cmds, pageH, item.label, curX + 3.1, row2Y + 1.85, {
+      font: "F1",
+      sizePt: 5.0,
+      colorHex: "#1E293B",
+    });
+    curX += 3.1 + labelW + 2.6;
+  }
 
   // Faixas de Férias, Atestado e Afastamentos
-  drawRect(cmds, pageH, left + 103.5, row2Y, 3.6, 2.3, {
+  const absStartX = Math.max(curX + 1.5, left + 104.0);
+  drawRect(cmds, pageH, absStartX, row2Y, 3.2, 2.2, {
     fillHex: "#FEF3C7",
     strokeHex: "#B45309",
     lineWidthPt: 0.4,
   });
-  drawRect(cmds, pageH, left + 107.7, row2Y, 3.6, 2.3, {
+  drawRect(cmds, pageH, absStartX + 3.7, row2Y, 3.2, 2.2, {
     fillHex: "#FFEDD5",
     strokeHex: "#C2410C",
     lineWidthPt: 0.4,
   });
-  drawRect(cmds, pageH, left + 111.9, row2Y, 3.6, 2.3, {
+  drawRect(cmds, pageH, absStartX + 7.4, row2Y, 3.2, 2.2, {
     fillHex: "#EDE9FE",
     strokeHex: "#5B21B6",
     lineWidthPt: 0.4,
@@ -797,12 +778,12 @@ function renderSchedulePageContentStream(doc, page) {
   drawText(
     cmds,
     pageH,
-    "Faixas: Férias / Atestado (AT) / Licença-Maternidade / INSS / Admissão-Deslig.",
-    left + 116.3,
-    row2Y + 1.9,
+    "Faixas: Férias / Atestado (AT) / LM / INSS",
+    absStartX + 11.4,
+    row2Y + 1.85,
     {
       font: "F1",
-      sizePt: 5.1,
+      sizePt: 5.0,
       colorHex: "#1E293B",
     }
   );

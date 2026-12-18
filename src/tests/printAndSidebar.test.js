@@ -21,8 +21,14 @@ import {
 import {
   calculateEmployeeMonthlyWorkload,
   computeEmployeeRotationRanks,
+  generateEmployeeScheduleForMonth,
 } from "../domain/scheduleEngine.js";
 import { sortSectorsPtBr } from "../domain/sectorSort.js";
+import {
+  CALENDAR_COLOR_OPTIONS,
+  isOperationalSundayOrHolidayDay,
+  resolveCalendarDayVisual,
+} from "../domain/calendarVisuals.js";
 import { generateSchedulePdfBytes } from "../domain/schedulePdfExporter.js";
 import { NAV_GROUPS, filterNavGroupsByPermissions } from "../layout/navigation.js";
 
@@ -902,4 +908,98 @@ test("PRT-09: Ordenação alfabética pt-BR dos setores é estritamente visual e
     yearMonth: "2026-11",
   });
   assert.deepEqual(ranksAfter, ranksBefore);
+});
+
+test("PRT-10 (P2): Classificação visual unificada do calendário, seletor de 6 cores sem impacto no motor, ofertas sem intervalo indevido e legenda dinâmica no PDF", () => {
+  assert.deepEqual(
+    CALENDAR_COLOR_OPTIONS.map((c) => c.key),
+    ["AUTO", "BLUE", "RED", "GREEN", "YELLOW", "PURPLE"]
+  );
+
+  // Oferta crítica em dia útil sem requiresLunchScale NÃO é tratada como domingo/feriado
+  const offerDay = {
+    calendarDate: "2027-01-12",
+    dayType: "CRITICAL_OFFER",
+    openingMode: "FULL_DAY",
+    description: "Quarta do Hortifrúti",
+    requiresLunchScale: false,
+  };
+  assert.equal(isOperationalSundayOrHolidayDay({ dow: 2, marketDay: offerDay }), false);
+  const offerVis = resolveCalendarDayVisual({ isoDate: "2027-01-12", dow: 2, marketDay: offerDay });
+  assert.equal(offerVis.headerTone, "special_peak");
+  assert.equal(offerVis.headerBgHex, "#E9403C");
+  assert.equal(offerVis.gridBgHex, "#FEE2E2");
+  assert.equal(offerVis.isSunOrHoliday, false);
+
+  // Oferta com requiresLunchScale = true respeita a regra operacional
+  assert.equal(
+    isOperationalSundayOrHolidayDay({ dow: 2, marketDay: { ...offerDay, requiresLunchScale: true } }),
+    true
+  );
+
+  // Cor personalizada (PURPLE) preserva indicadores FECH e 1/2
+  const closedPurple = resolveCalendarDayVisual({
+    isoDate: "2027-01-01",
+    dow: 5,
+    marketDay: { calendarDate: "2027-01-01", dayType: "HOLIDAY", openingMode: "CLOSED", headerColor: "PURPLE" },
+  });
+  assert.equal(closedPurple.headerBgHex, "#6D28D9");
+  assert.equal(closedPurple.headerSubTag, "FECH");
+  assert.equal(closedPurple.isClosedMarket, true);
+
+  const halfGreen = resolveCalendarDayVisual({
+    isoDate: "2027-01-20",
+    dow: 3,
+    marketDay: { calendarDate: "2027-01-20", dayType: "CRITICAL_OFFER", openingMode: "HALF_DAY", headerColor: "GREEN" },
+  });
+  assert.equal(halfGreen.headerBgHex, "#15803D");
+  assert.equal(halfGreen.headerSubTag, "1/2");
+  assert.equal(halfGreen.isHalfDayMarket, true);
+
+  // Cor visual NÃO altera resultados do motor de geração
+  const rulesById = {
+    R6X1: { id: "R6X1", code: "6X1", workDaysInCycle: 6, restDaysInCycle: 1, maxConsecutiveWorkDays: 6 },
+  };
+  const emp = { id: "E_CAL", homeUnitId: "LOJA_02", hireDate: "2025-01-01" };
+  const allocs = [{ id: "A1", employeeId: "E_CAL", workPositionId: "P1", unitId: "LOJA_02", sectorId: "S1", scheduleRuleId: "R6X1", startDate: "2025-01-01", endDate: null }];
+  const resAuto = generateEmployeeScheduleForMonth({
+    employee: emp,
+    yearMonth: "2027-01",
+    allocations: allocs,
+    rulesById,
+    marketCalendarByDate: { "2027-01-12": offerDay },
+  });
+  const resPurple = generateEmployeeScheduleForMonth({
+    employee: emp,
+    yearMonth: "2027-01",
+    allocations: allocs,
+    rulesById,
+    marketCalendarByDate: { "2027-01-12": { ...offerDay, headerColor: "PURPLE" } },
+  });
+  assert.deepEqual(resPurple.entries, resAuto.entries, "Cor visual não pode alterar nenhum lançamento gerado pelo motor");
+
+  // Documento impresso e PDF refletem cor personalizada (GREEN / PURPLE) e legenda dinâmica
+  const db = createFictitiousScheduleTestDb({
+    unitId: "LOJA_02",
+    yearMonth: "2026-11",
+    employeesPerSector: [2, 0, 0, 0],
+    vacantPerSector: 0,
+  });
+  db.marketCalendarDays.push({
+    id: "CAL_GREEN_10",
+    unitId: "LOJA_02",
+    calendarDate: "2026-11-10",
+    dayType: "CRITICAL_OFFER",
+    openingMode: "FULL_DAY",
+    description: "Festival Verde",
+    requiresLunchScale: false,
+    headerColor: "GREEN",
+  });
+  const doc = buildSchedulePrintDocument({ db, unitId: "LOJA_02", yearMonth: "2026-11" });
+  const day10 = doc.days.find((d) => d.isoDate === "2026-11-10");
+  assert.equal(day10.headerBgHex, "#15803D");
+  assert.equal(day10.isSunOrHoliday, false);
+  assert.ok(doc.headerLegendItems.some((it) => it.key === "custom_GREEN"));
+  const pdfText = Buffer.from(generateSchedulePdfBytes(doc)).toString("latin1");
+  assert.ok(pdfText.includes("Evento \\(Verde\\)"), "Legenda dinâmica do PDF inclui cor personalizada utilizada");
 });

@@ -29,6 +29,10 @@ import {
   FAIXAS_ALMOCO_DOMINGO,
 } from "./scheduleEngine.js";
 import { sortSectorsPtBr } from "./sectorSort.js";
+import {
+  resolveCalendarDayVisual,
+  buildHeaderLegendItems,
+} from "./calendarVisuals.js";
 
 export const PRINT_GEOMETRY_MM = {
   pageWidthMm: 297.0,
@@ -161,116 +165,11 @@ export function resolveConfiguredLunchIntervals(db) {
 
 /**
  * Classifica a natureza da data exclusivamente para o cabeçalho da coluna (Seção 1.3),
- * estabelecendo regra de prioridade visual consistente quando houver múltiplas condições.
+ * delegando ao resolvedor visual unificado (`calendarVisuals.js`) para garantir
+ * consistência integral entre Grade Mensal, Pré-Visualização, Impressão e PDF.
  */
 export function resolveDayHeaderClassification({ isoDate, dow, marketDay }) {
-  const isSunday = dow === 0;
-  const isSaturday = dow === 6;
-  const dayType = String(marketDay?.dayType || "").toUpperCase();
-  const openingMode = String(marketDay?.openingMode || "").toUpperCase();
-  const isHalfDayMarket = openingMode === "HALF_DAY";
-  const isClosedMarket = openingMode === "CLOSED";
-  const isPeakOrSpecial =
-    dayType === "CRITICAL_OFFER" ||
-    dayType === "PAYDAY" ||
-    dayType === "SPECIAL" ||
-    dayType === "HIGH_TRAFFIC";
-  const isHoliday =
-    dayType === "HOLIDAY" ||
-    dayType === "OPTIONAL_HOLIDAY" ||
-    (Boolean(marketDay) && !isPeakOrSpecial && dayType !== "SUNDAY");
-
-  // Prioridade visual consistente:
-  // 1. Unidade Fechada -> Vinho escuro (#7F1D1D)
-  // 2. Data Especial / Maior Movimento -> Vermelho União (#E9403C)
-  // 3. Feriado -> Azul União (#2B5690)
-  // 4. Meio Expediente Geral -> Âmbar (#FDE68A)
-  // 5. Domingo -> Cinza (#CBD5E1)
-  // 6. Dia Normal -> Neutro (#F8FAFC)
-  if (isClosedMarket) {
-    return {
-      headerTone: "closed",
-      headerBgHex: "#7F1D1D",
-      headerTextHex: "#FFFFFF",
-      headerSubTag: "FECH",
-      isSunOrHoliday: true,
-      isHalfDayMarket: false,
-      isClosedMarket: true,
-      tooltip: marketDay?.description
-        ? `${marketDay.description} (Unidade Fechada)`
-        : `Unidade Fechada (${isoDate})`,
-    };
-  }
-
-  if (isPeakOrSpecial) {
-    return {
-      headerTone: "special_peak",
-      headerBgHex: "#E9403C",
-      headerTextHex: "#FFFFFF",
-      headerSubTag: isHalfDayMarket ? "1/2" : "",
-      isSunOrHoliday: isSunday || Boolean(marketDay),
-      isHalfDayMarket,
-      isClosedMarket: false,
-      tooltip: marketDay?.description
-        ? `${marketDay.description}${isHalfDayMarket ? " · Meio Expediente" : ""}`
-        : `Data Especial / Maior Movimento (${isoDate})`,
-    };
-  }
-
-  if (isHoliday) {
-    return {
-      headerTone: "holiday",
-      headerBgHex: "#2B5690",
-      headerTextHex: "#FFFFFF",
-      headerSubTag: isHalfDayMarket ? "1/2" : "",
-      isSunOrHoliday: true,
-      isHalfDayMarket,
-      isClosedMarket: false,
-      tooltip: marketDay?.description
-        ? `${marketDay.description}${isHalfDayMarket ? " · Meio Expediente" : ""}`
-        : `Feriado (${isoDate})`,
-    };
-  }
-
-  if (isHalfDayMarket) {
-    return {
-      headerTone: "half_day",
-      headerBgHex: "#FDE68A",
-      headerTextHex: "#78350F",
-      headerSubTag: "1/2",
-      isSunOrHoliday: isSunday || Boolean(marketDay),
-      isHalfDayMarket: true,
-      isClosedMarket: false,
-      tooltip: marketDay?.description
-        ? `${marketDay.description} (Meio Expediente)`
-        : `Meio Expediente (${isoDate})`,
-    };
-  }
-
-  if (isSunday || dayType === "SUNDAY") {
-    return {
-      headerTone: "sunday",
-      headerBgHex: "#CBD5E1",
-      headerTextHex: "#0F172A",
-      headerSubTag: "",
-      isSunOrHoliday: true,
-      isHalfDayMarket: false,
-      isClosedMarket: false,
-      tooltip: marketDay?.description || `Domingo (${isoDate})`,
-    };
-  }
-
-  return {
-    headerTone: "normal",
-    headerBgHex: "#F8FAFC",
-    headerTextHex: "#0F172A",
-    headerSubTag: "",
-    isSunOrHoliday: false,
-    isSaturday,
-    isHalfDayMarket: false,
-    isClosedMarket: false,
-    tooltip: `${DOW_CURTO_DOC[dow]} (${isoDate})`,
-  };
+  return resolveCalendarDayVisual({ isoDate, dow, marketDay });
 }
 
 /**
@@ -1264,6 +1163,7 @@ export function buildSchedulePrintDocument({
     emittedAtFormatted,
     fileName,
     configuredLunchIntervals,
+    headerLegendItems: buildHeaderLegendItems(days),
     days,
     totalSectors,
     totalEmployees,
