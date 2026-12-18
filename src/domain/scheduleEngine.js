@@ -313,7 +313,7 @@ export function calculateEmployeeMonthlyWorkload({
       restDaysCount += 1;
       continue;
     }
-    if (st === "V" || st === "LM" || st === "INSS") {
+    if (st === "V" || st === "LM" || st === "INSS" || st === "AT") {
       absenceOrVacationDaysCount += 1;
       continue;
     }

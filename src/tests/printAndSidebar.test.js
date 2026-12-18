@@ -15,8 +15,14 @@ import {
   buildSchedulePrintDocument,
   buildSchedulePdfFilename,
   listPrintableUnitSectors,
+  resolveFallbackDayStatus,
   wrapTextLines,
 } from "../domain/schedulePrintDocument.js";
+import {
+  calculateEmployeeMonthlyWorkload,
+  computeEmployeeRotationRanks,
+} from "../domain/scheduleEngine.js";
+import { sortSectorsPtBr } from "../domain/sectorSort.js";
 import { generateSchedulePdfBytes } from "../domain/schedulePdfExporter.js";
 import { NAV_GROUPS, filterNavGroupsByPermissions } from "../layout/navigation.js";
 
@@ -619,4 +625,281 @@ test("PRT-06: Coluna Jornada · Regra exibe regra em azul, entrada-saída padrã
   assert.ok(pdfLatin1.includes("(\\(20:04\\)) Tj"), "PDF renderiza saída c/ H.E. entre parênteses");
   assert.ok(pdfLatin1.includes("(07:00 \\226 16:20) Tj"), "PDF renderiza faixa normal quando não há H.E.");
   assert.equal(pdfLatin1.includes("(\\(16:20\\))"), false, "PDF omite parênteses quando não há H.E.");
+});
+
+test("PRT-07: Férias atravessando competências (05/01/2027 a 04/02/2027), virada de ano, fracionadas adjacentes, fallback eventType e fidelidade de versão publicada", async () => {
+  const buildCrossMonthDb = (yearMonth, { scheduleStatus = "DRAFT", extraEvents = [] } = {}) => {
+    const db = createFictitiousScheduleTestDb({
+      unitId: "LOJA_02",
+      yearMonth,
+      scheduleStatus,
+      employeesPerSector: [3, 0, 0, 0],
+      vacantPerSector: 0,
+    });
+    const empVac = db.employees[0];
+    const empFrac = db.employees[1];
+    const empYearTurn = db.employees[2];
+
+    db.unavailabilityEvents = [
+      {
+        id: "UNAV_VAC_JAN_FEV",
+        employeeId: empVac.id,
+        eventType: "VACATION",
+        startDate: "2027-01-05",
+        endDate: "2027-02-04",
+      },
+      {
+        id: "UNAV_FRAC_1",
+        employeeId: empFrac.id,
+        eventType: "VACATION",
+        startDate: "2027-01-05",
+        endDate: "2027-01-14",
+      },
+      {
+        id: "UNAV_FRAC_2",
+        employeeId: empFrac.id,
+        eventType: "VACATION",
+        startDate: "2027-01-15",
+        endDate: "2027-01-24",
+      },
+      {
+        id: "UNAV_YEAR_TURN",
+        employeeId: empYearTurn.id,
+        eventType: "VACATION",
+        startDate: "2026-12-20",
+        endDate: "2027-01-18",
+      },
+      ...extraEvents,
+    ];
+
+    // Ajusta entradas do mês conforme os eventos reais
+    db.dailyEntriesByMonth[yearMonth] = db.dailyEntriesByMonth[yearMonth].map((en) => {
+      const ev = db.unavailabilityEvents.find(
+        (u) =>
+          u.employeeId === en.employeeId &&
+          u.scheduleSyncStatus !== "PENDING_SCHEDULE_REVISION" &&
+          u.startDate <= en.workDate &&
+          u.endDate >= en.workDate
+      );
+      if (ev && ev.eventType === "VACATION") {
+        return { ...en, status: "V", lunchSlot: null };
+      }
+      return { ...en, status: en.status === "V" || en.status === "INSS" ? "T" : en.status };
+    });
+
+    return { db, empVac, empFrac, empYearTurn };
+  };
+
+  // 1) Janeiro/2027: faixa gráfica limitada a 05/01..31/01 (27 dias), texto exibe período integral 05/01/2027 A 04/02/2027
+  const jan = buildCrossMonthDb("2027-01");
+  const janDoc = buildSchedulePrintDocument({ db: jan.db, unitId: "LOJA_02", yearMonth: "2027-01" });
+  const janRows = janDoc.pages.flatMap((p) => p.blocks.flatMap((b) => b.rows));
+
+  const janVacRow = janRows.find((r) => r.employeeId === jan.empVac.id);
+  const janVacSpan = janVacRow.cellSpans.find((s) => s.status === "V");
+  assert.equal(janVacSpan.spanLength, 27, "Faixa gráfica de janeiro deve permanecer limitada aos 27 dias visíveis");
+  assert.equal(janVacSpan.startIsoDate, "2027-01-05");
+  assert.equal(janVacSpan.endIsoDate, "2027-01-31");
+  assert.equal(janVacSpan.realStartIso, "2027-01-05");
+  assert.equal(janVacSpan.realEndIso, "2027-02-04");
+  assert.equal(janVacSpan.displayText, "FÉRIAS — 05/01/2027 A 04/02/2027");
+
+  // Virada de ano (20/12/2026 a 18/01/2027) em janeiro/2027 (18 dias visíveis)
+  const janTurnRow = janRows.find((r) => r.employeeId === jan.empYearTurn.id);
+  const janTurnSpan = janTurnRow.cellSpans.find((s) => s.status === "V");
+  assert.equal(janTurnSpan.spanLength, 18);
+  assert.equal(janTurnSpan.displayText, "FÉRIAS — 20/12/2026 A 18/01/2027");
+
+  // Férias fracionadas adjacentes (05..14 e 15..24) NÃO podem ser fundidas em um único span
+  const janFracRow = janRows.find((r) => r.employeeId === jan.empFrac.id);
+  const janFracSpans = janFracRow.cellSpans.filter((s) => s.status === "V");
+  assert.equal(janFracSpans.length, 2, "Duas frações adjacentes com IDs distintos não podem ser mescladas");
+  assert.equal(janFracSpans[0].displayText, "FÉRIAS — 05/01 A 14/01");
+  assert.equal(janFracSpans[1].displayText, "FÉRIAS — 15/01 A 24/01");
+
+  const janPdf = Buffer.from(generateSchedulePdfBytes(janDoc)).toString("latin1");
+  assert.ok(janPdf.includes("05/01/2027 A 04/02/2027"), "PDF de janeiro exibe período integral cadastrado");
+  assert.ok(janPdf.includes("20/12/2026 A 18/01/2027"), "PDF de janeiro exibe virada de ano");
+
+  // 2) Fevereiro/2027: faixa gráfica limitada a 01/02..04/02 (4 dias) + rótulo compacto sem overflow + nota impressa visível com 05/01/2027 a 04/02/2027
+  const feb = buildCrossMonthDb("2027-02");
+  const febDoc = buildSchedulePrintDocument({ db: feb.db, unitId: "LOJA_02", yearMonth: "2027-02" });
+  const febRows = febDoc.pages.flatMap((p) => p.blocks.flatMap((b) => b.rows));
+  const febVacRow = febRows.find((r) => r.employeeId === feb.empVac.id);
+  const febVacSpan = febVacRow.cellSpans.find((s) => s.status === "V");
+  assert.equal(febVacSpan.spanLength, 4, "Faixa gráfica de fevereiro limitada aos 4 dias visíveis");
+  assert.equal(febVacSpan.realStartIso, "2027-01-05");
+  assert.equal(febVacSpan.realEndIso, "2027-02-04");
+  assert.equal(febVacSpan.fullRangeLabel, "05/01/2027 a 04/02/2027");
+  assert.equal(febVacSpan.needsFootnote, true);
+  assert.ok(febVacSpan.displayText.includes("05/01") && febVacSpan.displayText.includes("04/02"));
+  assert.ok(
+    febDoc.pages[0].absenceNotes.some((n) => n.text.includes("05/01/2027 a 04/02/2027")),
+    "Página de fevereiro traz nota visível com o período integral 05/01/2027 a 04/02/2027"
+  );
+
+  const febPdf = Buffer.from(generateSchedulePdfBytes(febDoc)).toString("latin1");
+  assert.ok(febPdf.includes("05/01/2027 a 04/02/2027"), "PDF de fevereiro inclui nota impressa com período integral");
+
+  const vite = await createServer({
+    cacheDir: path.join(os.tmpdir(), "uniao-erp-vite-print-vac-test"),
+    server: { middlewareMode: true, hmr: false, watch: null },
+    appType: "custom",
+    logLevel: "silent",
+  });
+  try {
+    const { SchedulePrintSheet } = await vite.ssrLoadModule(
+      "/src/modules/schedule/SchedulePrintPreviewModal.jsx"
+    );
+    const febHtml = renderToStaticMarkup(
+      createElement(SchedulePrintSheet, { doc: febDoc, page: febDoc.pages[0] })
+    );
+    assert.ok(febHtml.includes("erp-print-absence-notes"));
+    assert.ok(febHtml.includes("05/01/2027 a 04/02/2027"));
+  } finally {
+    await vite.close();
+  }
+
+  // 3) Fidelidade de versão PUBLISHED: evento alterado posteriormente (divergente das células congeladas) NÃO distorce o documento publicado
+  const pub = buildCrossMonthDb("2027-01", { scheduleStatus: "PUBLISHED" });
+  pub.db.unavailabilityEvents[0] = {
+    ...pub.db.unavailabilityEvents[0],
+    startDate: "2027-01-10",
+    endDate: "2027-01-20", // divergente das células congeladas 05/01..31/01
+  };
+  const pubDoc = buildSchedulePrintDocument({ db: pub.db, unitId: "LOJA_02", yearMonth: "2027-01" });
+  const pubVacSpan = pubDoc.pages[0].blocks[0].rows
+    .find((r) => r.employeeId === pub.empVac.id)
+    .cellSpans.find((s) => s.status === "V");
+  assert.equal(pubVacSpan.displayText, "FÉRIAS — 05/01 A 31/01", "Snapshot PUBLISHED não deve ser reconstruído com evento atual divergente");
+
+  // 4) resolveFallbackDayStatus lê eventType corretamente (VACATION -> V, MEDICAL_CERTIFICATE -> AT, NOTICE_PERIOD -> T)
+  const dummyEmp = { id: "E_FB", hireDate: "2025-01-01" };
+  assert.equal(
+    resolveFallbackDayStatus({
+      emp: dummyEmp,
+      isoDate: "2027-01-10",
+      marketDay: null,
+      unavailabilityEvents: [{ id: "U1", employeeId: "E_FB", eventType: "VACATION", startDate: "2027-01-05", endDate: "2027-01-15" }],
+    }),
+    "V"
+  );
+  assert.equal(
+    resolveFallbackDayStatus({
+      emp: dummyEmp,
+      isoDate: "2027-01-10",
+      marketDay: null,
+      unavailabilityEvents: [{ id: "U2", employeeId: "E_FB", eventType: "MEDICAL_CERTIFICATE", startDate: "2027-01-10", endDate: "2027-01-12" }],
+    }),
+    "AT"
+  );
+  assert.equal(
+    resolveFallbackDayStatus({
+      emp: dummyEmp,
+      isoDate: "2027-01-10",
+      marketDay: null,
+      unavailabilityEvents: [{ id: "U3", employeeId: "E_FB", eventType: "NOTICE_PERIOD", startDate: "2027-01-01", endDate: "2027-01-30" }],
+    }),
+    "T"
+  );
+});
+
+test("PRT-08: Atestado médico (AT) é exibido como faixa de afastamento (nunca trabalho) na impressão, PDF e carga horária, sem expor dados sensíveis", async () => {
+  const db = createFictitiousScheduleTestDb({
+    unitId: "LOJA_02",
+    yearMonth: "2027-01",
+    employeesPerSector: [2, 0, 0, 0],
+    vacantPerSector: 0,
+  });
+  const empAt = db.employees[0];
+  db.unavailabilityEvents = [
+    {
+      id: "UNAV_AT_1",
+      employeeId: empAt.id,
+      eventType: "MEDICAL_CERTIFICATE",
+      startDate: "2027-01-10",
+      endDate: "2027-01-12",
+      notes: "CID-CONFIDENCIAL-NAO-IMPRIMIR",
+    },
+  ];
+  db.dailyEntriesByMonth["2027-01"] = db.dailyEntriesByMonth["2027-01"].map((en) =>
+    en.employeeId === empAt.id && en.workDate >= "2027-01-10" && en.workDate <= "2027-01-12"
+      ? { ...en, status: "AT", lunchSlot: null }
+      : en
+  );
+
+  const empEntries = db.dailyEntriesByMonth["2027-01"].filter((e) => e.employeeId === empAt.id);
+  const wl = calculateEmployeeMonthlyWorkload({
+    employeeEntries: empEntries,
+    allocations: db.allocations,
+    shiftsById: Object.fromEntries(db.workShifts.map((s) => [s.id, s])),
+  });
+  assert.equal(wl.absenceOrVacationDaysCount, 3, "Os 3 dias de AT devem contar como ausência, nunca como trabalhados");
+
+  const doc = buildSchedulePrintDocument({ db, unitId: "LOJA_02", yearMonth: "2027-01" });
+  const row = doc.pages[0].blocks[0].rows.find((r) => r.employeeId === empAt.id);
+  const atSpan = row.cellSpans.find((s) => s.status === "AT");
+  assert.ok(atSpan, "Faixa de AT deve existir na impressão");
+  assert.equal(atSpan.variant, "SPECIAL_ABSENCE");
+  assert.equal(atSpan.isGroupableAbsence, true);
+  assert.equal(atSpan.spanLength, 3);
+  assert.equal(atSpan.displayText.includes("CID-CONFIDENCIAL"), false);
+
+  const pdfText = Buffer.from(generateSchedulePdfBytes(doc)).toString("latin1");
+  assert.ok(pdfText.includes("Atestado \\(AT\\)"), "Legenda do PDF inclui Atestado (AT)");
+  assert.equal(pdfText.includes("CID-CONFIDENCIAL"), false, "PDF nunca expõe notas médicas sensíveis");
+});
+
+test("PRT-09: Ordenação alfabética pt-BR dos setores é estritamente visual e preserva db.sectors e ranks de rotação", () => {
+  const db = createFictitiousScheduleTestDb({
+    unitId: "LOJA_02",
+    yearMonth: "2026-11",
+    employeesPerSector: [2, 2, 2, 2],
+    vacantPerSector: 0,
+  });
+  const originalOrder = db.sectors.map((s) => s.id);
+  // Adiciona setor com acento para validar collation pt-BR ("Açougue" < "Água" < "Frente" < "Mercearia" < "Padaria")
+  const ranksBefore = computeEmployeeRotationRanks({
+    employees: db.employees,
+    allocations: db.allocations,
+    workPositions: db.workPositions,
+    rulesById: Object.fromEntries(db.scheduleRules.map((r) => [r.id, r])),
+    unitId: "LOJA_02",
+    yearMonth: "2026-11",
+  });
+
+  const sortedHelper = sortSectorsPtBr([
+    { id: "S1", name: "Padaria" },
+    { id: "S2", name: "Hortifrúti" },
+    { id: "S3", name: "Água e Bebidas" },
+    { id: "S4", name: "Açougue" },
+    { id: "S5", name: "Caixa" },
+  ]);
+  assert.deepEqual(
+    sortedHelper.map((s) => s.name),
+    ["Açougue", "Água e Bebidas", "Caixa", "Hortifrúti", "Padaria"]
+  );
+
+  const printableSectors = listPrintableUnitSectors({ db, unitId: "LOJA_02", yearMonth: "2026-11" });
+  assert.deepEqual(
+    printableSectors.map((s) => s.id),
+    ["SEC_ACOUGUE", "SEC_CAIXA", "SEC_MERCEARIA", "SEC_PADARIA"]
+  );
+
+  const doc = buildSchedulePrintDocument({ db, unitId: "LOJA_02", yearMonth: "2026-11" });
+  assert.deepEqual(
+    doc.pages.flatMap((p) => p.blocks.map((b) => b.sectorId)),
+    ["SEC_ACOUGUE", "SEC_CAIXA", "SEC_MERCEARIA", "SEC_PADARIA"]
+  );
+  // Ordem original em db.sectors e ranks de rotação permanecem intactos
+  assert.deepEqual(db.sectors.map((s) => s.id), originalOrder);
+  const ranksAfter = computeEmployeeRotationRanks({
+    employees: db.employees,
+    allocations: db.allocations,
+    workPositions: db.workPositions,
+    rulesById: Object.fromEntries(db.scheduleRules.map((r) => [r.id, r])),
+    unitId: "LOJA_02",
+    yearMonth: "2026-11",
+  });
+  assert.deepEqual(ranksAfter, ranksBefore);
 });

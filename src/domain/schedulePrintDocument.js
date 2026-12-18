@@ -23,10 +23,12 @@
 import {
   listDatesInYearMonth,
   getDayOfWeekISO,
+  getUnavailabilityOnDate,
   calculateEmployeeMonthlyWorkload,
   formatShiftScheduleDisplay,
   FAIXAS_ALMOCO_DOMINGO,
 } from "./scheduleEngine.js";
+import { sortSectorsPtBr } from "./sectorSort.js";
 
 export const PRINT_GEOMETRY_MM = {
   pageWidthMm: 297.0,
@@ -87,6 +89,13 @@ export const SPECIAL_STATUS_STYLES = {
     bgHex: "#FCE7F3",
     textHex: "#831843",
     borderHex: "#9D174D",
+  },
+  AT: {
+    shortCode: "AT",
+    longTitle: "ATESTADO",
+    bgHex: "#FFEDD5",
+    textHex: "#9A3412",
+    borderHex: "#C2410C",
   },
   ADM: {
     shortCode: "ADM",
@@ -291,8 +300,8 @@ export function resolvePrintCellPresentation({ status, rawLunchSlot, day }) {
     };
   }
 
-  // 2. Férias, Licenças, Afastamentos, Pré-Admissão e Desligamento (agrupáveis em faixa horizontal)
-  if (["V", "INSS", "LM", "ADM", "DEM"].includes(status)) {
+  // 2. Férias, Licenças, Atestados, Afastamentos, Pré-Admissão e Desligamento (agrupáveis em faixa horizontal)
+  if (["V", "INSS", "LM", "AT", "ADM", "DEM"].includes(status)) {
     const meta = SPECIAL_STATUS_STYLES[status];
     return {
       isoDate: day.isoDate,
@@ -383,12 +392,67 @@ export function resolvePrintCellPresentation({ status, rawLunchSlot, day }) {
   };
 }
 
+function formatIsoDDMM(iso) {
+  if (!iso || iso.length < 10) return "";
+  return `${iso.slice(8, 10)}/${iso.slice(5, 7)}`;
+}
+
+function formatIsoDDMMYYYY(iso) {
+  if (!iso || iso.length < 10) return "";
+  return `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}`;
+}
+
+function estimateBoldLabelWidthMm(text, fontSizePt) {
+  const s = String(text || "");
+  let units = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if ("ijlI1.,:;!|' ".includes(ch)) units += 0.29;
+    else if ("ftrt()-/–—".includes(ch)) units += 0.38;
+    else if ("MW@#%&".includes(ch)) units += 0.88;
+    else if (ch >= "A" && ch <= "Z") units += 0.69;
+    else if (ch >= "0" && ch <= "9") units += 0.58;
+    else if (ch.charCodeAt(0) > 127) units += 0.62;
+    else units += 0.54;
+  }
+  const widthPt = units * fontSizePt * 1.05;
+  return (widthPt * 25.4) / 72;
+}
+
 /**
- * Agrupa visualmente células consecutivas de férias, afastamentos, licenças ou
+ * Mapeia um evento de indisponibilidade (`eventType`, com fallback legado para `type`/`reasonType`)
+ * para o código operacional de célula na escala impressa.
+ */
+export function mapUnavailabilityEventToCellStatus(ev) {
+  if (!ev) return null;
+  const t = String(ev.eventType || ev.type || ev.reasonType || "").toUpperCase();
+  if (!t || t === "NOTICE_PERIOD") return null;
+  if (t === "VACATION" || t.includes("FERIAS") || t === "V") return "V";
+  if (t === "MATERNITY_LEAVE" || t.includes("MATERN") || t === "LM") return "LM";
+  if (t === "MEDICAL_CERTIFICATE" || t.includes("ATESTADO") || t === "AT") return "AT";
+  if (
+    t === "SOCIAL_SECURITY_LEAVE" ||
+    t === "MEDICAL_LEAVE" ||
+    t === "UNPAID_LEAVE" ||
+    t.includes("INSS")
+  ) {
+    return "INSS";
+  }
+  return "INSS";
+}
+
+/**
+ * Agrupa visualmente células consecutivas de férias, atestados, afastamentos, licenças ou
  * pré-admissão/desligamento em uma faixa horizontal clara (Seção 1.4), sem alterar
  * `row.cells` nem os registros individuais de cada data.
+ *
+ * Quando a célula carrega `sourceStartDate` / `sourceEndDate` do evento original (ex.: férias
+ * que atravessam competências ou virada de ano), a faixa gráfica permanece restrita aos dias
+ * visíveis do mês, enquanto o rótulo (e eventual nota impressa em faixas curtas) exibe o
+ * período integral cadastrado. Eventos fracionados adjacentes com `sourceEventId` distintos
+ * nunca são fundidos na mesma faixa.
  */
-export function buildRowCellSpans(cells) {
+export function buildRowCellSpans(cells, { dayColWidthMm = 7.2, employeeName = "" } = {}) {
   const spans = [];
   let i = 0;
 
@@ -408,30 +472,99 @@ export function buildRowCellSpans(cells) {
       continue;
     }
 
+    const firstEventId = first.sourceEventId || null;
     let j = i + 1;
     while (
       j < cells.length &&
       cells[j].isGroupableAbsence &&
-      cells[j].status === first.status
+      cells[j].status === first.status &&
+      (cells[j].sourceEventId || null) === firstEventId
     ) {
       j += 1;
     }
 
     const spanLength = j - i;
     const last = cells[j - 1];
-    const startDD = first.isoDate.slice(8, 10);
-    const startMM = first.isoDate.slice(5, 7);
-    const endDD = last.isoDate.slice(8, 10);
-    const endMM = last.isoDate.slice(5, 7);
     const meta = SPECIAL_STATUS_STYLES[first.status] || SPECIAL_STATUS_STYLES.V;
 
-    let bannerText = meta.shortCode;
-    if (spanLength >= 6) {
+    const realStartIso = first.sourceStartDate || first.isoDate;
+    const realEndIso = last.sourceEndDate || last.isoDate;
+    const isCrossPeriod =
+      realStartIso.slice(0, 7) !== realEndIso.slice(0, 7) ||
+      realStartIso !== first.isoDate ||
+      realEndIso !== last.isoDate;
+
+    const startDD = realStartIso.slice(8, 10);
+    const startMM = realStartIso.slice(5, 7);
+    const endDD = realEndIso.slice(8, 10);
+    const endMM = realEndIso.slice(5, 7);
+    const fullStart = formatIsoDDMMYYYY(realStartIso);
+    const fullEnd = formatIsoDDMMYYYY(realEndIso);
+    const shortStart = formatIsoDDMM(realStartIso);
+    const shortEnd = formatIsoDDMM(realEndIso);
+    const fullRangeLabel = `${fullStart} a ${fullEnd}`;
+    const fullDescription = `${meta.longTitle}: ${fullRangeLabel}`;
+
+    const spanWidthMm = spanLength * (dayColWidthMm || 7.2);
+    const safeWidthMm = Math.max(4, spanWidthMm - 1.4);
+
+    let bannerText;
+    let fontSizePt;
+    let needsFootnote = false;
+
+    if (isCrossPeriod) {
+      const fullBanner = `${meta.longTitle} — ${fullStart} A ${fullEnd}`;
+      const mediumBanner = `${meta.longTitle} — ${shortStart} A ${shortEnd}`;
+      const compactBanner = `${meta.shortCode} ${shortStart}–${shortEnd}`;
+
+      if (estimateBoldLabelWidthMm(fullBanner, 5.8) <= safeWidthMm) {
+        bannerText = fullBanner;
+        fontSizePt = 5.8;
+        needsFootnote = false;
+      } else if (estimateBoldLabelWidthMm(fullBanner, 5.2) <= safeWidthMm) {
+        bannerText = fullBanner;
+        fontSizePt = 5.2;
+        needsFootnote = false;
+      } else if (estimateBoldLabelWidthMm(mediumBanner, 5.2) <= safeWidthMm) {
+        bannerText = mediumBanner;
+        fontSizePt = 5.2;
+        needsFootnote = true;
+      } else if (estimateBoldLabelWidthMm(compactBanner, 5.0) <= safeWidthMm) {
+        bannerText = compactBanner;
+        fontSizePt = 5.0;
+        needsFootnote = true;
+      } else {
+        bannerText = meta.shortCode;
+        fontSizePt = 5.0;
+        needsFootnote = true;
+      }
+    } else if (spanLength >= 6) {
       bannerText = `${meta.longTitle} — ${startDD}/${startMM} A ${endDD}/${endMM}`;
+      fontSizePt = 6.0;
     } else if (spanLength >= 3) {
       bannerText = `${meta.longTitle} (${startDD} A ${endDD}/${endMM})`;
+      fontSizePt = 5.4;
+      if (estimateBoldLabelWidthMm(bannerText, fontSizePt) > safeWidthMm) {
+        bannerText = `${meta.shortCode} ${startDD}–${endDD}/${endMM}`;
+        fontSizePt = 5.0;
+        if (estimateBoldLabelWidthMm(bannerText, fontSizePt) > safeWidthMm) {
+          bannerText = meta.shortCode;
+          needsFootnote = true;
+        }
+      }
     } else if (spanLength === 2) {
       bannerText = `${meta.shortCode} ${startDD}–${endDD}`;
+      fontSizePt = 5.1;
+      if (estimateBoldLabelWidthMm(bannerText, fontSizePt) > safeWidthMm) {
+        bannerText = meta.shortCode;
+        needsFootnote = true;
+      }
+    } else {
+      bannerText = meta.shortCode;
+      fontSizePt = 5.0;
+      if (first.status === "V" || first.status === "LM" || first.status === "INSS") {
+        needsFootnote = isCrossPeriod;
+      }
     }
 
     spans.push({
@@ -442,6 +575,16 @@ export function buildRowCellSpans(cells) {
       endDayIndex: j - 1,
       startIsoDate: first.isoDate,
       endIsoDate: last.isoDate,
+      realStartIso,
+      realEndIso,
+      fullRangeLabel,
+      fullDescription,
+      isCrossPeriod,
+      needsFootnote,
+      footnoteText: needsFootnote
+        ? `${employeeName ? `${employeeName}: ` : ""}${fullDescription}`
+        : null,
+      recommendedFontPt: fontSizePt,
       displayText: bannerText,
     });
 
@@ -556,7 +699,7 @@ export function listPrintableUnitSectors({ db, unitId, yearMonth }) {
   const lastDay = monthDates[monthDates.length - 1];
   const employeesById = Object.fromEntries((db.employees || []).map((e) => [e.id, e]));
 
-  return (db.sectors || [])
+  return sortSectorsPtBr(db.sectors || [])
     .map((sec) => {
       const filledPositions = (db.workPositions || []).filter((pos) => {
         if (pos.sectorId !== sec.id || pos.status === "DEACTIVATED") {
@@ -590,23 +733,111 @@ export function listPrintableUnitSectors({ db, unitId, yearMonth }) {
     .filter((s) => s.filledCount > 0);
 }
 
-function resolveFallbackDayStatus({ emp, isoDate, marketDay, unavailabilityEvents }) {
+export function resolveFallbackDayStatus({
+  emp,
+  isoDate,
+  marketDay,
+  unavailabilityEvents,
+  isPublished = false,
+}) {
   if (emp.hireDate && isoDate < emp.hireDate) return "ADM";
   if (emp.terminationDate && isoDate > emp.terminationDate) return "DEM";
 
-  const unavail = (unavailabilityEvents || []).find(
-    (ev) => ev.employeeId === emp.id && ev.startDate <= isoDate && ev.endDate >= isoDate
-  );
+  const eligibleEvents = isPublished
+    ? (unavailabilityEvents || []).filter(
+        (ev) => ev?.scheduleSyncStatus !== "PENDING_SCHEDULE_REVISION"
+      )
+    : unavailabilityEvents || [];
+
+  const unavail = getUnavailabilityOnDate(eligibleEvents, emp.id, isoDate);
   if (unavail) {
-    const t = String(unavail.type || unavail.reasonType || "").toUpperCase();
-    if (t.includes("VACATION") || t.includes("FERIAS") || t === "V") return "V";
-    if (t.includes("MATERN") || t === "LM") return "LM";
-    return "INSS";
+    const mapped = mapUnavailabilityEventToCellStatus(unavail);
+    if (mapped) return mapped;
   }
 
   if (marketDay?.openingMode === "CLOSED") return "FECHADO";
   if (marketDay?.openingMode === "HALF_DAY") return "MEIO_EXP";
   return "T";
+}
+
+/**
+ * Resolve com segurança o evento de indisponibilidade original associado a uma célula,
+ * preservando a fidelidade documental de versões já PUBLICADAS (nunca sobrescrevendo
+ * datas de um snapshot publicado se o evento atual no cadastro divergir das células congeladas).
+ */
+function resolveMatchingUnavailabilityForCell({
+  empId,
+  isoDate,
+  resolvedStatus,
+  entry,
+  unavailabilityEvents,
+  empEntriesByDate,
+  monthDates,
+  isPublished,
+}) {
+  if (!["V", "LM", "INSS", "AT"].includes(resolvedStatus)) return null;
+
+  // 1. Se a própria célula congelada carrega metadados do evento de origem, preserva fielmente
+  if (entry?.unavailabilityStartDate && entry?.unavailabilityEndDate) {
+    return {
+      sourceEventId: entry.unavailabilityEventId || null,
+      sourceStartDate: entry.unavailabilityStartDate,
+      sourceEndDate: entry.unavailabilityEndDate,
+    };
+  }
+
+  const eligibleEvents = isPublished
+    ? (unavailabilityEvents || []).filter(
+        (ev) => ev?.scheduleSyncStatus !== "PENDING_SCHEDULE_REVISION"
+      )
+    : unavailabilityEvents || [];
+
+  const matched = getUnavailabilityOnDate(eligibleEvents, empId, isoDate);
+  if (!matched) return null;
+  if (mapUnavailabilityEventToCellStatus(matched) !== resolvedStatus) return null;
+
+  // 2. Guarda de fidelidade documental em escalas PUBLICADAS:
+  //    Só associa o evento atual se todos os dias dele dentro da competência impressa
+  //    forem integralmente coerentes com as células congeladas da versão publicada,
+  //    incluindo fronteiras (evitando que um evento encurtado/editado posteriormente
+  //    quebre ou distorça a faixa congelada publicada).
+  if (isPublished && empEntriesByDate && Object.keys(empEntriesByDate).length > 0) {
+    const inMonthDates = monthDates.filter(
+      (dt) => dt >= matched.startDate && dt <= matched.endDate
+    );
+    const allMatchFrozen =
+      inMonthDates.length > 0 &&
+      inMonthDates.every((dt) => empEntriesByDate[dt]?.status === resolvedStatus);
+    if (!allMatchFrozen) {
+      return null;
+    }
+    const firstIdx = monthDates.indexOf(inMonthDates[0]);
+    const lastIdx = monthDates.indexOf(inMonthDates[inMonthDates.length - 1]);
+    if (firstIdx > 0) {
+      const prevDt = monthDates[firstIdx - 1];
+      if (empEntriesByDate[prevDt]?.status === resolvedStatus) {
+        const prevEv = getUnavailabilityOnDate(eligibleEvents, empId, prevDt);
+        if (!prevEv || mapUnavailabilityEventToCellStatus(prevEv) !== resolvedStatus) {
+          return null;
+        }
+      }
+    }
+    if (lastIdx >= 0 && lastIdx < monthDates.length - 1) {
+      const nextDt = monthDates[lastIdx + 1];
+      if (empEntriesByDate[nextDt]?.status === resolvedStatus) {
+        const nextEv = getUnavailabilityOnDate(eligibleEvents, empId, nextDt);
+        if (!nextEv || mapUnavailabilityEventToCellStatus(nextEv) !== resolvedStatus) {
+          return null;
+        }
+      }
+    }
+  }
+
+  return {
+    sourceEventId: matched.id || `${matched.eventType || "EV"}_${matched.startDate}_${matched.endDate}`,
+    sourceStartDate: matched.startDate,
+    sourceEndDate: matched.endDate,
+  };
 }
 
 /**
@@ -718,10 +949,13 @@ export function buildSchedulePrintDocument({
   const selectedSet =
     sectorScope === "SELECTED" ? new Set(selectedSectorIds || []) : null;
 
+  const isPublishedSchedule = monthlySchedule.status === "PUBLISHED";
+  const sortedSectors = sortSectorsPtBr(db?.sectors || []);
+
   // Coleta APENAS postos efetivamente ocupados por colaboradores reais (Seção 1.3),
   // incluindo colaboradores em RATEIO autorizados para a loja selecionada.
   const populatedSectors = [];
-  for (const sec of db?.sectors || []) {
+  for (const sec of sortedSectors) {
     if (selectedSet && !selectedSet.has(sec.id)) continue;
 
     const sectorRows = [];
@@ -785,16 +1019,33 @@ export function buildSchedulePrintDocument({
               isoDate: day.isoDate,
               marketDay: day.marketDay,
               unavailabilityEvents: db?.unavailabilityEvents,
+              isPublished: isPublishedSchedule,
             });
 
-        return resolvePrintCellPresentation({
+        const cellPresentation = resolvePrintCellPresentation({
           status: resolvedStatus,
           rawLunchSlot: entry?.lunchSlot,
           day,
         });
+
+        const sourceMeta = resolveMatchingUnavailabilityForCell({
+          empId: emp.id,
+          isoDate: day.isoDate,
+          resolvedStatus,
+          entry,
+          unavailabilityEvents: db?.unavailabilityEvents,
+          empEntriesByDate: entriesByEmpDate[emp.id] || null,
+          monthDates,
+          isPublished: isPublishedSchedule,
+        });
+
+        return sourceMeta ? { ...cellPresentation, ...sourceMeta } : cellPresentation;
       });
 
-      const cellSpans = buildRowCellSpans(cells);
+      const cellSpans = buildRowCellSpans(cells, {
+        dayColWidthMm,
+        employeeName: fullName,
+      });
 
       const shiftDisplay = formatShiftScheduleDisplay(shift);
       const shiftLabel = shiftDisplay.fullText;
@@ -848,7 +1099,12 @@ export function buildSchedulePrintDocument({
     }
   };
 
-  const maxBodyMm = PRINT_GEOMETRY_MM.bodyMaxHeightMm;
+  const hasAnyAbsenceNote = populatedSectors.some((sg) =>
+    sg.rows.some((r) => (r.cellSpans || []).some((sp) => sp.needsFootnote))
+  );
+  const maxBodyMm = hasAnyAbsenceNote
+    ? PRINT_GEOMETRY_MM.bodyMaxHeightMm - 6.0
+    : PRINT_GEOMETRY_MM.bodyMaxHeightMm;
   const secHdrMm = PRINT_GEOMETRY_MM.sectorHeaderHeightMm;
 
   for (const sectorGroup of populatedSectors) {
@@ -913,13 +1169,35 @@ export function buildSchedulePrintDocument({
   );
   const totalSectors = populatedSectors.length;
 
-  const pages = rawPages.map((p, idx) => ({
-    pageNumber: idx + 1,
-    totalPages,
-    blocks: p.blocks,
-    usedHeightMm: Number(p.usedHeightMm.toFixed(2)),
-    pageEmployeeCount: p.blocks.reduce((acc, b) => acc + b.rows.length, 0),
-  }));
+  const pages = rawPages.map((p, idx) => {
+    const notesSet = new Set();
+    const absenceNotes = [];
+    for (const blk of p.blocks) {
+      for (const r of blk.rows) {
+        for (const sp of r.cellSpans || []) {
+          if (sp.needsFootnote && sp.footnoteText && !notesSet.has(sp.footnoteText)) {
+            notesSet.add(sp.footnoteText);
+            absenceNotes.push({
+              employeeId: r.employeeId,
+              employeeName: r.fullName,
+              status: sp.status,
+              fullRangeLabel: sp.fullRangeLabel,
+              fullDescription: sp.fullDescription,
+              text: sp.footnoteText,
+            });
+          }
+        }
+      }
+    }
+    return {
+      pageNumber: idx + 1,
+      totalPages,
+      blocks: p.blocks,
+      usedHeightMm: Number(p.usedHeightMm.toFixed(2)),
+      pageEmployeeCount: p.blocks.reduce((acc, b) => acc + b.rows.length, 0),
+      absenceNotes,
+    };
+  });
 
   const emittedDate = emittedAtISO ? new Date(emittedAtISO) : new Date();
   const pad2 = (n) => String(n).padStart(2, "0");

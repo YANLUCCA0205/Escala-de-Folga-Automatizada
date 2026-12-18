@@ -290,8 +290,9 @@ export function SchedulePrintSheet({ doc, page, idPrefix = "preview" }) {
                           }
 
                           if (span.isGroupableAbsence) {
-                            const fontPt =
-                              span.spanLength >= 4
+                            const fontPt = span.recommendedFontPt
+                              ? `${span.recommendedFontPt}pt`
+                              : span.spanLength >= 4
                                 ? "6.0pt"
                                 : span.spanLength >= 2
                                   ? "5.4pt"
@@ -300,8 +301,10 @@ export function SchedulePrintSheet({ doc, page, idPrefix = "preview" }) {
                               <td
                                 key={span.startIsoDate || span.isoDate}
                                 colSpan={span.spanLength}
+                                title={span.fullDescription || span.displayText}
                                 className="erp-print-absence-span-cell"
                                 data-cell-variant="SPECIAL_ABSENCE"
+                                data-absence-status={span.status}
                                 style={{
                                   background: span.bgHex,
                                   color: span.textHex,
@@ -373,6 +376,15 @@ export function SchedulePrintSheet({ doc, page, idPrefix = "preview" }) {
           </tbody>
         </table>
       </div>
+
+      <div className="erp-print-sheet-bottom">
+        {/* NOTA IMPRESSA DE PERÍODOS INTEGRAIS (quando faixas curtas não comportam a data completa) */}
+        {Array.isArray(page.absenceNotes) && page.absenceNotes.length > 0 && (
+          <div className="erp-print-absence-notes" role="note" aria-label="Períodos integrais de férias e afastamentos">
+            <strong>Períodos integrais:</strong>{" "}
+            {page.absenceNotes.map((n) => n.text).join("  |  ")}
+          </div>
+        )}
 
       {/* RODAPÉ FIXO COM LEGENDA GRÁFICA REAL (Seção 1.7) E NUMERAÇÃO DE PÁGINAS */}
       <footer className="erp-print-doc-footer">
@@ -450,9 +462,13 @@ export function SchedulePrintSheet({ doc, page, idPrefix = "preview" }) {
               />
               <span
                 className="erp-print-swatch"
+                style={{ background: "#FFEDD5", border: "0.3mm solid #C2410C" }}
+              />
+              <span
+                className="erp-print-swatch"
                 style={{ background: "#EDE9FE", border: "0.3mm solid #5B21B6" }}
               />
-              <span>Faixas horizontais: Férias / Licenças / Afastamento INSS</span>
+              <span>Faixas: Férias / Atestado (AT) / Licenças / INSS</span>
             </span>
           </div>
         </div>
@@ -477,6 +493,7 @@ export function SchedulePrintSheet({ doc, page, idPrefix = "preview" }) {
           </div>
         </div>
       </footer>
+      </div>
     </section>
   );
 }

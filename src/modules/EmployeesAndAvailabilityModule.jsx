@@ -22,6 +22,7 @@ import {
   resolveUnitName,
 } from "../domain/employeeDomain.js";
 import { hasPermission } from "../services/erpRepository.js";
+import { sortSectorsPtBr } from "../domain/sectorSort.js";
 import {
   PageHeader,
   Tabs,
@@ -787,7 +788,7 @@ export default function EmployeesAndAvailabilityModule({
                       }}
                     >
                       <option value="">Todos os setores</option>
-                      {(db.sectors || []).map((s) => (
+                      {sortSectorsPtBr(db.sectors || []).map((s) => (
                         <option key={s.id} value={s.id}>
                           {s.name}
                         </option>

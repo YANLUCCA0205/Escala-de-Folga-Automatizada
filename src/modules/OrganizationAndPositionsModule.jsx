@@ -8,6 +8,7 @@ import {
   createSequentialPositions,
   STATUS_VAGA_META,
 } from "../domain/scheduleEngine.js";
+import { sortSectorsPtBr } from "../domain/sectorSort.js";
 import { hasPermission } from "../services/erpRepository.js";
 import { createUniaoModuleUi } from "../theme/uniaoTheme.js";
 import { Tabs, PageHeader, Alert } from "../ui/index.jsx";
@@ -58,6 +59,7 @@ export default function OrganizationAndPositionsModule({
 
   const units = db.units || [];
   const sectors = db.sectors || [];
+  const sortedSectors = useMemo(() => sortSectorsPtBr(db.sectors || []), [db.sectors]);
   const functionalCategories = db.functionalCategories || [];
   const roles = db.roles || [];
   const workShifts = db.workShifts || [];
@@ -1399,7 +1401,7 @@ export default function OrganizationAndPositionsModule({
               </tr>
             </thead>
             <tbody>
-              {db.sectors.map((s) => {
+              {sortedSectors.map((s) => {
                 const us = (db.unitSectors || []).find(
                   (u) => u.unitId === selectedUnitId && u.sectorId === s.id
                 );
@@ -1681,7 +1683,7 @@ export default function OrganizationAndPositionsModule({
                       : "Selecione um setor válido..."}
                   </option>
                 )}
-                {sectors.map((s) => (
+                {sortedSectors.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
                   </option>
@@ -1907,7 +1909,7 @@ export default function OrganizationAndPositionsModule({
                   style={ui.select}
                 >
                   {sectors.length === 0 && <option value="">Nenhum setor cadastrado</option>}
-                  {sectors.map((s) => (
+                  {sortedSectors.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.name}
                     </option>
@@ -2063,7 +2065,7 @@ export default function OrganizationAndPositionsModule({
                   style={{ ...ui.select, width: 190 }}
                 >
                   <option value="">Todos os Setores</option>
-                  {db.sectors.map((s) => (
+                  {sortedSectors.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.name}
                     </option>
@@ -2254,7 +2256,7 @@ export default function OrganizationAndPositionsModule({
                   }}
                   style={ui.select}
                 >
-                  {db.sectors.map((s) => (
+                  {sortedSectors.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.name}
                     </option>

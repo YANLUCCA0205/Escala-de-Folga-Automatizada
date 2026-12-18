@@ -13,6 +13,7 @@ import {
   FAIXAS_ALMOCO_DOMINGO,
 } from "../domain/scheduleEngine.js";
 import { createUniaoModuleUi } from "../theme/uniaoTheme.js";
+import { sortSectorsPtBr } from "../domain/sectorSort.js";
 
 export default function DashboardAndBiModule({
   db,
@@ -473,7 +474,7 @@ export default function DashboardAndBiModule({
               style={ui.select}
             >
               <option value="ALL">Todos os Setores</option>
-              {db.sectors.map((s) => (
+              {sortSectorsPtBr(db.sectors).map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
                 </option>

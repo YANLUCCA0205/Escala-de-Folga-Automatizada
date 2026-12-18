@@ -562,13 +562,19 @@ function renderSchedulePageContentStream(doc, page) {
         }
 
         if (span.isGroupableAbsence) {
-          // Faixa horizontal de Férias, INSS, Licença-Maternidade, Admissão ou Desligamento
+          // Faixa horizontal de Férias, Atestado, INSS, Licença-Maternidade, Admissão ou Desligamento
           drawRect(cmds, pageH, cx, cursorY, cw, rH, {
             fillHex: span.bgHex,
             strokeHex: span.borderHex || "#475569",
             lineWidthPt: 0.5,
           });
-          const labelPt = span.spanLength >= 4 ? 6.1 : span.spanLength >= 2 ? 5.5 : 5.2;
+          let labelPt =
+            span.recommendedFontPt ||
+            (span.spanLength >= 4 ? 6.0 : span.spanLength >= 2 ? 5.4 : 5.0);
+          const maxTextPt = Math.max(8, mm(cw - 1.0));
+          while (labelPt > 4.6 && estimateHelveticaWidthPt(span.displayText, labelPt, true) > maxTextPt) {
+            labelPt = Number((labelPt - 0.2).toFixed(2));
+          }
           drawText(cmds, pageH, span.displayText, cx, cursorY + rH / 2 + 0.85, {
             font: "F2",
             sizePt: labelPt,
@@ -619,8 +625,43 @@ function renderSchedulePageContentStream(doc, page) {
     }
   }
 
-  // 4. RODAPÉ COM LEGENDA GRÁFICA REAL (Seção 1.7) + NUMERAÇÃO DE PÁGINAS
+  // 4. NOTA DE PERÍODOS INTEGRAIS (quando alguma faixa gráfica da página é curta demais para o período completo)
   const footerTop = g.marginYmm + g.usableHeightMm - g.footerHeightMm;
+  const pageNotes = Array.isArray(page.absenceNotes) ? page.absenceNotes : [];
+  if (pageNotes.length > 0) {
+    const notesJoined = `Períodos integrais: ${pageNotes.map((n) => n.text).join("  |  ")}`;
+    const noteLines = [];
+    const maxCharsNote = 158;
+    let remaining = notesJoined;
+    while (remaining.length > maxCharsNote && noteLines.length < 2) {
+      let cut = remaining.lastIndexOf(" | ", maxCharsNote);
+      if (cut < 40) cut = remaining.lastIndexOf(" ", maxCharsNote);
+      if (cut < 20) cut = maxCharsNote;
+      noteLines.push(remaining.slice(0, cut).trim());
+      remaining = remaining.slice(cut).trim().replace(/^\|\s*/, "");
+    }
+    if (remaining) {
+      noteLines.push(
+        remaining.length > maxCharsNote ? `${remaining.slice(0, maxCharsNote - 1)}…` : remaining
+      );
+    }
+    const noteBoxH = noteLines.length > 1 ? 5.6 : 3.6;
+    const noteBoxTop = footerTop - noteBoxH - 0.9;
+    drawRect(cmds, pageH, left, noteBoxTop, g.usableWidthMm, noteBoxH, {
+      fillHex: "#FFFBEB",
+      strokeHex: "#D97706",
+      lineWidthPt: 0.35,
+    });
+    noteLines.forEach((line, idx) => {
+      drawText(cmds, pageH, line, left + 2.0, noteBoxTop + 2.4 + idx * 2.2, {
+        font: idx === 0 ? "F2" : "F1",
+        sizePt: 4.9,
+        colorHex: "#78350F",
+      });
+    });
+  }
+
+  // 5. RODAPÉ COM LEGENDA GRÁFICA REAL (Seção 1.7) + NUMERAÇÃO DE PÁGINAS
   drawRect(cmds, pageH, left, footerTop, g.usableWidthMm, g.footerHeightMm, {
     fillHex: "#F8FAFC",
     strokeHex: "#64748B",
@@ -737,13 +778,18 @@ function renderSchedulePageContentStream(doc, page) {
     colorHex: "#1E293B",
   });
 
-  // Faixas de Férias e Afastamentos
-  drawRect(cmds, pageH, left + 103.5, row2Y, 4.2, 2.3, {
+  // Faixas de Férias, Atestado e Afastamentos
+  drawRect(cmds, pageH, left + 103.5, row2Y, 3.6, 2.3, {
     fillHex: "#FEF3C7",
     strokeHex: "#B45309",
     lineWidthPt: 0.4,
   });
-  drawRect(cmds, pageH, left + 108.3, row2Y, 4.2, 2.3, {
+  drawRect(cmds, pageH, left + 107.7, row2Y, 3.6, 2.3, {
+    fillHex: "#FFEDD5",
+    strokeHex: "#C2410C",
+    lineWidthPt: 0.4,
+  });
+  drawRect(cmds, pageH, left + 111.9, row2Y, 3.6, 2.3, {
     fillHex: "#EDE9FE",
     strokeHex: "#5B21B6",
     lineWidthPt: 0.4,
@@ -751,12 +797,12 @@ function renderSchedulePageContentStream(doc, page) {
   drawText(
     cmds,
     pageH,
-    "Faixas horizontais: Férias / Licença-Maternidade / Afastamento INSS / Vigência Contratual",
-    left + 113.3,
+    "Faixas: Férias / Atestado (AT) / Licença-Maternidade / INSS / Admissão-Deslig.",
+    left + 116.3,
     row2Y + 1.9,
     {
       font: "F1",
-      sizePt: 5.2,
+      sizePt: 5.1,
       colorHex: "#1E293B",
     }
   );

@@ -20,6 +20,7 @@ import {
   detectFutureScheduleImpact,
   validateMonthlyScheduleChecklist,
   getActiveAllocationOnDate,
+  getUnavailabilityOnDate,
   calculateEmployeeMonthlyWorkload,
   computeEmployeeRotationRanks,
   formatShiftScheduleDisplay,
@@ -39,7 +40,8 @@ import {
   PopoverMenu,
   SearchInput,
 } from "../ui/index.jsx";
-import { buildSchedulePrintDocument } from "../domain/schedulePrintDocument.js";
+import { buildSchedulePrintDocument, mapUnavailabilityEventToCellStatus } from "../domain/schedulePrintDocument.js";
+import { sortSectorsPtBr } from "../domain/sectorSort.js";
 import { downloadSchedulePdf } from "../domain/schedulePdfExporter.js";
 import { ErpRepository, hasPermission } from "../services/erpRepository.js";
 import {
@@ -700,7 +702,7 @@ export default function ScheduleGridModule({
       if (!canEditSchedule || isLockedPublished) return;
       const curEntry = entriesByEmpDate[emp.id]?.[isoDate];
       const curStatus = curEntry?.status || "T";
-      if (["V", "LM", "INSS", "ADM", "DEM"].includes(curStatus)) return;
+      if (["V", "LM", "INSS", "AT", "ADM", "DEM"].includes(curStatus)) return;
 
       const dow = getDayOfWeekISO(isoDate);
       const isSundayOrHoliday = dow === 0 || Boolean(marketCalendarByDate[isoDate]);
@@ -927,7 +929,7 @@ export default function ScheduleGridModule({
     if (!emp || isLockedPublished) return;
     const curEntry = entriesByEmpDate[emp.id]?.[isoDate];
     const curStatus = curEntry?.status || "T";
-    if (["V", "LM", "INSS", "ADM", "DEM"].includes(curStatus)) return;
+    if (["V", "LM", "INSS", "AT", "ADM", "DEM"].includes(curStatus)) return;
 
     if (!canEditSchedule) {
       if (canSuggestSwap && (curStatus === "F" || curStatus === "A")) {
@@ -1004,10 +1006,12 @@ export default function ScheduleGridModule({
               );
               if (!alloc) continue;
 
-              // Preserva eventos obrigatórios (Admissão, Demissão, Férias/INSS, Mercado Fechado)
+              // Preserva eventos obrigatórios (Admissão, Demissão, Férias/Atestado/INSS/LM, Mercado Fechado)
               const existing = curUnitEntries.find(
                 (e) => e.employeeId === emp.id && e.workDate === isoDate
               );
+              const unavOnDate = getUnavailabilityOnDate(draft.unavailabilityEvents || [], emp.id, isoDate);
+              const unavStatus = mapUnavailabilityEventToCellStatus(unavOnDate);
               const marketDay = marketCalendarByDate[isoDate];
               let preservedStatus = null;
               if (emp.hireDate && isoDate < emp.hireDate) preservedStatus = "ADM";
@@ -1016,7 +1020,9 @@ export default function ScheduleGridModule({
                 (emp.noticePeriodEndDate && isoDate > emp.noticePeriodEndDate)
               ) {
                 preservedStatus = "DEM";
-              } else if (existing && ["V", "LM", "INSS"].includes(existing.status)) {
+              } else if (unavStatus) {
+                preservedStatus = unavStatus;
+              } else if (existing && ["V", "LM", "INSS", "AT"].includes(existing.status)) {
                 preservedStatus = existing.status;
               } else if (marketDay?.openingMode === "CLOSED") {
                 preservedStatus = "FECHADO";
@@ -1072,7 +1078,7 @@ export default function ScheduleGridModule({
         } else if (mode === "CONVERT_DRAFT") {
           const converted = curUnitEntries.map((e) => ({
             ...e,
-            origin: ["V", "LM", "INSS", "ADM", "DEM"].includes(e.status)
+            origin: ["V", "LM", "INSS", "AT", "ADM", "DEM", "FECHADO"].includes(e.status)
               ? e.origin
               : "MANUAL_OVERRIDE",
           }));
@@ -1108,7 +1114,7 @@ export default function ScheduleGridModule({
     const affectedCount = monthEntries.filter(
       (e) =>
         (!e.unitId || e.unitId === selectedUnitId) &&
-        !["V", "LM", "INSS", "ADM", "DEM", "FECHADO"].includes(e.status)
+        !["V", "LM", "INSS", "AT", "ADM", "DEM", "FECHADO"].includes(e.status)
     ).length;
 
     onMutateDb({
@@ -1431,10 +1437,12 @@ export default function ScheduleGridModule({
     return `FOLGA ${projectedDate.slice(8, 10)}/${projectedDate.slice(5, 7)}`;
   };
 
-  // Agrupa postos e colaboradores por Setor na competência selecionada
+  const sortedSectors = useMemo(() => sortSectorsPtBr(db.sectors || []), [db.sectors]);
+
+  // Agrupa postos e colaboradores por Setor na competência selecionada (ordenação visual alfabética pt-BR)
   // Inclui colaboradores em regime de RATEIO autorizados para a loja selecionada (constam em todas as lojas rateadas)
   const sectorsToRender = useMemo(() => {
-    return db.sectors
+    return sortedSectors
       .filter((sec) => !filterSectorId || sec.id === filterSectorId)
       .map((sec) => {
         const directUnitPositions = db.workPositions.filter(
@@ -1513,7 +1521,7 @@ export default function ScheduleGridModule({
       })
       .filter((group) => group.rows.length > 0);
   }, [
-    db.sectors,
+    sortedSectors,
     db.workPositions,
     db.allocations,
     db.employees,
@@ -2212,7 +2220,7 @@ export default function ScheduleGridModule({
               style={{ width: 195 }}
             >
               <option value="">Todos os setores</option>
-              {db.sectors.map((s) => (
+              {sortedSectors.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
                 </option>
@@ -2530,6 +2538,7 @@ export default function ScheduleGridModule({
                 <option value="F">Com folga normal (F)</option>
                 <option value="A">Com folga adicional (A)</option>
                 <option value="V">Em férias (FÉR)</option>
+                <option value="AT">Atestado Médico (AT)</option>
                 <option value="INSS">Afastamento INSS / LM</option>
                 <option value="EMPTY">Com células vazias (—)</option>
               </select>
@@ -2620,7 +2629,9 @@ export default function ScheduleGridModule({
             <LegendItem bg="#5B21B6" color="#ffffff" text="A · Folga adicional" />
             <LegendItem bg="#fef3c7" color="#92400e" text="1/2 · Meio expediente" />
             <LegendItem bg="#fee2e2" color="#991b1b" text="FECH · Mercado fechado" />
-            <LegendItem bg="#B91C1C" color="#ffffff" text="FÉR / LM / INSS" />
+            <LegendItem bg="#B91C1C" color="#ffffff" text="FÉR (Férias)" />
+            <LegendItem bg="#C2410C" color="#ffffff" text="AT (Atestado)" />
+            <LegendItem bg="#6D28D9" color="#ffffff" text="LM / INSS" />
             <span style={{ color: "var(--erp-ink-muted)" }}>
               Faixas de almoço (Dom/Feriado): <strong>1</strong> (09–10h) ·{" "}
               <strong>2</strong> (10–11h) · <strong>3</strong> (11–12h) ·{" "}
@@ -3180,7 +3191,7 @@ export default function ScheduleGridModule({
                                     }}
                                     title={`Competência anterior (${d}): ${st}`}
                                   >
-                                    {st === "F" ? "F" : st === "V" ? "FÉR" : prevEntry?.lunchSlot || "T"}
+                                    {st === "F" ? "F" : st === "V" ? "FÉR" : st === "AT" ? "AT" : st === "LM" || st === "INSS" ? st : prevEntry?.lunchSlot || "T"}
                                   </td>
                                 );
                               })}
@@ -3226,6 +3237,10 @@ export default function ScheduleGridModule({
                                 cellBg = "#B91C1C";
                                 cellColor = "#FFFFFF";
                                 mainBadge = "FÉR";
+                              } else if (st === "AT") {
+                                cellBg = "#C2410C";
+                                cellColor = "#FFFFFF";
+                                mainBadge = "AT";
                               } else if (st === "LM" || st === "INSS") {
                                 cellBg = "#6D28D9";
                                 cellColor = "#FFFFFF";
@@ -3790,7 +3805,7 @@ export default function ScheduleGridModule({
               Esta operação irá redefinir para <strong>Vazio (—)</strong> todos os lançamentos de trabalho e folga dos colaboradores da unidade <strong>{activeUnitObj?.name || activeUnitObj?.code || selectedUnitId}</strong> na competência <strong>{selectedYearMonth}</strong>.
               <br />
               <br />
-              ✅ <strong>Serão preservados automaticamente:</strong> Férias (`FÉR`), Licenças (`LM`/`INSS`), datas de Admissão (`ADM`), Desligamentos (`DEM`) e dias de Mercado Fechado (`FECH`).
+              ✅ <strong>Serão preservados automaticamente:</strong> Férias (`FÉR`), Atestados (`AT`), Licenças (`LM`/`INSS`), datas de Admissão (`ADM`), Desligamentos (`DEM`) e dias de Mercado Fechado (`FECH`).
               <br />
               ↩ Você poderá reverter esta ação imediatamente usando o botão <strong>Desfazer</strong>.
             </div>

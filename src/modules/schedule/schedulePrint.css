@@ -235,6 +235,25 @@
   white-space: nowrap;
 }
 
+.erp-print-sheet-bottom {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9mm;
+  flex-shrink: 0;
+}
+
+.erp-print-absence-notes {
+  border: 0.3mm solid #D97706;
+  background: #FFFBEB;
+  color: #78350F;
+  padding: 0.6mm 2.0mm;
+  font-size: 5.0pt;
+  line-height: 1.25;
+  box-sizing: border-box;
+  overflow: hidden;
+  max-height: 5.8mm;
+}
+
 .erp-print-doc-footer {
   height: 8.0mm;
   border: 0.35mm solid #64748B;
