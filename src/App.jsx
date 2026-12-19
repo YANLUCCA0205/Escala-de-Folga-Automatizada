@@ -24,6 +24,7 @@ import {
   hasPermission,
   resolveUserScopeType,
 } from "./services/erpRepository.js";
+import { createMutationQueueController } from "./services/mutationQueueController.js";
 import {
   APP_ENV_LABEL,
   getSupabaseClient,
@@ -90,14 +91,12 @@ export default function App() {
 
   // Estado operacional autorizado (carregado apenas após autenticação completa)
   const [db, setDb] = useState(null);
-  const dbRef = useRef(null);
   const [settings, setSettings] = useState({});
   const [dbLoading, setDbLoading] = useState(false);
   const [dbError, setDbError] = useState("");
-  const partitionsRef = useRef(new Map());
-  const revisionsRef = useRef(new Map());
-  const saveQueueRef = useRef(Promise.resolve());
-  const queueEpochRef = useRef(0);
+  const mutationControllerRef = useRef(null);
+  const syncSavedTimerRef = useRef(null);
+  const mutationCallbacksRef = useRef({});
 
   // Navegação e contexto global único de unidade
   const [activeNavId, setActiveNavId] = useState("schedules");
@@ -105,6 +104,7 @@ export default function App() {
   const [selectedYearMonth, setSelectedYearMonth] = useState("2026-11");
   const [previewRole, setPreviewRole] = useState(null); // estritamente visual (exclusivo MASTER)
   const [syncStatus, setSyncStatus] = useState("idle");
+  const [pendingMutationsCount, setPendingMutationsCount] = useState(0);
   const [toastMsg, setToastMsg] = useState(null);
   const [serverNotifications, setServerNotifications] = useState([]);
   const [unreadNotifCount, setUnreadNotifCount] = useState(0);
@@ -167,9 +167,8 @@ export default function App() {
           });
         }, 0);
       } else if (event === "SIGNED_OUT") {
+        mutationControllerRef.current?.clear();
         setDb(null);
-        partitionsRef.current = new Map();
-        revisionsRef.current = new Map();
         setPreviewRole(null);
         setAuthState({ gate: "unauthenticated", profile: null, blockVariant: null });
       }
@@ -193,6 +192,88 @@ export default function App() {
     }
   }, [supabaseClient]);
 
+  const getMutationController = useCallback(() => {
+    if (!mutationControllerRef.current) {
+      mutationControllerRef.current = createMutationQueueController({
+        persistMutation: ({ prevPartitionsMap, nextDb, revisionsByKey, spec }) => {
+          const auditPayload = {
+            module: spec.module,
+            action: spec.action,
+            entityType: spec.entityType,
+            entityId: spec.entityId,
+            unitId: spec.targetUnit || null,
+            summary: spec.summary,
+            beforeState: spec.beforeState,
+            afterState: spec.afterState,
+          };
+          if (spec.atomicMode === "admit") {
+            return ErpRepository.admitEmployeeAtomic({
+              client: supabaseClient,
+              personalData: spec.personalData,
+              prevPartitionsMap,
+              nextDb,
+              revisionsByKey,
+              auditPayload,
+            });
+          }
+          if (spec.atomicMode === "delete" && spec.entityId) {
+            return ErpRepository.deleteEmployeeAtomic({
+              client: supabaseClient,
+              employeeId: String(spec.entityId),
+              unitId: spec.targetUnit || "",
+              prevPartitionsMap,
+              nextDb,
+              revisionsByKey,
+              auditPayload,
+            });
+          }
+          return ErpRepository.saveMutation({
+            client: supabaseClient,
+            prevPartitionsMap,
+            nextDb,
+            revisionsByKey,
+            auditPayload,
+          });
+        },
+        onDbChange: (nextDb) => {
+          setDb(nextDb);
+        },
+        onSyncStateChange: (nextSync) => {
+          setPendingMutationsCount(Number(nextSync.pendingCount || 0));
+          setSyncStatus(nextSync.status);
+          if (syncSavedTimerRef.current) {
+            clearTimeout(syncSavedTimerRef.current);
+            syncSavedTimerRef.current = null;
+          }
+          if (nextSync.status === "saved") {
+            syncSavedTimerRef.current = setTimeout(() => {
+              setSyncStatus((cur) => (cur === "saved" ? "idle" : cur));
+              syncSavedTimerRef.current = null;
+            }, 2000);
+          }
+        },
+        onMutationSuccess: (_saved, spec) => {
+          if (spec?.summary) mutationCallbacksRef.current.showToast?.(spec.summary, "ok");
+        },
+        onMutationError: (saveErr, _spec, info) => {
+          const baseMsg = saveErr?.message || "Falha ao sincronizar com o servidor.";
+          const suffix =
+            info?.abortedCount > 0
+              ? ` (${info.abortedCount} alteração(ões) pendente(s) cancelada(s) para manter consistência.)`
+              : "";
+          mutationCallbacksRef.current.showToast?.(`${baseMsg}${suffix}`, "err");
+        },
+        onSessionExpired: () => {
+          setAuthState({ gate: "session_expired", profile: null, blockVariant: null });
+        },
+        onReloadRequired: () => {
+          mutationCallbacksRef.current.reloadAuthorizedDatabase?.();
+        },
+      });
+    }
+    return mutationControllerRef.current;
+  }, [supabaseClient]);
+
   // Carrega partições autorizadas quando o portão liberar `authenticated`
   const reloadAuthorizedDatabase = useCallback(async () => {
     if (!supabaseClient) return;
@@ -200,17 +281,37 @@ export default function App() {
     setDbError("");
     try {
       const loaded = await ErpRepository.loadAuthorizedDatabase(supabaseClient);
-      partitionsRef.current = loaded.partitionsMap;
-      revisionsRef.current = loaded.revisionsByKey;
       setSettings(loaded.settings || {});
-      dbRef.current = loaded.db;
-      setDb(loaded.db);
+      getMutationController().hydrate({
+        db: loaded.db,
+        partitionsMap: loaded.partitionsMap,
+        revisionsByKey: loaded.revisionsByKey,
+      });
     } catch (err) {
       setDbError(err?.message || "Não foi possível carregar os dados autorizados.");
     } finally {
       setDbLoading(false);
     }
-  }, [supabaseClient]);
+  }, [supabaseClient, getMutationController]);
+
+  useEffect(() => {
+    mutationCallbacksRef.current = {
+      showToast,
+      reloadAuthorizedDatabase,
+    };
+  }, [showToast, reloadAuthorizedDatabase]);
+
+  // Alerta de proteção contra fechamento acidental da aba enquanto houver mutações na fila
+  useEffect(() => {
+    if (pendingMutationsCount <= 0) return undefined;
+    const handleBeforeUnload = (ev) => {
+      ev.preventDefault();
+      ev.returnValue = "Existem alterações pendentes de sincronização com o servidor.";
+      return ev.returnValue;
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [pendingMutationsCount]);
 
   useEffect(() => {
     if (authState.gate !== "authenticated") return;
@@ -218,11 +319,12 @@ export default function App() {
     ErpRepository.loadAuthorizedDatabase(supabaseClient)
       .then((loaded) => {
         if (!active) return;
-        partitionsRef.current = loaded.partitionsMap;
-        revisionsRef.current = loaded.revisionsByKey;
         setSettings(loaded.settings || {});
-        dbRef.current = loaded.db;
-        setDb(loaded.db);
+        getMutationController().hydrate({
+          db: loaded.db,
+          partitionsMap: loaded.partitionsMap,
+          revisionsByKey: loaded.revisionsByKey,
+        });
         setDbError("");
       })
       .catch((err) => {
@@ -231,7 +333,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [authState.gate, supabaseClient]);
+  }, [authState.gate, supabaseClient, getMutationController]);
 
   const activeProfile = authState.profile;
 
@@ -411,152 +513,21 @@ export default function App() {
         return p;
       }
 
-      let resolveMutation;
-      let rejectMutation;
-      const mutationPromise = new Promise((resolve, reject) => {
-        resolveMutation = resolve;
-        rejectMutation = reject;
+      return getMutationController().enqueue({
+        module,
+        action,
+        entityType,
+        entityId,
+        targetUnit,
+        summary,
+        beforeState,
+        afterState,
+        atomicMode,
+        personalData,
+        updater,
       });
-      // Evita UnhandledPromiseRejection em chamadores síncronos que não usam `await`
-      mutationPromise.catch(() => {});
-
-      const prevDb = dbRef.current;
-      if (!prevDb) {
-        const err = new Error("Base operacional não carregada.");
-        const p = Promise.reject(err);
-        p.catch(() => {});
-        return p;
-      }
-
-      const nextDb = structuredClone(prevDb);
-      updater(nextDb);
-      nextDb.schemaRevision = Number(nextDb.schemaRevision || 1) + 1;
-
-      if (
-        entityId &&
-        (String(action || "").includes("EXCLUIR") || String(action || "").includes("REMOVER"))
-      ) {
-        // INC-02: grava tombstones na partição de domínio correspondente (nunca em GLOBAL/structure para operações de unidade)
-        if (module === "ESTRUTURA_ORGANIZACIONAL") {
-          const tombstones = new Set(nextDb.deletedEntityIds || []);
-          tombstones.add(String(entityId));
-          nextDb.deletedEntityIds = Array.from(tombstones);
-        } else if (module === "MOTOR_DE_REGRAS") {
-          const ruleTombs = new Set(nextDb.deletedRuleEntityIds || []);
-          ruleTombs.add(String(entityId));
-          nextDb.deletedRuleEntityIds = Array.from(ruleTombs);
-        } else if (targetUnit) {
-          const kindMap = {
-            QUADRO_DE_VAGAS: "positions",
-            COLABORADORES: "employees",
-            DISPONIBILIDADE_FERIAS: "availability",
-            CALENDARIO_MERCADO: "calendar",
-          };
-          const partKind = kindMap[module];
-          if (partKind) {
-            const partKey = `${targetUnit}|${partKind}`;
-            if (!nextDb.deletedIdsByPartition) nextDb.deletedIdsByPartition = {};
-            const curTombs = new Set(nextDb.deletedIdsByPartition[partKey] || []);
-            curTombs.add(String(entityId));
-            nextDb.deletedIdsByPartition[partKey] = Array.from(curTombs);
-          }
-        }
-      }
-
-      dbRef.current = nextDb;
-      setDb(nextDb);
-      setSyncStatus("saving");
-
-      const enqueuedEpoch = queueEpochRef.current;
-      saveQueueRef.current = saveQueueRef.current
-        .catch(() => {})
-        .then(() => {
-          // REV-02: Se uma gravação anterior na fila falhou, aborta mutações dependentes obsoletas
-          if (queueEpochRef.current !== enqueuedEpoch) {
-            const abortErr = new Error("Operação cancelada automaticamente porque uma gravação anterior falhou. Recarregando estado atualizado.");
-            abortErr.code = "QUEUE_ABORTED_AFTER_ERROR";
-            throw abortErr;
-          }
-          const auditPayload = {
-            module,
-            action,
-            entityType,
-            entityId,
-            unitId: targetUnit || null,
-            summary,
-            beforeState,
-            afterState,
-          };
-          if (atomicMode === "admit") {
-            return ErpRepository.admitEmployeeAtomic({
-              client: supabaseClient,
-              personalData,
-              prevPartitionsMap: partitionsRef.current,
-              nextDb,
-              revisionsByKey: revisionsRef.current,
-              auditPayload,
-            });
-          }
-          if (atomicMode === "delete" && entityId) {
-            return ErpRepository.deleteEmployeeAtomic({
-              client: supabaseClient,
-              employeeId: String(entityId),
-              unitId: targetUnit || "",
-              prevPartitionsMap: partitionsRef.current,
-              nextDb,
-              revisionsByKey: revisionsRef.current,
-              auditPayload,
-            });
-          }
-          return ErpRepository.saveMutation({
-            client: supabaseClient,
-            prevPartitionsMap: partitionsRef.current,
-            nextDb,
-            revisionsByKey: revisionsRef.current,
-            auditPayload,
-          });
-        })
-        .then((saved) => {
-          partitionsRef.current = saved.partitionsMap;
-          revisionsRef.current = saved.revisionsByKey;
-          // REV-02: Reconcilia alterações produzidas pelo servidor (ex.: validatedEntriesHash, rebaixamento indireto)
-          if (saved.reconciledDb) {
-            dbRef.current = saved.reconciledDb;
-            setDb(saved.reconciledDb);
-          }
-          setSyncStatus("saved");
-          setTimeout(() => setSyncStatus("idle"), 2000);
-          if (summary) showToast(summary, "ok");
-          resolveMutation(saved);
-        })
-        .catch((saveErr) => {
-          if (saveErr?.code !== "QUEUE_ABORTED_AFTER_ERROR") {
-            queueEpochRef.current += 1;
-          }
-          setSyncStatus("error");
-          // Reverte estado otimista em memória caso a gravação falhe
-          if (dbRef.current && dbRef.current.schemaRevision === nextDb.schemaRevision) {
-            dbRef.current = prevDb;
-            setDb(prevDb);
-          }
-          showToast(saveErr?.message || "Falha ao sincronizar com o servidor.", "err");
-          if (saveErr?.code === "UNAUTHENTICATED") {
-            setAuthState({ gate: "session_expired", profile: null, blockVariant: null });
-          } else if (
-            saveErr?.code === "REVISION_CONFLICT" ||
-            saveErr?.code === "SCHEDULE_LOCKED" ||
-            saveErr?.code === "SCHEDULE_LOCKED_INDIRECT" ||
-            saveErr?.code === "FORBIDDEN" ||
-            saveErr?.code === "FORBIDDEN_UNIT"
-          ) {
-            reloadAuthorizedDatabase();
-          }
-          rejectMutation(saveErr);
-        });
-
-      return mutationPromise;
     },
-    [activeProfile, effectiveUnitId, supabaseClient, showToast, reloadAuthorizedDatabase]
+    [activeProfile, effectiveUnitId, showToast, getMutationController]
   );
 
   // Handlers de autenticação
@@ -632,9 +603,8 @@ export default function App() {
     try {
       await signOutSecurely(supabaseClient);
     } finally {
+      mutationControllerRef.current?.clear();
       setDb(null);
-      partitionsRef.current = new Map();
-      revisionsRef.current = new Map();
       setPreviewRole(null);
       setAuthViewMode("login");
       setAuthState({ gate: "unauthenticated", profile: null, blockVariant: null });
@@ -797,6 +767,7 @@ export default function App() {
       previewRole={previewRole}
       onClearPreviewRole={() => setPreviewRole(null)}
       syncStatus={syncStatus}
+      pendingMutationsCount={pendingMutationsCount}
       notifications={notifications}
       notificationBadgeCount={notificationBadgeCount}
       onMarkNotificationRead={async (notifId) => {
@@ -936,6 +907,7 @@ export default function App() {
               pendingSwapRequests={pendingSwapsList}
               supabaseClient={supabaseClient}
               syncStatus={syncStatus}
+              pendingMutationsCount={pendingMutationsCount}
               onMutateDb={handleMutateDb}
               onSwapRequestCreated={refreshServerNotifications}
               onReloadDatabase={reloadAuthorizedDatabase}

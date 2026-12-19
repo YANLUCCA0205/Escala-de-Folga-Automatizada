@@ -5,7 +5,7 @@
 // Construir Escala Manual, Limpar Mês, Validação em 10 Níveis e Governança Publicada
 // =============================================================================
 
-import { Fragment, useState, useMemo, useCallback, useEffect } from "react";
+import { Fragment, useState, useMemo, useCallback, useEffect, useRef } from "react";
 import {
   listDatesInYearMonth,
   getPreviousYearMonth,
@@ -16,7 +16,6 @@ import {
   isCellModificationNoOp,
   evaluateBilateralRestSwap,
   validateManualCellEdit,
-  detectFutureScheduleImpact,
   validateMonthlyScheduleChecklist,
   getActiveAllocationOnDate,
   calculateEmployeeMonthlyWorkload,
@@ -53,6 +52,8 @@ import {
   applyUnitSundayLunchRebalance,
   previewPlanningOperationScope,
   applyUnitLifecycleUpdate,
+  resolveCellOwningUnitId,
+  applyCellEditsBatchToDraft,
 } from "../domain/scheduleOperations.js";
 import SchedulePrintPreviewModal, {
   ScheduleDefaultPrintPortal,
@@ -279,10 +280,12 @@ export default function ScheduleGridModule({
   const [isExpandedFullscreen, setIsExpandedFullscreen] = useState(false);
   const [collapsedSectorIds, setCollapsedSectorIds] = useState(() => new Set());
 
-  // Modo Pincel Contextual, Popover de Célula e Histórico Undo/Redo
+  // Modo Pincel Contextual (com batching por arraste), Popover de Célula e Histórico Undo/Redo
   const [brushModeActive, setBrushModeActive] = useState(false);
   const [activeBrush, setActiveBrush] = useState("NONE");
   const [isMousePainting, setIsMousePainting] = useState(false);
+  const brushStrokeRef = useRef(new Map());
+  const [brushPreviewMap, setBrushPreviewMap] = useState({});
   const [cellPopover, setCellPopover] = useState(null); // { emp, pos, isoDate, anchorRect }
   const [undoStack, setUndoStack] = useState([]);
   const [redoStack, setRedoStack] = useState([]);
@@ -738,8 +741,8 @@ export default function ScheduleGridModule({
     setPlanningConfirmOp(null);
   };
 
-  // Aplicação explícita de status ou faixa de almoço em uma célula (Popover ou Pincel — Seções 9 e 10)
-  const applyCellModification = useCallback(
+  // Valida e prepara o descritor de edição de uma célula (usado tanto por edição pontual quanto por lote do Modo Pincel)
+  const prepareCellEditDescriptor = useCallback(
     ({
       emp,
       pos,
@@ -747,12 +750,33 @@ export default function ScheduleGridModule({
       targetStatus = null,
       targetLunchSlot = undefined,
       restoreAuto = false,
-      skipUndoSnapshot = false,
     }) => {
-      if (!canEditSchedule || isLockedPublished) return;
+      if (!canEditSchedule || isLockedPublished) return null;
       const curEntry = entriesByEmpDate[emp.id]?.[isoDate];
       const curStatus = curEntry?.status || "T";
-      if (["V", "LM", "INSS", "AT", "ADM", "DEM"].includes(curStatus)) return;
+      if (["V", "LM", "INSS", "AT", "ADM", "DEM"].includes(curStatus)) return null;
+
+      // Resolve a unidade proprietária única da partição (evita duplicação ou bloqueio silencioso em rateio)
+      const owningUnitId = resolveCellOwningUnitId({
+        currentEntry: curEntry,
+        workPosition: pos,
+        employee: emp,
+        selectedUnitId,
+      });
+
+      if (owningUnitId && owningUnitId !== selectedUnitId) {
+        const ownerHeader = (db.monthlySchedules || []).find(
+          (ms) => ms.unitId === owningUnitId && ms.yearMonth === selectedYearMonth
+        );
+        if (isScheduleLockedForEditing(ownerHeader)) {
+          const ownerName =
+            (db.units || []).find((u) => u.id === owningUnitId)?.name || owningUnitId;
+          notifyBlocked(
+            `Edição bloqueada: o colaborador ${emp.fullName} está em posto rateado cuja unidade proprietária (${ownerName}) está com a competência ${selectedYearMonth} PUBLICADA.`
+          );
+          return null;
+        }
+      }
 
       const dow = getDayOfWeekISO(isoDate);
       const isSundayOrHoliday = isOperationalSundayOrHolidayDay({
@@ -769,7 +793,7 @@ export default function ScheduleGridModule({
           isSundayOrHoliday,
         })
       ) {
-        return;
+        return null;
       }
 
       const nextStatusCandidate = targetStatus !== null ? targetStatus : curStatus;
@@ -786,178 +810,221 @@ export default function ScheduleGridModule({
         });
         if (!editValidation.allowed) {
           notifyBlocked(editValidation.message);
-          return;
+          return null;
         }
-      }
-      setValidationNotice("");
-
-      if (!skipUndoSnapshot) {
-        pushUndoSnapshot(`Edição ${emp.fullName} (${isoDate})`);
-      }
-
-      if (restoreAuto) {
-        onMutateDb({
-          permission: "EDIT_SCHEDULE",
-          module: "ESCALA_MENSAL",
-          action: "RESTAURAR_CELULA_AUTOMATICA",
-          entityType: "DAILY_SCHEDULE_ENTRY",
-          entityId: `${emp.id}_${isoDate}`,
-          unitId: selectedUnitId,
-          yearMonth: selectedYearMonth,
-          summary: `Célula de ${emp.fullName} em ${isoDate} restaurada para o cálculo automático da regra.`,
-          updater: (draft) => {
-            const list = draft.dailyEntriesByMonth[selectedYearMonth] || [];
-            const target = list.find((e) => e.employeeId === emp.id && e.workDate === isoDate);
-            if (target) {
-              target.origin = "AUTO_GENERATED";
-            }
-            const empIdx = draft.employees.findIndex((x) => x.id === emp.id);
-            const empPrev = (draft.dailyEntriesByMonth[prevYearMonth] || []).filter(
-              (e) => e.employeeId === emp.id
-            );
-            const prevCycle = (draft.cycleStates || []).find(
-              (cs) => cs.employeeId === emp.id && cs.yearMonth === prevYearMonth
-            );
-            const empCurManualMap = {};
-            list
-              .filter(
-                (e) =>
-                  e.employeeId === emp.id &&
-                  e.workDate !== isoDate &&
-                  e.origin === "MANUAL_OVERRIDE"
-              )
-              .forEach((e) => {
-                empCurManualMap[e.workDate] = e;
-              });
-
-            const res = generateEmployeeScheduleForMonth({
-              employee: emp,
-              yearMonth: selectedYearMonth,
-              allocations: draft.allocations,
-              ruleAssignments: draft.ruleAssignments || [],
-              rulesById,
-              unavailabilityEvents: draft.unavailabilityEvents,
-              marketCalendarByDate,
-              previousMonthEntries: empPrev,
-              previousCycleState: prevCycle || null,
-              employeeRotationRank: rotationRankByEmpId[emp.id] ?? Math.max(0, empIdx),
-              existingManualEntriesByDate: empCurManualMap,
-              preserveManualOverrides: true,
-            });
-            const autoForDay = res.entries.find((e) => e.workDate === isoDate);
-            if (autoForDay && target) {
-              Object.assign(target, autoForDay);
-            }
-          },
-        });
-        return;
       }
 
       const nextStatus = targetStatus !== null ? targetStatus : curStatus;
       let nextLunchSlot =
         targetLunchSlot !== undefined ? targetLunchSlot : curEntry?.lunchSlot || null;
-
       if (nextStatus !== "T" && nextStatus !== "MEIO_EXP") {
         nextLunchSlot = null;
       } else if (isSundayOrHoliday && !nextLunchSlot && targetLunchSlot === undefined) {
         nextLunchSlot = curEntry?.lunchSlot || "1";
       }
 
-      onMutateDb({
-        permission: "EDIT_SCHEDULE",
-        module: "ESCALA_MENSAL",
-        action: "EDICAO_DIRETA_CELULA",
-        entityType: "DAILY_SCHEDULE_ENTRY",
-        entityId: `${emp.id}_${isoDate}`,
-        unitId: selectedUnitId,
-        yearMonth: selectedYearMonth,
-        beforeState: curEntry || null,
-        afterState: { status: nextStatus, lunchSlot: nextLunchSlot },
-        summary: `Edição em ${isoDate} (${emp.fullName}): Status ${curStatus} → ${nextStatus}${nextLunchSlot ? ` | Almoço N 0${nextLunchSlot}` : ""}.`,
-        updater: (draft) => {
-          if (!draft.dailyEntriesByMonth[selectedYearMonth]) {
-            draft.dailyEntriesByMonth[selectedYearMonth] = [];
-          }
-          const list = draft.dailyEntriesByMonth[selectedYearMonth];
-          const idx = list.findIndex(
-            (e) =>
-              e.employeeId === emp.id &&
-              e.workDate === isoDate &&
-              (!e.unitId || e.unitId === selectedUnitId)
-          );
-          const updatedEntry = {
-            employeeId: emp.id,
-            workPositionId: pos.id,
-            unitId: pos.unitId,
-            sectorId: pos.sectorId,
-            workDate: isoDate,
-            status: nextStatus,
-            origin: "MANUAL_OVERRIDE",
-            lunchSlot: nextLunchSlot,
-            ruleId: curEntry?.ruleId || pos.defaultRuleId,
-          };
-
-          if (idx >= 0) {
-            list[idx] = updatedEntry;
-          } else {
-            list.push(updatedEntry);
-          }
-
-          // Verifica impacto em competência futura (Seção 14)
-          const nextList = draft.dailyEntriesByMonth[nextYearMonth] || [];
-          const empNextEntries = nextList.filter((e) => e.employeeId === emp.id);
-          if (empNextEntries.length > 0) {
-            const empUpdatedCur = list.filter((e) => e.employeeId === emp.id);
-            const curCycle = (draft.cycleStates || []).find(
-              (cs) => cs.employeeId === emp.id && cs.yearMonth === selectedYearMonth
-            );
-            const impact = detectFutureScheduleImpact({
-              employee: emp,
-              nextYearMonth,
-              currentNextMonthEntries: empNextEntries,
-              updatedCurrentMonthEntries: empUpdatedCur,
-              allocations: draft.allocations,
-              ruleAssignments: draft.ruleAssignments || [],
-              rulesById,
-              unavailabilityEvents: draft.unavailabilityEvents,
-              marketCalendarByDate,
-              previousCycleState: curCycle || null,
-              employeeRotationRank: rotationRankByEmpId[emp.id] ?? 0,
-            });
-
-            if (impact.isImpacted) {
-              setImpactReport(impact);
-              const nextHeader = draft.monthlySchedules.find(
-                (ms) => ms.unitId === selectedUnitId && ms.yearMonth === nextYearMonth
-              );
-              if (nextHeader && nextHeader.status !== "PUBLISHED") {
-                nextHeader.status = "IMPACTED_BY_PAST_CHANGE";
-                nextHeader.impactWarning = `Edição manual de ${emp.fullName} em ${isoDate} impacta ${impact.differences.length} dia(s) em ${nextYearMonth}.`;
-              }
-            }
-          }
-        },
-      });
+      return {
+        emp,
+        pos,
+        isoDate,
+        curEntry,
+        curStatus,
+        nextStatus,
+        nextLunchSlot,
+        restoreAuto,
+        owningUnitId,
+      };
     },
     [
       canEditSchedule,
       isLockedPublished,
       entriesByEmpDate,
-      pushUndoSnapshot,
-      marketCalendarByDate,
+      selectedUnitId,
+      selectedYearMonth,
+      db.monthlySchedules,
+      db.units,
       db.allocations,
       db.ruleAssignments,
       db.unavailabilityEvents,
+      marketCalendarByDate,
+      rulesById,
       notifyBlocked,
-      onMutateDb,
+    ]
+  );
+
+  // Persiste um lote (1 ou N células) em uma única transação de mutação (P4)
+  const commitCellEditsBatch = useCallback(
+    (descriptors, { skipUndoSnapshot = false, isBrushBatch = false } = {}) => {
+      if (!Array.isArray(descriptors) || descriptors.length === 0) return;
+      setValidationNotice("");
+
+      if (!skipUndoSnapshot) {
+        const undoLabel =
+          descriptors.length === 1
+            ? `Edição ${descriptors[0].emp.fullName} (${descriptors[0].isoDate})`
+            : `Modo Pincel (${descriptors.length} células)`;
+        pushUndoSnapshot(undoLabel);
+      }
+
+      const affectedUnitIds = Array.from(
+        new Set(descriptors.map((d) => d.owningUnitId).filter(Boolean))
+      );
+      const primaryUnitId = affectedUnitIds[0] || selectedUnitId;
+      const single = descriptors.length === 1 ? descriptors[0] : null;
+      const action = single
+        ? single.restoreAuto
+          ? "RESTAURAR_CELULA_AUTOMATICA"
+          : "EDICAO_DIRETA_CELULA"
+        : isBrushBatch
+          ? "EDICAO_EM_LOTE_PINCEL"
+          : "EDICAO_EM_LOTE_CELULAS";
+
+      const summary = single
+        ? single.restoreAuto
+          ? `Célula de ${single.emp.fullName} em ${single.isoDate} restaurada para o cálculo automático da regra.`
+          : `Edição em ${single.isoDate} (${single.emp.fullName}): Status ${single.curStatus} → ${single.nextStatus}${single.nextLunchSlot ? ` | Almoço N 0${single.nextLunchSlot}` : ""}.`
+        : `Edição em lote pelo Modo Pincel: ${descriptors.length} célula(s) atualizada(s) em ${selectedYearMonth}.`;
+
+      onMutateDb({
+        permission: "EDIT_SCHEDULE",
+        module: "ESCALA_MENSAL",
+        action,
+        entityType: single ? "DAILY_SCHEDULE_ENTRY" : "MONTHLY_SCHEDULE",
+        entityId: single
+          ? `${single.emp.id}_${single.isoDate}`
+          : `${primaryUnitId}_${selectedYearMonth}`,
+        unitId: primaryUnitId,
+        unitIds: affectedUnitIds,
+        yearMonth: selectedYearMonth,
+        beforeState: single ? single.curEntry || null : null,
+        afterState: single
+          ? { status: single.nextStatus, lunchSlot: single.nextLunchSlot, unitId: single.owningUnitId }
+          : {
+              editedCellsCount: descriptors.length,
+              unitIds: affectedUnitIds,
+              cells: descriptors.slice(0, 20).map((d) => ({
+                employeeId: d.emp.id,
+                workDate: d.isoDate,
+                status: d.restoreAuto ? "AUTO_RESTORE" : d.nextStatus,
+                lunchSlot: d.nextLunchSlot,
+              })),
+            },
+        summary,
+        updater: (draft) => {
+          const batchRes = applyCellEditsBatchToDraft({
+            draft,
+            selectedUnitId,
+            selectedYearMonth,
+            prevYearMonth,
+            nextYearMonth,
+            rulesById,
+            marketCalendarByDate,
+            rotationRankByEmpId,
+            edits: descriptors,
+          });
+          if (batchRes.impactReports.length > 0) {
+            setImpactReport(batchRes.impactReports[batchRes.impactReports.length - 1]);
+          }
+        },
+      });
+    },
+    [
+      pushUndoSnapshot,
       selectedUnitId,
       selectedYearMonth,
       prevYearMonth,
       nextYearMonth,
       rulesById,
+      marketCalendarByDate,
       rotationRankByEmpId,
+      onMutateDb,
     ]
   );
+
+  // Aplicação explícita de status ou faixa de almoço em uma célula (Popover ou Teclado — Seções 9 e 10)
+  const applyCellModification = useCallback(
+    ({
+      emp,
+      pos,
+      isoDate,
+      targetStatus = null,
+      targetLunchSlot = undefined,
+      restoreAuto = false,
+      skipUndoSnapshot = false,
+    }) => {
+      const descriptor = prepareCellEditDescriptor({
+        emp,
+        pos,
+        isoDate,
+        targetStatus,
+        targetLunchSlot,
+        restoreAuto,
+      });
+      if (!descriptor) return;
+      commitCellEditsBatch([descriptor], { skipUndoSnapshot, isBrushBatch: false });
+    },
+    [prepareCellEditDescriptor, commitCellEditsBatch]
+  );
+
+  // Acumula células durante arraste do Modo Pincel e envia tudo em 1 único lote no mouseup (P4)
+  const stageBrushCell = useCallback(
+    (emp, pos, isoDate) => {
+      if (!emp || isLockedPublished || !canEditSchedule || activeBrush === "NONE") return;
+      const curEntry = entriesByEmpDate[emp.id]?.[isoDate];
+      const curStatus = curEntry?.status || "T";
+      if (["V", "LM", "INSS", "AT", "ADM", "DEM"].includes(curStatus)) return;
+
+      let params;
+      if (activeBrush === "AUTO_RESTORE") {
+        params = { emp, pos, isoDate, restoreAuto: true };
+      } else if (activeBrush.startsWith("LUNCH_")) {
+        const slot = activeBrush.replace("LUNCH_", "");
+        params = {
+          emp,
+          pos,
+          isoDate,
+          targetStatus: curStatus === "MEIO_EXP" ? "MEIO_EXP" : "T",
+          targetLunchSlot: slot,
+        };
+      } else {
+        params = { emp, pos, isoDate, targetStatus: activeBrush };
+      }
+
+      const descriptor = prepareCellEditDescriptor(params);
+      if (!descriptor) return;
+
+      const cellKey = `${emp.id}|${isoDate}`;
+      brushStrokeRef.current.set(cellKey, descriptor);
+      setBrushPreviewMap((prev) => ({
+        ...prev,
+        [cellKey]: {
+          status: descriptor.restoreAuto ? curStatus : descriptor.nextStatus,
+          lunchSlot: descriptor.nextLunchSlot,
+          restoreAuto: descriptor.restoreAuto,
+        },
+      }));
+    },
+    [isLockedPublished, canEditSchedule, activeBrush, entriesByEmpDate, prepareCellEditDescriptor]
+  );
+
+  const flushBrushStroke = useCallback(() => {
+    setIsMousePainting(false);
+    const pendingMap = brushStrokeRef.current;
+    if (!pendingMap || pendingMap.size === 0) return;
+    const descriptors = Array.from(pendingMap.values());
+    brushStrokeRef.current = new Map();
+    setBrushPreviewMap({});
+    commitCellEditsBatch(descriptors, { skipUndoSnapshot: false, isBrushBatch: true });
+  }, [commitCellEditsBatch]);
+
+  useEffect(() => {
+    if (!isMousePainting) return undefined;
+    const handleGlobalMouseUp = () => {
+      flushBrushStroke();
+    };
+    window.addEventListener("mouseup", handleGlobalMouseUp);
+    return () => window.removeEventListener("mouseup", handleGlobalMouseUp);
+  }, [isMousePainting, flushBrushStroke]);
 
   const openSwapSuggestionModal = useCallback(
     (prefill = null) => {
@@ -978,7 +1045,7 @@ export default function ScheduleGridModule({
   );
 
   // Clique em uma célula da grade: Pincel/Popover para RH; Sugestão de Troca para Gerente/Líder (se habilitada)
-  const handleCellInteraction = (emp, pos, isoDate, ev, skipUndoSnapshot = false) => {
+  const handleCellInteraction = (emp, pos, isoDate, ev) => {
     if (!emp || isLockedPublished) return;
     const curEntry = entriesByEmpDate[emp.id]?.[isoDate];
     const curStatus = curEntry?.status || "T";
@@ -992,21 +1059,7 @@ export default function ScheduleGridModule({
     }
 
     if (activeBrush !== "NONE") {
-      if (activeBrush === "AUTO_RESTORE") {
-        applyCellModification({ emp, pos, isoDate, restoreAuto: true, skipUndoSnapshot });
-      } else if (activeBrush.startsWith("LUNCH_")) {
-        const slot = activeBrush.replace("LUNCH_", "");
-        applyCellModification({
-          emp,
-          pos,
-          isoDate,
-          targetStatus: curStatus === "MEIO_EXP" ? "MEIO_EXP" : "T",
-          targetLunchSlot: slot,
-          skipUndoSnapshot,
-        });
-      } else {
-        applyCellModification({ emp, pos, isoDate, targetStatus: activeBrush, skipUndoSnapshot });
-      }
+      stageBrushCell(emp, pos, isoDate);
       return;
     }
 
@@ -1931,7 +1984,7 @@ export default function ScheduleGridModule({
             }
           : { display: "flex", flexDirection: "column", gap: 10 }
       }
-      onMouseUp={() => setIsMousePainting(false)}
+      onMouseUp={flushBrushStroke}
     >
       {/* 1. CABEÇALHO OPERACIONAL COMPACTO */}
       {validationNotice && (
@@ -3144,15 +3197,23 @@ export default function ScheduleGridModule({
                               }
 
                               const entry = entriesByEmpDate[emp.id]?.[d];
+                              const brushPreview = brushPreviewMap[`${emp.id}|${d}`] || null;
                               const st =
-                                entry?.status || (monthEntries.length === 0 ? "EMPTY" : "T");
+                                brushPreview?.status ||
+                                entry?.status ||
+                                (monthEntries.length === 0 ? "EMPTY" : "T");
+                              const effectiveLunchSlot = brushPreview
+                                ? brushPreview.lunchSlot
+                                : entry?.lunchSlot;
                               const dow = getDayOfWeekISO(d);
                               const mDay = marketCalendarByDate[d];
                               const isSunOrHoliday = isOperationalSundayOrHolidayDay({
                                 dow,
                                 marketDay: mDay,
                               });
-                              const isManual = entry?.origin === "MANUAL_OVERRIDE";
+                              const isManual =
+                                Boolean(brushPreview && !brushPreview.restoreAuto) ||
+                                entry?.origin === "MANUAL_OVERRIDE";
                               const cellConflicts = conflictsByEmpDate[emp.id]?.[d] || [];
                               const hasBlockingErr = cellConflicts.some(
                                 (c) => c.severity === "ERROR" || c.blocking
@@ -3206,7 +3267,7 @@ export default function ScheduleGridModule({
                               const showLunchTag =
                                 (st === "T" || st === "MEIO_EXP") &&
                                 isSunOrHoliday &&
-                                entry?.lunchSlot;
+                                effectiveLunchSlot;
 
                               const conflictText =
                                 cellConflicts.length > 0
@@ -3226,12 +3287,14 @@ export default function ScheduleGridModule({
                                   onKeyDown={(ev) => handleGridCellKeyDown(ev, emp, pos, d)}
                                   onMouseDown={(ev) => {
                                     if (ev.button !== 0 || !cellInteractive) return;
-                                    if (canEditSchedule && activeBrush !== "NONE") setIsMousePainting(true);
-                                    handleCellInteraction(emp, pos, d, ev, false);
+                                    if (canEditSchedule && activeBrush !== "NONE") {
+                                      setIsMousePainting(true);
+                                    }
+                                    handleCellInteraction(emp, pos, d, ev);
                                   }}
                                   onMouseEnter={(ev) => {
                                     if (canEditSchedule && isMousePainting && activeBrush !== "NONE") {
-                                      handleCellInteraction(emp, pos, d, ev, true);
+                                      handleCellInteraction(emp, pos, d, ev);
                                     }
                                   }}
                                   style={{
@@ -3247,6 +3310,8 @@ export default function ScheduleGridModule({
                                     cursor:
                                       isLockedPublished || !cellInteractive ? "default" : "pointer",
                                     position: "relative",
+                                    outline: brushPreview ? "2px dashed #1D4ED8" : "none",
+                                    outlineOffset: brushPreview ? "-2px" : "0",
                                     boxShadow:
                                       cellConflicts.length > 0
                                         ? `inset 0 0 0 2px ${
@@ -3303,7 +3368,7 @@ export default function ScheduleGridModule({
                                           lineHeight: "14px",
                                         }}
                                       >
-                                        {entry.lunchSlot}
+                                        {effectiveLunchSlot}
                                       </span>
                                     )}
                                   </div>

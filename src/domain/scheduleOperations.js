@@ -17,6 +17,7 @@ import {
   balanceSectorSundayLunchSlots,
   computeDynamicEmploymentStatus,
   computeEmployeeRotationRanks,
+  detectFutureScheduleImpact,
   generateEmployeeScheduleForMonth,
   getActiveAllocationOnDate,
   getEffectiveRuleForDate,
@@ -1149,4 +1150,196 @@ export function applyUnavailabilityRemoveFromDraft({
     });
     targetEmp.updatedAt = new Date().toISOString();
   }
+}
+
+/**
+ * Resolve a unidade proprietária única da partição `(unitId, 'schedule', YYYY-MM)`
+ * para uma célula da grade — garantindo que colaboradores em postos rateados
+ * persistam sempre na partição dona do registro, sem duplicação entre unidades (P4).
+ */
+export function resolveCellOwningUnitId({
+  currentEntry = null,
+  workPosition = null,
+  employee = null,
+  selectedUnitId = "",
+}) {
+  return (
+    currentEntry?.unitId ||
+    workPosition?.unitId ||
+    employee?.homeUnitId ||
+    selectedUnitId ||
+    ""
+  );
+}
+
+/**
+ * Aplica um lote (1 ou N células) de edições manuais/pincel ou restaurações automáticas
+ * sobre `draft`, garantindo:
+ *   • Atualização in-place por `(employeeId, workDate)` respeitando a unidade proprietária
+ *     (nunca duplica entradas de colaboradores em rateio).
+ *   • Detecção de impacto em competência futura executada uma única vez por colaborador
+ *     afetado no lote (evita N recálculos redundantes durante arraste do Modo Pincel).
+ */
+export function applyCellEditsBatchToDraft({
+  draft,
+  selectedUnitId,
+  selectedYearMonth,
+  prevYearMonth,
+  nextYearMonth,
+  rulesById,
+  marketCalendarByDate,
+  rotationRankByEmpId = {},
+  edits = [],
+}) {
+  if (!draft.dailyEntriesByMonth[selectedYearMonth]) {
+    draft.dailyEntriesByMonth[selectedYearMonth] = [];
+  }
+  const list = draft.dailyEntriesByMonth[selectedYearMonth];
+  const affectedEmpMap = new Map();
+
+  for (const edit of edits) {
+    const {
+      emp,
+      pos,
+      isoDate,
+      nextStatus,
+      nextLunchSlot,
+      restoreAuto = false,
+      curEntry = null,
+      owningUnitId: explicitOwner = null,
+    } = edit;
+    if (!emp || !isoDate) continue;
+
+    const owningUnitId =
+      explicitOwner ||
+      resolveCellOwningUnitId({
+        currentEntry: curEntry,
+        workPosition: pos,
+        employee: emp,
+        selectedUnitId,
+      });
+
+    const idx = list.findIndex(
+      (e) =>
+        e.employeeId === emp.id &&
+        e.workDate === isoDate &&
+        (!e.unitId || e.unitId === owningUnitId || e.unitId === selectedUnitId)
+    );
+
+    if (restoreAuto) {
+      const target = idx >= 0 ? list[idx] : null;
+      if (target) {
+        target.origin = "AUTO_GENERATED";
+      }
+      const empIdx = (draft.employees || []).findIndex((x) => x.id === emp.id);
+      const empPrev = (draft.dailyEntriesByMonth[prevYearMonth] || []).filter(
+        (e) => e.employeeId === emp.id
+      );
+      const prevCycle = (draft.cycleStates || []).find(
+        (cs) => cs.employeeId === emp.id && cs.yearMonth === prevYearMonth
+      );
+      const empCurManualMap = {};
+      list
+        .filter(
+          (e) =>
+            e.employeeId === emp.id &&
+            e.workDate !== isoDate &&
+            e.origin === "MANUAL_OVERRIDE"
+        )
+        .forEach((e) => {
+          empCurManualMap[e.workDate] = e;
+        });
+
+      const res = generateEmployeeScheduleForMonth({
+        employee: emp,
+        yearMonth: selectedYearMonth,
+        allocations: draft.allocations,
+        ruleAssignments: draft.ruleAssignments || [],
+        rulesById,
+        unavailabilityEvents: draft.unavailabilityEvents,
+        marketCalendarByDate,
+        previousMonthEntries: empPrev,
+        previousCycleState: prevCycle || null,
+        employeeRotationRank: rotationRankByEmpId[emp.id] ?? Math.max(0, empIdx),
+        existingManualEntriesByDate: empCurManualMap,
+        preserveManualOverrides: true,
+      });
+      const autoForDay = res.entries.find((e) => e.workDate === isoDate);
+      if (autoForDay) {
+        const normalizedAuto = { ...autoForDay, unitId: owningUnitId };
+        if (target) {
+          Object.assign(target, normalizedAuto);
+        } else {
+          list.push(normalizedAuto);
+        }
+      }
+      affectedEmpMap.set(emp.id, { emp, owningUnitId, lastIsoDate: isoDate });
+      continue;
+    }
+
+    const updatedEntry = {
+      employeeId: emp.id,
+      workPositionId: pos?.id || curEntry?.workPositionId || null,
+      unitId: owningUnitId,
+      sectorId: pos?.sectorId || curEntry?.sectorId || null,
+      workDate: isoDate,
+      status: nextStatus,
+      origin: "MANUAL_OVERRIDE",
+      lunchSlot: nextLunchSlot,
+      ruleId: curEntry?.ruleId || pos?.defaultRuleId || null,
+    };
+
+    if (idx >= 0) {
+      list[idx] = updatedEntry;
+    } else {
+      list.push(updatedEntry);
+    }
+
+    affectedEmpMap.set(emp.id, { emp, owningUnitId, lastIsoDate: isoDate });
+  }
+
+  // Detecção de impacto futuro consolidada (1 vez por colaborador afetado no lote)
+  const impactReports = [];
+  const nextList = draft.dailyEntriesByMonth[nextYearMonth] || [];
+  if (nextList.length > 0) {
+    for (const { emp, owningUnitId, lastIsoDate } of affectedEmpMap.values()) {
+      const empNextEntries = nextList.filter((e) => e.employeeId === emp.id);
+      if (empNextEntries.length === 0) continue;
+
+      const empUpdatedCur = list.filter((e) => e.employeeId === emp.id);
+      const curCycle = (draft.cycleStates || []).find(
+        (cs) => cs.employeeId === emp.id && cs.yearMonth === selectedYearMonth
+      );
+      const impact = detectFutureScheduleImpact({
+        employee: emp,
+        nextYearMonth,
+        currentNextMonthEntries: empNextEntries,
+        updatedCurrentMonthEntries: empUpdatedCur,
+        allocations: draft.allocations,
+        ruleAssignments: draft.ruleAssignments || [],
+        rulesById,
+        unavailabilityEvents: draft.unavailabilityEvents,
+        marketCalendarByDate,
+        previousCycleState: curCycle || null,
+        employeeRotationRank: rotationRankByEmpId[emp.id] ?? 0,
+      });
+
+      if (impact.isImpacted) {
+        impactReports.push(impact);
+        const headerUnitId = owningUnitId || selectedUnitId;
+        const nextHeader = (draft.monthlySchedules || []).find(
+          (ms) => ms.unitId === headerUnitId && ms.yearMonth === nextYearMonth
+        );
+        if (nextHeader && nextHeader.status !== "PUBLISHED") {
+          nextHeader.status = "IMPACTED_BY_PAST_CHANGE";
+          nextHeader.impactWarning = `Edição manual de ${emp.fullName} em ${lastIsoDate} impacta ${impact.differences.length} dia(s) em ${nextYearMonth}.`;
+        }
+      }
+    }
+  }
+
+  return {
+    appliedCount: edits.length,
+    impactReports,
+  };
 }

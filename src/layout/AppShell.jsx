@@ -38,6 +38,7 @@ export default function AppShell({
   previewRole = null, // estritamente visual (exclusivo MASTER)
   onClearPreviewRole,
   syncStatus = "idle",
+  pendingMutationsCount = 0,
   notifications = [],
   notificationBadgeCount = null,
   onMarkNotificationRead = null,
@@ -231,7 +232,13 @@ export default function AppShell({
 
             <div className="erp-header-right">
               {/* Indicador discreto de sincronização com o banco */}
-              {syncStatus === "saving" && <Badge tone="warning">Sincronizando...</Badge>}
+              {syncStatus === "saving" && (
+                <Badge tone="warning">
+                  {pendingMutationsCount > 1
+                    ? `Sincronizando (${pendingMutationsCount} pendentes)...`
+                    : "Sincronizando..."}
+                </Badge>
+              )}
               {syncStatus === "saved" && <Badge tone="success">Sincronizado</Badge>}
               {syncStatus === "error" && <Badge tone="danger">Falha de sincronização</Badge>}
 
