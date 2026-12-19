@@ -36,6 +36,10 @@ import {
 } from "../domain/businessRulesValidator.js";
 import {
   computeUnitMonthGeneration,
+  applyUnitClearMonth,
+  applyUnitManualBuild,
+  applyUnitSundayLunchRebalance,
+  previewPlanningOperationScope,
   applyUnitLifecycleUpdate,
   applyUnavailabilitySaveToDraft,
   applyUnavailabilityRemoveFromDraft,
@@ -899,4 +903,241 @@ test("CAL-MULTI-01 (P2): Cadastro multiunidade atômico do calendário, decisão
     snapBeforeAtom["LOJA_02|calendar|"],
     "Rollback integral: LOJA_02 não pode gravar se LOJA_01 falhou no lote multiunidade"
   );
+});
+
+test("SECTOR-PLAN-01 (P3): Isolamento estrutural das 7 operações de planejamento por setor, preservação de V/LM/INSS/AT/ADM/DEM/FECHADO, transferência intra-mês e governança", async () => {
+  const { db, users, rulesById, shiftsById } = await buildThreeStoreWorld();
+
+  // Enriquece o mundo na LOJA_02 com 2 setores (SEC_OP e SEC_CAIXA), colaborador transferido no meio do mês e indisponibilidades
+  let st = await loadState(db, users.hrDirector);
+  let base = structuredClone(st.memDb);
+  base.sectors.push({ id: "SEC_CAIXA", code: "CX", name: "Frente de Loja" });
+  base.unitSectors.push({ id: "US_L2_CX", unitId: "LOJA_02", sectorId: "SEC_CAIXA", minCoverage: 1 });
+  base.workPositions.push(
+    { id: "POS_L2_CX1", unitId: "LOJA_02", sectorId: "SEC_CAIXA", roleId: "ROLE_OP", defaultShiftId: "SH_M", defaultRuleId: "R_6X1", status: "FILLED" },
+    { id: "POS_L2_CX2", unitId: "LOJA_02", sectorId: "SEC_CAIXA", roleId: "ROLE_OP", defaultShiftId: "SH_M", defaultRuleId: "R_6X1", status: "FILLED" }
+  );
+  base.employees.push(
+    { id: "EMP_CX_1", registrationCode: "F101", fullName: "Colab Caixa 1", homeUnitId: "LOJA_02", authorizedUnitIds: ["LOJA_02"], hireDate: "2025-01-01", terminationDate: null, employmentStatus: "ACTIVE" },
+    { id: "EMP_TRANS", registrationCode: "F102", fullName: "Colab Transferido", homeUnitId: "LOJA_02", authorizedUnitIds: ["LOJA_02"], hireDate: "2025-01-01", terminationDate: null, employmentStatus: "ACTIVE" }
+  );
+  base.allocations.push(
+    { id: "AL_CX_1", employeeId: "EMP_CX_1", workPositionId: "POS_L2_CX1", unitId: "LOJA_02", sectorId: "SEC_CAIXA", roleId: "ROLE_OP", workShiftId: "SH_M", scheduleRuleId: "R_6X1", startDate: "2025-01-01", endDate: null },
+    // Transferência intra-mês: EMP_TRANS atua em SEC_OP (01..15) e passa para SEC_CAIXA (16..30)
+    { id: "AL_TR_1", employeeId: "EMP_TRANS", workPositionId: "POS_L2_1", unitId: "LOJA_02", sectorId: "SEC_OP", roleId: "ROLE_OP", workShiftId: "SH_M", scheduleRuleId: "R_6X1", startDate: "2025-01-01", endDate: "2026-11-15" },
+    { id: "AL_TR_2", employeeId: "EMP_TRANS", workPositionId: "POS_L2_CX2", unitId: "LOJA_02", sectorId: "SEC_CAIXA", roleId: "ROLE_OP", workShiftId: "SH_M", scheduleRuleId: "R_6X1", startDate: "2026-11-16", endDate: null }
+  );
+  base.unavailabilityEvents.push(
+    { id: "UNAV_CX_AT", employeeId: "EMP_CX_1", eventType: "MEDICAL_CERTIFICATE", startDate: "2026-11-10", endDate: "2026-11-11" },
+    { id: "UNAV_CX_VAC", employeeId: "EMP_CX_1", eventType: "VACATION", startDate: "2026-11-20", endDate: "2026-11-26" }
+  );
+  base.marketCalendarDays.push({
+    id: "MC_L2_CLOSED",
+    unitId: "LOJA_02",
+    calendarDate: "2026-11-02",
+    dayType: "HOLIDAY",
+    openingMode: "CLOSED",
+    description: "Finados Fechado",
+  });
+
+  const monthDates = Array.from({ length: 30 }, (_, i) => `2026-11-${String(i + 1).padStart(2, "0")}`);
+  const mCalByDate = { "2026-11-02": base.marketCalendarDays[base.marketCalendarDays.length - 1] };
+
+  // Gera competência inicial completa para LOJA_02
+  const initGen = computeUnitMonthGeneration({
+    draft: base,
+    selectedUnitId: "LOJA_02",
+    selectedYearMonth: "2026-11",
+    prevYearMonth: "2026-10",
+    monthDates,
+    rulesById,
+    shiftsById,
+    marketCalendarByDate: mCalByDate,
+    shouldPreserve: false,
+  });
+  base.dailyEntriesByMonth["2026-11"] = initGen.balancedAll;
+  base.cycleStates = initGen.nextCycleStates;
+
+  // Insere intervenção manual marcante em SEC_OP (fora do escopo SEC_CAIXA) + slot manual de domingo
+  const secOpManualEntry = base.dailyEntriesByMonth["2026-11"].find(
+    (e) => e.employeeId === "EMP_L2_1" && e.workDate === "2026-11-08"
+  );
+  secOpManualEntry.status = "T";
+  secOpManualEntry.lunchSlot = "4";
+  secOpManualEntry.origin = "MANUAL_OVERRIDE";
+
+  const snapshotSecOp = (d) =>
+    d.dailyEntriesByMonth["2026-11"]
+      .filter((e) => e.unitId === "LOJA_02" && (e.sectorId === "SEC_OP" || (e.employeeId === "EMP_TRANS" && e.workDate <= "2026-11-15")))
+      .sort((a, b) => `${a.employeeId}_${a.workDate}`.localeCompare(`${b.employeeId}_${b.workDate}`));
+  const snapshotOtherUnits = (d) =>
+    d.dailyEntriesByMonth["2026-11"]
+      .filter((e) => e.unitId !== "LOJA_02")
+      .sort((a, b) => `${a.unitId}_${a.employeeId}_${a.workDate}`.localeCompare(`${b.unitId}_${b.employeeId}_${b.workDate}`));
+  const snapshotSecOpCycles = (d) =>
+    d.cycleStates
+      .filter((c) => c.unitId === "LOJA_02" && c.yearMonth === "2026-11" && (c.employeeId === "EMP_L2_1" || c.employeeId === "EMP_L2_2"))
+      .sort((a, b) => a.employeeId.localeCompare(b.employeeId));
+
+  const secOpBefore = structuredClone(snapshotSecOp(base));
+  const otherUnitsBefore = structuredClone(snapshotOtherUnits(base));
+  const secOpCyclesBefore = structuredClone(snapshotSecOpCycles(base));
+
+  // Prévia de escopo confirma contagem isolada
+  const prevInfo = previewPlanningOperationScope({
+    db: base,
+    operation: "CLEAR",
+    selectedUnitId: "LOJA_02",
+    selectedYearMonth: "2026-11",
+    monthDates,
+    targetSectorId: "SEC_CAIXA",
+    marketCalendarByDate: mCalByDate,
+  });
+  assert.equal(prevInfo.affectedEmployeesCount, 2, "SEC_CAIXA tem EMP_CX_1 e EMP_TRANS (16..30)");
+  assert.equal(prevInfo.sectorName, "Frente de Loja");
+
+  // OP 1: LIMPAR LANÇAMENTOS somente em SEC_CAIXA
+  const dClear = structuredClone(base);
+  applyUnitClearMonth({
+    draft: dClear,
+    selectedUnitId: "LOJA_02",
+    selectedYearMonth: "2026-11",
+    targetSectorId: "SEC_CAIXA",
+  });
+  assert.deepEqual(snapshotSecOp(dClear), secOpBefore, "CLEAR em SEC_CAIXA não pode alterar SEC_OP (incl. dias 01..15 do transferido)");
+  assert.deepEqual(snapshotOtherUnits(dClear), otherUnitsBefore, "CLEAR em SEC_CAIXA não pode alterar outras unidades");
+  // Preserva AT, V e FECHADO dentro de SEC_CAIXA
+  assert.equal(dClear.dailyEntriesByMonth["2026-11"].find((e) => e.employeeId === "EMP_CX_1" && e.workDate === "2026-11-10").status, "AT");
+  assert.equal(dClear.dailyEntriesByMonth["2026-11"].find((e) => e.employeeId === "EMP_CX_1" && e.workDate === "2026-11-22").status, "V");
+  assert.equal(dClear.dailyEntriesByMonth["2026-11"].find((e) => e.employeeId === "EMP_CX_1" && e.workDate === "2026-11-02").status, "FECHADO");
+  assert.equal(dClear.dailyEntriesByMonth["2026-11"].find((e) => e.employeeId === "EMP_CX_1" && e.workDate === "2026-11-05").status, "EMPTY");
+
+  // OP 2: CONSTRUIR ESCALA MANUAL VAZIA somente em SEC_CAIXA (mesmo sem entradas prévias para SEC_CAIXA!)
+  const dEmpty = structuredClone(base);
+  dEmpty.dailyEntriesByMonth["2026-11"] = dEmpty.dailyEntriesByMonth["2026-11"].filter(
+    (e) => !(e.unitId === "LOJA_02" && e.sectorId === "SEC_CAIXA")
+  );
+  applyUnitManualBuild({
+    draft: dEmpty,
+    mode: "EMPTY",
+    selectedUnitId: "LOJA_02",
+    selectedYearMonth: "2026-11",
+    monthDates,
+    marketCalendarByDate: mCalByDate,
+    targetSectorId: "SEC_CAIXA",
+  });
+  assert.deepEqual(snapshotSecOp(dEmpty), secOpBefore, "EMPTY em SEC_CAIXA preserva 100% de SEC_OP");
+  assert.equal(dEmpty.dailyEntriesByMonth["2026-11"].find((e) => e.employeeId === "EMP_CX_1" && e.workDate === "2026-11-10").status, "AT", "EMPTY lê unavailabilityEvents mesmo sem células prévias");
+  assert.equal(dEmpty.dailyEntriesByMonth["2026-11"].find((e) => e.employeeId === "EMP_CX_1" && e.workDate === "2026-11-21").status, "V");
+  assert.equal(dEmpty.dailyEntriesByMonth["2026-11"].find((e) => e.employeeId === "EMP_CX_1" && e.workDate === "2026-11-02").status, "FECHADO");
+
+  // OP 3: COPIAR ESCALA DE OUTRA COMPETÊNCIA somente em SEC_CAIXA
+  const dCopy = structuredClone(base);
+  dCopy.dailyEntriesByMonth["2026-10"] = [
+    // Dia 05 na origem era F (operacional -> deve copiar F); Dia 06 na origem era V (ausência exclusiva da origem -> NÃO deve importar V, vira T!); Dia 10 na origem era T, mas destino tem AT -> destino vence (AT)!
+    { employeeId: "EMP_CX_1", unitId: "LOJA_02", sectorId: "SEC_CAIXA", workDate: "2026-10-05", status: "F", lunchSlot: null },
+    { employeeId: "EMP_CX_1", unitId: "LOJA_02", sectorId: "SEC_CAIXA", workDate: "2026-10-06", status: "V", lunchSlot: null },
+    { employeeId: "EMP_CX_1", unitId: "LOJA_02", sectorId: "SEC_CAIXA", workDate: "2026-10-10", status: "T", lunchSlot: null },
+  ];
+  applyUnitManualBuild({
+    draft: dCopy,
+    mode: "COPY",
+    selectedUnitId: "LOJA_02",
+    selectedYearMonth: "2026-11",
+    manualCopySourceMonth: "2026-10",
+    monthDates,
+    marketCalendarByDate: mCalByDate,
+    targetSectorId: "SEC_CAIXA",
+  });
+  assert.deepEqual(snapshotSecOp(dCopy), secOpBefore, "COPY em SEC_CAIXA preserva 100% de SEC_OP");
+  assert.equal(dCopy.dailyEntriesByMonth["2026-11"].find((e) => e.employeeId === "EMP_CX_1" && e.workDate === "2026-11-05").status, "F");
+  assert.equal(dCopy.dailyEntriesByMonth["2026-11"].find((e) => e.employeeId === "EMP_CX_1" && e.workDate === "2026-11-06").status, "T", "COPY nunca importa férias/afastamento exclusivo do mês de origem");
+  assert.equal(dCopy.dailyEntriesByMonth["2026-11"].find((e) => e.employeeId === "EMP_CX_1" && e.workDate === "2026-11-10").status, "AT", "COPY nunca sobrescreve AT do destino");
+  assert.equal(dCopy.dailyEntriesByMonth["2026-11"].find((e) => e.employeeId === "EMP_CX_1" && e.workDate === "2026-11-22").status, "V", "COPY nunca sobrescreve V do destino");
+  assert.equal(dCopy.dailyEntriesByMonth["2026-11"].find((e) => e.employeeId === "EMP_CX_1" && e.workDate === "2026-11-02").status, "FECHADO", "COPY preserva FECHADO do destino");
+
+  // OP 4: CONVERTER AUTOMÁTICA EM RASCUNHO MANUAL somente em SEC_CAIXA
+  const dConv = structuredClone(base);
+  applyUnitManualBuild({
+    draft: dConv,
+    mode: "CONVERT_DRAFT",
+    selectedUnitId: "LOJA_02",
+    selectedYearMonth: "2026-11",
+    monthDates,
+    marketCalendarByDate: mCalByDate,
+    targetSectorId: "SEC_CAIXA",
+  });
+  assert.deepEqual(snapshotSecOp(dConv), secOpBefore, "CONVERT_DRAFT em SEC_CAIXA preserva 100% de SEC_OP");
+  assert.equal(dConv.dailyEntriesByMonth["2026-11"].find((e) => e.employeeId === "EMP_CX_1" && e.workDate === "2026-11-05").origin, "MANUAL_OVERRIDE");
+  assert.equal(dConv.dailyEntriesByMonth["2026-11"].find((e) => e.employeeId === "EMP_CX_1" && e.workDate === "2026-11-10").origin, "AUTO_GENERATED", "AT não vira MANUAL_OVERRIDE");
+
+  // OP 5 & 6: RECALCULAR DO ZERO e RECALCULAR COM CONTINUIDADE somente em SEC_CAIXA
+  const dRecZero = structuredClone(base);
+  const cxManual = dRecZero.dailyEntriesByMonth["2026-11"].find((e) => e.employeeId === "EMP_CX_1" && e.workDate === "2026-11-05");
+  cxManual.status = "A";
+  cxManual.origin = "MANUAL_OVERRIDE";
+
+  const genCont = computeUnitMonthGeneration({
+    draft: dRecZero,
+    selectedUnitId: "LOJA_02",
+    selectedYearMonth: "2026-11",
+    prevYearMonth: "2026-10",
+    monthDates,
+    rulesById,
+    shiftsById,
+    marketCalendarByDate: mCalByDate,
+    shouldPreserve: true,
+    targetSectorId: "SEC_CAIXA",
+  });
+  const dContApplied = structuredClone(dRecZero);
+  dContApplied.dailyEntriesByMonth["2026-11"] = genCont.balancedAll;
+  dContApplied.cycleStates = genCont.nextCycleStates;
+  assert.deepEqual(snapshotSecOp(dContApplied), secOpBefore, "RECALC_CONT em SEC_CAIXA preserva 100% de SEC_OP (incl. transferido 01..15)");
+  assert.deepEqual(snapshotSecOpCycles(dContApplied), secOpCyclesBefore, "RECALC_CONT em SEC_CAIXA preserva cycleStates dos colaboradores de SEC_OP");
+  assert.equal(dContApplied.dailyEntriesByMonth["2026-11"].find((e) => e.employeeId === "EMP_CX_1" && e.workDate === "2026-11-05").status, "A", "RECALC_CONT preserva MANUAL_OVERRIDE dentro de SEC_CAIXA");
+
+  const genZero = computeUnitMonthGeneration({
+    draft: dRecZero,
+    selectedUnitId: "LOJA_02",
+    selectedYearMonth: "2026-11",
+    prevYearMonth: "2026-10",
+    monthDates,
+    rulesById,
+    shiftsById,
+    marketCalendarByDate: mCalByDate,
+    shouldPreserve: false,
+    targetSectorId: "SEC_CAIXA",
+  });
+  const dZeroApplied = structuredClone(dRecZero);
+  dZeroApplied.dailyEntriesByMonth["2026-11"] = genZero.balancedAll;
+  dZeroApplied.cycleStates = genZero.nextCycleStates;
+  assert.deepEqual(snapshotSecOp(dZeroApplied), secOpBefore, "RECALC_ZERO em SEC_CAIXA preserva 100% de SEC_OP (incl. âncoras 01..15 do transferido)");
+  assert.deepEqual(snapshotSecOpCycles(dZeroApplied), secOpCyclesBefore, "RECALC_ZERO em SEC_CAIXA preserva cycleStates de SEC_OP");
+
+  // OP 7: BALANCEAR INTERVALOS DE DOMINGO (1..4) somente em SEC_CAIXA
+  const dLunch = structuredClone(base);
+  applyUnitSundayLunchRebalance({
+    draft: dLunch,
+    selectedUnitId: "LOJA_02",
+    selectedYearMonth: "2026-11",
+    shiftsById,
+    targetSectorId: "SEC_CAIXA",
+  });
+  assert.deepEqual(snapshotSecOp(dLunch), secOpBefore, "LUNCH_BALANCE em SEC_CAIXA preserva 100% de SEC_OP e seus intervalos");
+  assert.deepEqual(snapshotOtherUnits(dLunch), otherUnitsBefore, "LUNCH_BALANCE preserva outras unidades");
+
+  // GOVERNANÇA NO SERVIDOR: operação por setor NÃO pode contornar PUBLISHED (LOJA_01) e rebaixa VALIDATED -> DRAFT na LOJA_02
+  const stPub = await loadState(db, users.hr);
+  const ndPubTry = structuredClone(stPub.memDb);
+  applyUnitClearMonth({
+    draft: ndPubTry,
+    selectedUnitId: "LOJA_01",
+    selectedYearMonth: "2026-11",
+    targetSectorId: "SEC_OP",
+  });
+  // Mantém header PUBLISHED para confirmar bloqueio server-side
+  ndPubTry.monthlySchedules.find((m) => m.unitId === "LOJA_01" && m.yearMonth === "2026-11").status = "PUBLISHED";
+  const rPubSector = await saveDiff(db, users.hr, stPub.partitionsMap, ndPubTry, stPub.revisionsByKey);
+  assert.equal(rPubSector.ok, false);
+  assert.equal(rPubSector.error, "SCHEDULE_LOCKED", "Operação por setor jamais pode contornar bloqueio de escala PUBLISHED");
 });

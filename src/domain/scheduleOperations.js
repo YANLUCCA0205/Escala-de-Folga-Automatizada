@@ -1,7 +1,16 @@
 // =============================================================================
-// OPERAÇÕES PURAS DE ESCALA E DISPONIBILIDADE (REV-08, REV-09)
+// OPERAÇÕES PURAS DE ESCALA E DISPONIBILIDADE (REV-08, REV-09, FASE P3)
 // Compartilhadas diretamente entre os componentes React (ScheduleGridModule,
 // EmployeesAndAvailabilityModule) e a suíte de testes automatizados reais.
+//
+// Garantias de isolamento (P3):
+//   - Todas as 7 operações de planejamento aceitam `targetSectorId` (null = unidade
+//     inteira; string = somente o setor selecionado).
+//   - Pertinência setorial é avaliada por (colaborador, data) via alocação vigente,
+//     preservando 100% de lançamentos, intervenções manuais, intervalos e cycleStates
+//     fora do escopo selecionado — inclusive em transferências intra-mês e rateio.
+//   - Férias (V), Licença-Maternidade (LM), INSS, Atestado (AT), ADM, DEM e FECHADO
+//     são preservados obrigatoriamente em todas as operações (inclusive COPY/EMPTY).
 // =============================================================================
 
 import {
@@ -9,12 +18,243 @@ import {
   computeDynamicEmploymentStatus,
   computeEmployeeRotationRanks,
   generateEmployeeScheduleForMonth,
+  getActiveAllocationOnDate,
+  getEffectiveRuleForDate,
+  getUnavailabilityOnDate,
+  listDatesInYearMonth,
+  normalizeScheduleRule,
 } from "./scheduleEngine.js";
+import { mapUnavailabilityEventToCellStatus } from "./schedulePrintDocument.js";
+
+export const PROTECTED_ABSENCE_STATUSES = new Set([
+  "V",
+  "LM",
+  "INSS",
+  "AT",
+  "ADM",
+  "DEM",
+  "FECHADO",
+]);
+
+function isPositionVisibleInSelectedUnit(pos, selectedUnitId) {
+  if (!pos || pos.status === "DEACTIVATED") return false;
+  if (pos.unitId === selectedUnitId) return true;
+  if (!pos.isSharedRateio) return false;
+  return (
+    !Array.isArray(pos.authorizedUnitIds) ||
+    pos.authorizedUnitIds.length === 0 ||
+    pos.authorizedUnitIds.includes(selectedUnitId)
+  );
+}
 
 /**
- * Executa geração/recálculo mensal estritamente isolado em `selectedUnitId`,
- * preservando integralmente entradas e `cycleStates` de outras unidades e a
- * continuidade real de colaboradores rateados.
+ * Resolve a alocação ativa de um colaborador em uma data considerando tanto
+ * alocações diretas na unidade quanto postos/colaboradores em RATEIO autorizados.
+ */
+export function resolveActiveAllocationInUnitOnDate({
+  allocations = [],
+  workPositions = [],
+  employee,
+  isoDate,
+  selectedUnitId,
+}) {
+  if (!employee?.id || !isoDate) return null;
+  const posById = new Map((workPositions || []).map((p) => [p.id, p]));
+
+  // 1. Alocação direta na unidade selecionada
+  const directAlloc = getActiveAllocationOnDate(allocations, employee.id, isoDate, selectedUnitId);
+  if (directAlloc) {
+    const pos = posById.get(directAlloc.workPositionId) || null;
+    return {
+      alloc: directAlloc,
+      pos,
+      sectorId: directAlloc.sectorId || pos?.sectorId || null,
+      isRateio: Boolean(pos?.isSharedRateio || employee.isSharedRateio),
+    };
+  }
+
+  // 2. Posto/colaborador compartilhado (RATEIO) autorizado para a unidade selecionada
+  const anyAlloc = getActiveAllocationOnDate(allocations, employee.id, isoDate, null);
+  if (!anyAlloc) return null;
+  const pos = posById.get(anyAlloc.workPositionId) || null;
+  const posRateioOk = pos ? isPositionVisibleInSelectedUnit(pos, selectedUnitId) : false;
+  const empRateioOk =
+    Boolean(employee.isSharedRateio) &&
+    Array.isArray(employee.authorizedUnitIds) &&
+    employee.authorizedUnitIds.includes(selectedUnitId);
+
+  if (posRateioOk || empRateioOk) {
+    return {
+      alloc: anyAlloc,
+      pos,
+      sectorId: anyAlloc.sectorId || pos?.sectorId || null,
+      isRateio: true,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Determina o setor efetivo de um lançamento na data (respeitando transferências intra-mês).
+ */
+export function resolveEntrySectorOnDate({
+  entry,
+  allocations = [],
+  workPositions = [],
+  employeesById = new Map(),
+  selectedUnitId,
+}) {
+  if (!entry) return null;
+  const emp = employeesById.get(entry.employeeId) || { id: entry.employeeId };
+  const resolved = resolveActiveAllocationInUnitOnDate({
+    allocations,
+    workPositions,
+    employee: emp,
+    isoDate: entry.workDate,
+    selectedUnitId,
+  });
+  return resolved?.sectorId || entry.sectorId || null;
+}
+
+/**
+ * Resolve status obrigatório preservável em uma data (ADM, DEM, V, LM, INSS, AT, FECHADO).
+ * Retorna null quando a data é um dia operacional normal (editável/calculável).
+ */
+export function resolveMandatoryPreservedStatus({
+  employee,
+  isoDate,
+  existingEntry = null,
+  unavailabilityEvents = [],
+  marketCalendarByDate = {},
+}) {
+  if (employee?.hireDate && isoDate < employee.hireDate) return "ADM";
+  if (
+    (employee?.terminationDate && isoDate > employee.terminationDate) ||
+    (employee?.noticePeriodEndDate && isoDate > employee.noticePeriodEndDate)
+  ) {
+    return "DEM";
+  }
+
+  const unavOnDate = getUnavailabilityOnDate(unavailabilityEvents || [], employee?.id, isoDate);
+  const unavStatus = mapUnavailabilityEventToCellStatus(unavOnDate);
+  if (unavStatus) return unavStatus;
+
+  if (existingEntry && ["V", "LM", "INSS", "AT"].includes(existingEntry.status)) {
+    return existingEntry.status;
+  }
+
+  if (marketCalendarByDate?.[isoDate]?.openingMode === "CLOSED") {
+    return "FECHADO";
+  }
+
+  return null;
+}
+
+function resolveUnitEmployeesForMonth({
+  draft,
+  selectedUnitId,
+  monthDates,
+}) {
+  const monthStartISO = monthDates[0] || "2026-01-01";
+  const monthEndISO = monthDates[monthDates.length - 1] || "2026-01-31";
+  const visibleRateioPosIds = new Set(
+    (draft.workPositions || [])
+      .filter((p) => p.unitId !== selectedUnitId && isPositionVisibleInSelectedUnit(p, selectedUnitId))
+      .map((p) => p.id)
+  );
+
+  return (draft.employees || []).filter((emp) => {
+    if (emp.homeUnitId === selectedUnitId) return true;
+    if (
+      emp.isSharedRateio &&
+      Array.isArray(emp.authorizedUnitIds) &&
+      emp.authorizedUnitIds.includes(selectedUnitId)
+    ) {
+      return true;
+    }
+    return (draft.allocations || []).some(
+      (a) =>
+        a.employeeId === emp.id &&
+        (a.unitId === selectedUnitId || visibleRateioPosIds.has(a.workPositionId)) &&
+        a.startDate <= monthEndISO &&
+        (!a.endDate || a.endDate >= monthStartISO)
+    );
+  });
+}
+
+function markMonthlyScheduleDraft(draft, selectedUnitId, selectedYearMonth, extra = {}) {
+  if (!Array.isArray(draft.monthlySchedules)) {
+    draft.monthlySchedules = [];
+  }
+  let ms = draft.monthlySchedules.find(
+    (x) => x.unitId === selectedUnitId && x.yearMonth === selectedYearMonth
+  );
+  if (ms) {
+    ms.status = "DRAFT";
+    ms.impactWarning = null;
+    delete ms.validatedEntriesHash;
+    Object.assign(ms, extra);
+  } else {
+    ms = {
+      id: `MS_${selectedUnitId}_${selectedYearMonth}`,
+      unitId: selectedUnitId,
+      yearMonth: selectedYearMonth,
+      status: "DRAFT",
+      versionNumber: 1,
+      versionHistory: [],
+      impactWarning: null,
+      ...extra,
+    };
+    draft.monthlySchedules.push(ms);
+  }
+  return ms;
+}
+
+function detectBoundaryMaxConsecutiveConflict({
+  combinedEntries,
+  employee,
+  allocations,
+  ruleAssignments,
+  rulesById,
+  targetSectorId,
+}) {
+  const sorted = [...combinedEntries].sort((a, b) => a.workDate.localeCompare(b.workDate));
+  let consecutive = 0;
+  for (const en of sorted) {
+    if (en.status === "T" || en.status === "MEIO_EXP") {
+      consecutive += 1;
+      const rule = getEffectiveRuleForDate({
+        employeeId: employee.id,
+        isoDate: en.workDate,
+        allocations,
+        ruleAssignments,
+        rulesById,
+      });
+      const norm = normalizeScheduleRule(rule);
+      const maxConsec = norm?.maxConsecutiveWorkDays || 6;
+      if (consecutive > maxConsec) {
+        return {
+          employeeId: employee.id,
+          employeeName: employee.fullName || employee.id,
+          workDate: en.workDate,
+          consecutiveWorkDays: consecutive,
+          maxConsecutiveWorkDays: maxConsec,
+          targetSectorId,
+          message: `${employee.fullName || employee.id} atingiria ${consecutive} dias consecutivos em ${en.workDate} devido a lançamentos travados fora do setor selecionado (limite: ${maxConsec}). Revise manualmente ou recalcule a unidade inteira.`,
+        };
+      }
+    } else {
+      consecutive = 0;
+    }
+  }
+  return null;
+}
+
+/**
+ * Executa geração/recálculo mensal estritamente isolado em `selectedUnitId` e,
+ * opcionalmente, em `targetSectorId`, preservando integralmente entradas,
+ * intervenções manuais, intervalos e `cycleStates` fora do escopo.
  */
 export function computeUnitMonthGeneration({
   draft,
@@ -26,22 +266,75 @@ export function computeUnitMonthGeneration({
   shiftsById = {},
   marketCalendarByDate = {},
   shouldPreserve = true,
+  targetSectorId = null,
 }) {
+  const effectiveMonthDates =
+    monthDates && monthDates.length > 0 ? monthDates : listDatesInYearMonth(selectedYearMonth);
+  const lastMonthDate = effectiveMonthDates[effectiveMonthDates.length - 1];
   const prevAll = draft.dailyEntriesByMonth?.[prevYearMonth] || [];
   const existingCur = draft.dailyEntriesByMonth?.[selectedYearMonth] || [];
+  const employeesById = new Map((draft.employees || []).map((e) => [e.id, e]));
   const empHomeById = new Map((draft.employees || []).map((e) => [e.id, e.homeUnitId]));
   const resolveEntryUnit = (e) => e.unitId || empHomeById.get(e.employeeId) || selectedUnitId;
 
   const otherUnitsEntries = existingCur.filter((e) => resolveEntryUnit(e) !== selectedUnitId);
   const curUnitEntries = existingCur.filter((e) => resolveEntryUnit(e) === selectedUnitId);
-  const unitGeneratedEntries = [];
 
-  // Preserva integralmente os cycleStates de outras competências e de outras unidades
-  const nextCycleStates = (draft.cycleStates || []).filter((cs) => {
-    if (cs.yearMonth !== selectedYearMonth) return true;
-    const csUnit = cs.unitId || empHomeById.get(cs.employeeId) || selectedUnitId;
-    return csUnit !== selectedUnitId;
+  const isInTargetScopeEntry = (e) => {
+    if (!targetSectorId) return true;
+    const secId = resolveEntrySectorOnDate({
+      entry: e,
+      allocations: draft.allocations,
+      workPositions: draft.workPositions,
+      employeesById,
+      selectedUnitId,
+    });
+    return secId === targetSectorId;
+  };
+
+  const preservedOutOfScopeEntries = targetSectorId
+    ? curUnitEntries.filter((e) => !isInTargetScopeEntry(e))
+    : [];
+  const curInScopeEntries = targetSectorId
+    ? curUnitEntries.filter((e) => isInTargetScopeEntry(e))
+    : curUnitEntries;
+
+  const unitTargetEmployees = resolveUnitEmployeesForMonth({
+    draft,
+    selectedUnitId,
+    monthDates: effectiveMonthDates,
   });
+
+  // Determina por colaborador quais datas pertencem ao setor alvo
+  const empInScopeDatesMap = new Map();
+  const empOutOfScopeEntriesMap = new Map();
+  const scopedEmployees = [];
+
+  for (const emp of unitTargetEmployees) {
+    if (!targetSectorId) {
+      scopedEmployees.push(emp);
+      continue;
+    }
+    const inDates = new Set();
+    for (const dt of effectiveMonthDates) {
+      const resolved = resolveActiveAllocationInUnitOnDate({
+        allocations: draft.allocations,
+        workPositions: draft.workPositions,
+        employee: emp,
+        isoDate: dt,
+        selectedUnitId,
+      });
+      if (resolved?.sectorId === targetSectorId) {
+        inDates.add(dt);
+      }
+    }
+    if (inDates.size > 0) {
+      empInScopeDatesMap.set(emp.id, inDates);
+      const outEntries = preservedOutOfScopeEntries.filter((e) => e.employeeId === emp.id);
+      empOutOfScopeEntriesMap.set(emp.id, outEntries);
+      scopedEmployees.push(emp);
+    }
+  }
 
   const draftRanks = computeEmployeeRotationRanks({
     employees: draft.employees,
@@ -53,29 +346,20 @@ export function computeUnitMonthGeneration({
     yearMonth: selectedYearMonth,
   });
 
-  const monthStartISO = `${selectedYearMonth}-01`;
-  const monthEndISO = monthDates[monthDates.length - 1] || `${selectedYearMonth}-31`;
-  const unitTargetEmployees = (draft.employees || []).filter((emp) => {
-    if (emp.homeUnitId === selectedUnitId) return true;
-    if (
-      (draft.allocations || []).some(
-        (a) =>
-          a.employeeId === emp.id &&
-          a.unitId === selectedUnitId &&
-          a.startDate <= monthEndISO &&
-          (!a.endDate || a.endDate >= monthStartISO)
-      )
-    ) {
-      return true;
-    }
-    return false;
-  });
+  const unitGeneratedEntries = [];
+  const updatedCycleEmpIds = new Set();
+  const generatedCycleStates = [];
+  const scopeBoundaryConflicts = [];
 
-  unitTargetEmployees.forEach((emp, empIdx) => {
+  scopedEmployees.forEach((emp, empIdx) => {
     const empPrev = prevAll.filter((e) => e.employeeId === emp.id);
+    const inDatesSet = empInScopeDatesMap.get(emp.id) || null;
+    const outAnchors = empOutOfScopeEntriesMap.get(emp.id) || [];
     const empCurManualMap = {};
+
+    // 1. Quando shouldPreserve=true, preserva edições manuais dentro do escopo
     if (shouldPreserve) {
-      curUnitEntries
+      curInScopeEntries
         .filter(
           (e) =>
             e.employeeId === emp.id &&
@@ -86,6 +370,16 @@ export function computeUnitMonthGeneration({
           empCurManualMap[e.workDate] = e;
         });
     }
+
+    // 2. Transferência intra-mês: lançamentos fora do setor selecionado atuam SEMPRE como
+    //    âncoras imutáveis para manter continuidade sem nunca modificar dias fora do escopo!
+    for (const anchor of outAnchors) {
+      if (anchor.status && anchor.status !== "EMPTY") {
+        empCurManualMap[anchor.workDate] = anchor;
+      }
+    }
+
+    const effectivePreserveForEmp = shouldPreserve || outAnchors.length > 0;
 
     const prevCycle =
       (draft.cycleStates || []).find(
@@ -110,32 +404,101 @@ export function computeUnitMonthGeneration({
       previousCycleState: prevCycle || null,
       employeeRotationRank: draftRanks[emp.id] ?? empIdx,
       existingManualEntriesByDate: empCurManualMap,
-      preserveManualOverrides: shouldPreserve,
+      preserveManualOverrides: effectivePreserveForEmp,
     });
 
-    const unitEntriesForEmp = res.entries.filter(
-      (e) => (e.unitId || emp.homeUnitId) === selectedUnitId
-    );
-    if (unitEntriesForEmp.length > 0) {
-      unitGeneratedEntries.push(...unitEntriesForEmp);
-      nextCycleStates.push({
-        ...res.endCycleState,
+    // Filtra estritamente as entradas que pertencem à unidade e (se definido) ao setor alvo
+    const filteredEntries = res.entries
+      .filter((e) => {
+        if (targetSectorId) {
+          return inDatesSet?.has(e.workDate);
+        }
+        const resolved = resolveActiveAllocationInUnitOnDate({
+          allocations: draft.allocations,
+          workPositions: draft.workPositions,
+          employee: emp,
+          isoDate: e.workDate,
+          selectedUnitId,
+        });
+        if (resolved) return true;
+        return (e.unitId || emp.homeUnitId) === selectedUnitId;
+      })
+      .map((e) => ({
+        ...e,
         unitId: selectedUnitId,
-        yearMonth: selectedYearMonth,
+        sectorId: targetSectorId || e.sectorId || null,
+      }));
+
+    if (filteredEntries.length > 0) {
+      unitGeneratedEntries.push(...filteredEntries);
+
+      // Verifica se algum limite de dias consecutivos ficou impossível na fronteira com âncoras fora do escopo
+      if (targetSectorId && outAnchors.length > 0) {
+        const boundaryConflict = detectBoundaryMaxConsecutiveConflict({
+          combinedEntries: [...outAnchors, ...filteredEntries],
+          employee: emp,
+          allocations: draft.allocations,
+          ruleAssignments: draft.ruleAssignments || [],
+          rulesById,
+          targetSectorId,
+        });
+        if (boundaryConflict) {
+          scopeBoundaryConflicts.push(boundaryConflict);
+        }
+      }
+
+      // Atualiza cycleState apenas se o colaborador pertence ao escopo no final da competência
+      // (ou quando a geração é de unidade inteira)
+      const endAlloc = resolveActiveAllocationInUnitOnDate({
+        allocations: draft.allocations,
+        workPositions: draft.workPositions,
+        employee: emp,
+        isoDate: lastMonthDate,
+        selectedUnitId,
       });
+      const shouldUpdateCycle =
+        !targetSectorId ||
+        !endAlloc ||
+        endAlloc.sectorId === targetSectorId ||
+        inDatesSet?.has(lastMonthDate);
+
+      if (shouldUpdateCycle) {
+        updatedCycleEmpIds.add(emp.id);
+        generatedCycleStates.push({
+          ...res.endCycleState,
+          unitId: selectedUnitId,
+          yearMonth: selectedYearMonth,
+        });
+      }
     }
   });
 
-  const balancedUnitEntries = balanceSectorSundayLunchSlots({
+  // Preserva integralmente cycleStates de outras competências, outras unidades e colaboradores fora do setor
+  const nextCycleStates = (draft.cycleStates || []).filter((cs) => {
+    if (cs.yearMonth !== selectedYearMonth) return true;
+    const csUnit = cs.unitId || empHomeById.get(cs.employeeId) || selectedUnitId;
+    if (csUnit !== selectedUnitId) return true;
+    if (!targetSectorId) return false;
+    return !updatedCycleEmpIds.has(cs.employeeId);
+  });
+  nextCycleStates.push(...generatedCycleStates);
+
+  // Balanceamento de intervalos de domingo restrito estritamente ao escopo gerado
+  const balancedInScopeEntries = balanceSectorSundayLunchSlots({
     entries: unitGeneratedEntries,
     allocations: draft.allocations,
     shiftsById,
     preserveManual: shouldPreserve,
   });
-  const balancedAll = [...otherUnitsEntries, ...balancedUnitEntries];
+
+  const balancedAll = [
+    ...otherUnitsEntries,
+    ...preservedOutOfScopeEntries,
+    ...balancedInScopeEntries,
+  ];
 
   const prevByEmpDate = new Map(
-    curUnitEntries.map((e) => [`${e.employeeId}_${e.workDate}`, e])
+    curInScopeEntries.map((e) => [`${e.employeeId}_${e.workDate}`, e])
   );
 
   let changedCellsCount = 0;
@@ -143,7 +506,7 @@ export function computeUnitMonthGeneration({
   let sundayIntervalCount = 0;
   const processedEmployees = new Set();
 
-  for (const entry of balancedUnitEntries) {
+  for (const entry of balancedInScopeEntries) {
     processedEmployees.add(entry.employeeId);
     if (entry.status === "F" || entry.status === "A") restCount += 1;
     if (entry.lunchSlot) sundayIntervalCount += 1;
@@ -164,7 +527,460 @@ export function computeUnitMonthGeneration({
     restCount,
     sundayIntervalCount,
     employeesCount: processedEmployees.size,
+    affectedEmployeeIds: Array.from(processedEmployees),
+    scopeBoundaryConflicts,
     effectivePreserve: shouldPreserve,
+    targetSectorId,
+  };
+}
+
+/**
+ * Limpa lançamentos operacionais estritamente na unidade e (opcionalmente) setor selecionados,
+ * preservando V, LM, INSS, AT, ADM, DEM, FECHADO e 100% dos demais setores/unidades.
+ */
+export function applyUnitClearMonth({
+  draft,
+  selectedUnitId,
+  selectedYearMonth,
+  targetSectorId = null,
+}) {
+  const list = draft.dailyEntriesByMonth?.[selectedYearMonth] || [];
+  const employeesById = new Map((draft.employees || []).map((e) => [e.id, e]));
+  const homeMap = new Map((draft.employees || []).map((e) => [e.id, e.homeUnitId]));
+
+  let clearedCount = 0;
+  let preservedMandatoryCount = 0;
+  const affectedEmpIds = new Set();
+
+  draft.dailyEntriesByMonth[selectedYearMonth] = list.map((e) => {
+    const entryUnit = e.unitId || homeMap.get(e.employeeId) || selectedUnitId;
+    if (entryUnit !== selectedUnitId) return e;
+
+    if (targetSectorId) {
+      const entrySec = resolveEntrySectorOnDate({
+        entry: e,
+        allocations: draft.allocations,
+        workPositions: draft.workPositions,
+        employeesById,
+        selectedUnitId,
+      });
+      if (entrySec !== targetSectorId) return e;
+    }
+
+    if (PROTECTED_ABSENCE_STATUSES.has(e.status)) {
+      preservedMandatoryCount += 1;
+      return e;
+    }
+
+    clearedCount += 1;
+    affectedEmpIds.add(e.employeeId);
+    return {
+      ...e,
+      status: "EMPTY",
+      lunchSlot: null,
+      origin: "MANUAL_EMPTY_DRAFT",
+    };
+  });
+
+  markMonthlyScheduleDraft(draft, selectedUnitId, selectedYearMonth);
+
+  return {
+    clearedCount,
+    preservedMandatoryCount,
+    employeesCount: affectedEmpIds.size,
+    targetSectorId,
+  };
+}
+
+/**
+ * Constrói escala manual (EMPTY, COPY ou CONVERT_DRAFT) estritamente isolada na unidade
+ * e (opcionalmente) setor selecionados, preservando integralmente indisponibilidades
+ * obrigatórias (V, LM, INSS, AT, ADM, DEM, FECHADO) e todos os demais setores/unidades.
+ */
+export function applyUnitManualBuild({
+  draft,
+  mode,
+  selectedUnitId,
+  selectedYearMonth,
+  manualCopySourceMonth = "",
+  monthDates = [],
+  marketCalendarByDate = {},
+  targetSectorId = null,
+}) {
+  const effectiveMonthDates =
+    monthDates && monthDates.length > 0 ? monthDates : listDatesInYearMonth(selectedYearMonth);
+  const employeesById = new Map((draft.employees || []).map((e) => [e.id, e]));
+  const homeMap = new Map((draft.employees || []).map((e) => [e.id, e.homeUnitId]));
+  const existingAll = draft.dailyEntriesByMonth?.[selectedYearMonth] || [];
+
+  const existingOtherUnits = existingAll.filter(
+    (e) => (e.unitId || homeMap.get(e.employeeId) || selectedUnitId) !== selectedUnitId
+  );
+  const curUnitEntries = existingAll.filter(
+    (e) => (e.unitId || homeMap.get(e.employeeId) || selectedUnitId) === selectedUnitId
+  );
+
+  const isInTargetScopeEntry = (e) => {
+    if (!targetSectorId) return true;
+    const secId = resolveEntrySectorOnDate({
+      entry: e,
+      allocations: draft.allocations,
+      workPositions: draft.workPositions,
+      employeesById,
+      selectedUnitId,
+    });
+    return secId === targetSectorId;
+  };
+
+  const preservedOutOfScopeEntries = targetSectorId
+    ? curUnitEntries.filter((e) => !isInTargetScopeEntry(e))
+    : [];
+  const curInScopeEntries = targetSectorId
+    ? curUnitEntries.filter((e) => isInTargetScopeEntry(e))
+    : curUnitEntries;
+
+  const curInScopeByEmpDate = new Map(
+    curInScopeEntries.map((e) => [`${e.employeeId}_${e.workDate}`, e])
+  );
+
+  const unitEmployees = resolveUnitEmployeesForMonth({
+    draft,
+    selectedUnitId,
+    monthDates: effectiveMonthDates,
+  });
+
+  let affectedEntriesCount = 0;
+  let preservedMandatoryCount = 0;
+  const affectedEmpIds = new Set();
+
+  if (mode === "EMPTY") {
+    const emptyEntries = [];
+    for (const emp of unitEmployees) {
+      for (const isoDate of effectiveMonthDates) {
+        const resolved = resolveActiveAllocationInUnitOnDate({
+          allocations: draft.allocations,
+          workPositions: draft.workPositions,
+          employee: emp,
+          isoDate,
+          selectedUnitId,
+        });
+        if (!resolved) continue;
+        if (targetSectorId && resolved.sectorId !== targetSectorId) continue;
+
+        const existing = curInScopeByEmpDate.get(`${emp.id}_${isoDate}`) || null;
+        const preservedStatus = resolveMandatoryPreservedStatus({
+          employee: emp,
+          isoDate,
+          existingEntry: existing,
+          unavailabilityEvents: draft.unavailabilityEvents || [],
+          marketCalendarByDate,
+        });
+
+        if (preservedStatus) {
+          preservedMandatoryCount += 1;
+        } else {
+          affectedEntriesCount += 1;
+        }
+        affectedEmpIds.add(emp.id);
+
+        emptyEntries.push({
+          employeeId: emp.id,
+          workPositionId: resolved.alloc.workPositionId,
+          unitId: selectedUnitId,
+          sectorId: resolved.sectorId,
+          workDate: isoDate,
+          status: preservedStatus || "EMPTY",
+          origin: preservedStatus ? "AUTO_GENERATED" : "MANUAL_EMPTY_DRAFT",
+          lunchSlot: null,
+          ruleId: resolved.alloc.scheduleRuleId,
+        });
+      }
+    }
+    draft.dailyEntriesByMonth[selectedYearMonth] = [
+      ...existingOtherUnits,
+      ...preservedOutOfScopeEntries,
+      ...emptyEntries,
+    ];
+  } else if (mode === "COPY") {
+    const sourceEntries = (draft.dailyEntriesByMonth?.[manualCopySourceMonth] || []).filter(
+      (e) => (e.unitId || homeMap.get(e.employeeId) || selectedUnitId) === selectedUnitId
+    );
+    const copiedEntries = [];
+
+    for (const emp of unitEmployees) {
+      for (const isoDate of effectiveMonthDates) {
+        const resolved = resolveActiveAllocationInUnitOnDate({
+          allocations: draft.allocations,
+          workPositions: draft.workPositions,
+          employee: emp,
+          isoDate,
+          selectedUnitId,
+        });
+        if (!resolved) continue;
+        if (targetSectorId && resolved.sectorId !== targetSectorId) continue;
+
+        const existing = curInScopeByEmpDate.get(`${emp.id}_${isoDate}`) || null;
+        // 1. NUNCA sobrescrever indisponibilidade/admissão/desligamento/fechado da competência de destino
+        const mandatoryTargetStatus = resolveMandatoryPreservedStatus({
+          employee: emp,
+          isoDate,
+          existingEntry: existing,
+          unavailabilityEvents: draft.unavailabilityEvents || [],
+          marketCalendarByDate,
+        });
+
+        affectedEmpIds.add(emp.id);
+        if (mandatoryTargetStatus) {
+          preservedMandatoryCount += 1;
+          copiedEntries.push({
+            employeeId: emp.id,
+            workPositionId: resolved.alloc.workPositionId,
+            unitId: selectedUnitId,
+            sectorId: resolved.sectorId,
+            workDate: isoDate,
+            status: mandatoryTargetStatus,
+            origin: "AUTO_GENERATED",
+            lunchSlot: null,
+            ruleId: resolved.alloc.scheduleRuleId,
+          });
+          continue;
+        }
+
+        // 2. NUNCA importar afastamentos/férias/fechamentos exclusivos da competência de origem
+        const dayStr = isoDate.slice(8, 10);
+        const srcMatch = sourceEntries.find(
+          (e) => e.employeeId === emp.id && e.workDate.endsWith(`-${dayStr}`)
+        );
+        const srcStatus = srcMatch?.status || "T";
+        const safeCopiedStatus =
+          PROTECTED_ABSENCE_STATUSES.has(srcStatus) || srcStatus === "EMPTY"
+            ? "T"
+            : srcStatus;
+        const safeLunchSlot =
+          safeCopiedStatus === "T" || safeCopiedStatus === "MEIO_EXP"
+            ? srcMatch?.lunchSlot || null
+            : null;
+
+        affectedEntriesCount += 1;
+        copiedEntries.push({
+          employeeId: emp.id,
+          workPositionId: resolved.alloc.workPositionId,
+          unitId: selectedUnitId,
+          sectorId: resolved.sectorId,
+          workDate: isoDate,
+          status: safeCopiedStatus,
+          origin: "MANUAL_OVERRIDE",
+          lunchSlot: safeLunchSlot,
+          ruleId: resolved.alloc.scheduleRuleId,
+        });
+      }
+    }
+
+    draft.dailyEntriesByMonth[selectedYearMonth] = [
+      ...existingOtherUnits,
+      ...preservedOutOfScopeEntries,
+      ...copiedEntries,
+    ];
+  } else if (mode === "CONVERT_DRAFT") {
+    const converted = curInScopeEntries.map((e) => {
+      affectedEmpIds.add(e.employeeId);
+      if (PROTECTED_ABSENCE_STATUSES.has(e.status)) {
+        preservedMandatoryCount += 1;
+        return e;
+      }
+      affectedEntriesCount += 1;
+      return {
+        ...e,
+        origin: "MANUAL_OVERRIDE",
+      };
+    });
+    draft.dailyEntriesByMonth[selectedYearMonth] = [
+      ...existingOtherUnits,
+      ...preservedOutOfScopeEntries,
+      ...converted,
+    ];
+  }
+
+  markMonthlyScheduleDraft(draft, selectedUnitId, selectedYearMonth);
+
+  return {
+    mode,
+    affectedEntriesCount,
+    preservedMandatoryCount,
+    employeesCount: affectedEmpIds.size,
+    targetSectorId,
+  };
+}
+
+/**
+ * Balanceia intervalos de domingo/feriado (faixas 1 a 4) estritamente na unidade e
+ * (opcionalmente) setor selecionados, preservando 100% dos demais setores e ajustes manuais.
+ */
+export function applyUnitSundayLunchRebalance({
+  draft,
+  selectedUnitId,
+  selectedYearMonth,
+  shiftsById = {},
+  targetSectorId = null,
+}) {
+  const cur = draft.dailyEntriesByMonth?.[selectedYearMonth] || [];
+  const employeesById = new Map((draft.employees || []).map((e) => [e.id, e]));
+  const homeMap = new Map((draft.employees || []).map((e) => [e.id, e.homeUnitId]));
+
+  const otherUnits = cur.filter(
+    (e) => (e.unitId || homeMap.get(e.employeeId) || selectedUnitId) !== selectedUnitId
+  );
+  const unitEntries = cur.filter(
+    (e) => (e.unitId || homeMap.get(e.employeeId) || selectedUnitId) === selectedUnitId
+  );
+
+  const isInScope = (e) => {
+    if (!targetSectorId) return true;
+    const secId = resolveEntrySectorOnDate({
+      entry: e,
+      allocations: draft.allocations,
+      workPositions: draft.workPositions,
+      employeesById,
+      selectedUnitId,
+    });
+    return secId === targetSectorId;
+  };
+
+  const preservedOutOfScope = targetSectorId ? unitEntries.filter((e) => !isInScope(e)) : [];
+  const inScopeEntries = targetSectorId ? unitEntries.filter((e) => isInScope(e)) : unitEntries;
+
+  const balancedInScope = balanceSectorSundayLunchSlots({
+    entries: inScopeEntries,
+    allocations: draft.allocations,
+    shiftsById,
+    preserveManual: true,
+  });
+
+  const beforeMap = new Map(inScopeEntries.map((e) => [`${e.employeeId}_${e.workDate}`, e.lunchSlot || null]));
+  let changedSlotsCount = 0;
+  const affectedEmpIds = new Set();
+  for (const en of balancedInScope) {
+    if ((en.lunchSlot || null) !== beforeMap.get(`${en.employeeId}_${en.workDate}`)) {
+      changedSlotsCount += 1;
+      affectedEmpIds.add(en.employeeId);
+    }
+  }
+
+  draft.dailyEntriesByMonth[selectedYearMonth] = [
+    ...otherUnits,
+    ...preservedOutOfScope,
+    ...balancedInScope,
+  ];
+  markMonthlyScheduleDraft(draft, selectedUnitId, selectedYearMonth);
+
+  return {
+    changedSlotsCount,
+    employeesCount: affectedEmpIds.size,
+    totalEvaluatedEntries: inScopeEntries.length,
+    targetSectorId,
+  };
+}
+
+/**
+ * Calcula resumo prévio de impacto para exibição no modal de confirmação (Seção 6.1).
+ */
+export function previewPlanningOperationScope({
+  db,
+  operation,
+  selectedUnitId,
+  selectedYearMonth,
+  monthDates = [],
+  targetSectorId = null,
+  marketCalendarByDate = {},
+}) {
+  const effectiveMonthDates =
+    monthDates && monthDates.length > 0 ? monthDates : listDatesInYearMonth(selectedYearMonth);
+  const employeesById = new Map((db?.employees || []).map((e) => [e.id, e]));
+  const homeMap = new Map((db?.employees || []).map((e) => [e.id, e.homeUnitId]));
+  const curEntries = (db?.dailyEntriesByMonth?.[selectedYearMonth] || []).filter(
+    (e) => (e.unitId || homeMap.get(e.employeeId) || selectedUnitId) === selectedUnitId
+  );
+
+  const inScopeEntries = curEntries.filter((e) => {
+    if (!targetSectorId) return true;
+    const sec = resolveEntrySectorOnDate({
+      entry: e,
+      allocations: db?.allocations || [],
+      workPositions: db?.workPositions || [],
+      employeesById,
+      selectedUnitId,
+    });
+    return sec === targetSectorId;
+  });
+
+  const unitEmps = resolveUnitEmployeesForMonth({
+    draft: db || {},
+    selectedUnitId,
+    monthDates: effectiveMonthDates,
+  });
+
+  const affectedEmpIds = new Set();
+  let potentialDaysCount = 0;
+  let mandatoryDaysCount = 0;
+
+  for (const emp of unitEmps) {
+    for (const dt of effectiveMonthDates) {
+      const resolved = resolveActiveAllocationInUnitOnDate({
+        allocations: db?.allocations || [],
+        workPositions: db?.workPositions || [],
+        employee: emp,
+        isoDate: dt,
+        selectedUnitId,
+      });
+      if (!resolved) continue;
+      if (targetSectorId && resolved.sectorId !== targetSectorId) continue;
+      affectedEmpIds.add(emp.id);
+      const existing = inScopeEntries.find((e) => e.employeeId === emp.id && e.workDate === dt);
+      const mand = resolveMandatoryPreservedStatus({
+        employee: emp,
+        isoDate: dt,
+        existingEntry: existing,
+        unavailabilityEvents: db?.unavailabilityEvents || [],
+        marketCalendarByDate,
+      });
+      if (mand) mandatoryDaysCount += 1;
+      else potentialDaysCount += 1;
+    }
+  }
+
+  const manualOverridesInScope = inScopeEntries.filter(
+    (e) => e.origin === "MANUAL_OVERRIDE" && !PROTECTED_ABSENCE_STATUSES.has(e.status)
+  ).length;
+
+  const ms = (db?.monthlySchedules || []).find(
+    (x) => x.unitId === selectedUnitId && x.yearMonth === selectedYearMonth
+  );
+  const unitObj = (db?.units || []).find((u) => u.id === selectedUnitId);
+  const sectorObj = targetSectorId
+    ? (db?.sectors || []).find((s) => s.id === targetSectorId)
+    : null;
+
+  const replacesManual =
+    operation === "CLEAR" ||
+    operation === "EMPTY" ||
+    operation === "COPY" ||
+    operation === "RECALC_ZERO";
+
+  return {
+    unitId: selectedUnitId,
+    unitName: unitObj?.name || unitObj?.code || selectedUnitId,
+    yearMonth: selectedYearMonth,
+    targetSectorId,
+    sectorName: sectorObj?.name || (targetSectorId ? targetSectorId : "Toda a unidade"),
+    affectedEmployeesCount: affectedEmpIds.size,
+    affectedEntriesCount:
+      operation === "LUNCH_BALANCE"
+        ? inScopeEntries.filter((e) => Boolean(e.lunchSlot)).length
+        : potentialDaysCount,
+    preservedMandatoryCount: mandatoryDaysCount,
+    manualOverridesInScope,
+    replacesManualOverrides: replacesManual,
+    willDowngradeValidated: ms?.status === "VALIDATED",
   };
 }
 
@@ -275,7 +1091,6 @@ export function applyUnavailabilitySaveToDraft({
 
   const targetEmp = (draft.employees || []).find((empItem) => empItem.id === effectiveEmpId);
   if (targetEmp) {
-    // REV-08: Se editou de NOTICE_PERIOD para outro tipo, só limpa se a origem do desligamento era NOTICE_PERIOD
     if (
       prevEv?.eventType === "NOTICE_PERIOD" &&
       unavType !== "NOTICE_PERIOD" &&
@@ -287,7 +1102,6 @@ export function applyUnavailabilitySaveToDraft({
       targetEmp.terminationSource = null;
     }
 
-    // REV-08: Ao registrar NOTICE_PERIOD, só vincula terminationDate se não houver desligamento administrativo independente
     if (unavType === "NOTICE_PERIOD" && canManageContract) {
       targetEmp.noticePeriodEndDate = unavEnd;
       if (!targetEmp.terminationDate || targetEmp.terminationSource === "NOTICE_PERIOD") {
@@ -320,7 +1134,6 @@ export function applyUnavailabilityRemoveFromDraft({
   const targetEmp = (draft.employees || []).find((empItem) => empItem.id === targetEv?.employeeId);
   if (targetEmp) {
     if (targetEv?.eventType === "NOTICE_PERIOD" && canManageContract) {
-      // REV-08: Limpa noticePeriodEndDate, mas SÓ apaga terminationDate se a origem era NOTICE_PERIOD
       if (targetEmp.noticePeriodEndDate === targetEv.endDate) {
         targetEmp.noticePeriodEndDate = null;
       }

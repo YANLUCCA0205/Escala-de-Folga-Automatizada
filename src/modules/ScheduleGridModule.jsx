@@ -12,7 +12,6 @@ import {
   getNextYearMonth,
   getDayOfWeekISO,
   generateEmployeeScheduleForMonth,
-  balanceSectorSundayLunchSlots,
   projectNextMonthFirstRestDate,
   isCellModificationNoOp,
   evaluateBilateralRestSwap,
@@ -20,7 +19,6 @@ import {
   detectFutureScheduleImpact,
   validateMonthlyScheduleChecklist,
   getActiveAllocationOnDate,
-  getUnavailabilityOnDate,
   calculateEmployeeMonthlyWorkload,
   computeEmployeeRotationRanks,
   formatShiftScheduleDisplay,
@@ -40,7 +38,7 @@ import {
   PopoverMenu,
   SearchInput,
 } from "../ui/index.jsx";
-import { buildSchedulePrintDocument, mapUnavailabilityEventToCellStatus } from "../domain/schedulePrintDocument.js";
+import { buildSchedulePrintDocument } from "../domain/schedulePrintDocument.js";
 import { sortSectorsPtBr } from "../domain/sectorSort.js";
 import {
   resolveCalendarDayVisual,
@@ -50,6 +48,10 @@ import { downloadSchedulePdf } from "../domain/schedulePdfExporter.js";
 import { ErpRepository, hasPermission } from "../services/erpRepository.js";
 import {
   computeUnitMonthGeneration,
+  applyUnitClearMonth,
+  applyUnitManualBuild,
+  applyUnitSundayLunchRebalance,
+  previewPlanningOperationScope,
   applyUnitLifecycleUpdate,
 } from "../domain/scheduleOperations.js";
 import SchedulePrintPreviewModal, {
@@ -301,6 +303,10 @@ export default function ScheduleGridModule({
   const [manualBuildModalOpen, setManualBuildModalOpen] = useState(false);
   const [manualCopySourceMonth, setManualCopySourceMonth] = useState("2026-10");
   const [clearMonthModalOpen, setClearMonthModalOpen] = useState(false);
+  // Seletor de abrangência para todas as 7 operações de planejamento (Fase P3)
+  const [planningScopeMode, setPlanningScopeMode] = useState("UNIT"); // 'UNIT' | 'SECTOR'
+  const [planningTargetSectorId, setPlanningTargetSectorId] = useState("");
+  const [planningConfirmOp, setPlanningConfirmOp] = useState(null); // null | { op: 'RECALC_CONT' | 'RECALC_ZERO' | 'LUNCH_BALANCE' | 'CLEAR' }
   const [validationModalData, setValidationModalData] = useState(null);
   const [reopenModalOpen, setReopenModalOpen] = useState(false);
   const [reopenReasonText, setReopenReasonText] = useState("");
@@ -328,6 +334,7 @@ export default function ScheduleGridModule({
     () => Object.fromEntries(db.sectors.map((s) => [s.id, s])),
     [db.sectors]
   );
+  const sortedSectors = useMemo(() => sortSectorsPtBr(db.sectors || []), [db.sectors]);
   const shiftsById = useMemo(
     () => Object.fromEntries(db.workShifts.map((s) => [s.id, s])),
     [db.workShifts]
@@ -626,14 +633,34 @@ export default function ScheduleGridModule({
     });
   };
 
-  // Gera ou Recalcula a escala do mês selecionado com Continuidade Histórica do mês anterior (isolado na unidade ativa)
-  const handleGenerateMonthSchedule = (preserveManual = true) => {
+  const openPlanningOperationModal = (opKey) => {
+    if (isLockedPublished) return;
+    const defaultSector = filterSectorId || sortedSectors[0]?.id || "";
+    setPlanningScopeMode(filterSectorId ? "SECTOR" : "UNIT");
+    setPlanningTargetSectorId(defaultSector);
+    if (opKey === "MANUAL_BUILD") {
+      setManualBuildModalOpen(true);
+    } else if (opKey === "CLEAR") {
+      setClearMonthModalOpen(true);
+    } else {
+      setPlanningConfirmOp({ op: opKey });
+    }
+  };
+
+  const resolveEffectiveTargetSectorId = () =>
+    planningScopeMode === "SECTOR" && planningTargetSectorId ? planningTargetSectorId : null;
+
+  // Gera ou Recalcula a escala do mês selecionado com Continuidade Histórica (unidade inteira ou setor isolado)
+  const handleGenerateMonthSchedule = (preserveManual = true, explicitTargetSectorId = null) => {
     if ((!canEditSchedule && !canRecalculate) || isLockedPublished) return;
-    pushUndoSnapshot("Gerar Escala com Continuidade");
+    const targetSectorId = explicitTargetSectorId || null;
+    const sectorLabel = targetSectorId ? sectorsById[targetSectorId]?.name || targetSectorId : "Toda a unidade";
+    pushUndoSnapshot(
+      `${preserveManual ? "Gerar com Continuidade" : "Recalcular do Zero"} (${sectorLabel})`
+    );
 
     const initialPreserve = Boolean(preserveManual);
 
-    // Simula a geração estritamente para `selectedUnitId` via operação pura compartilhada (REV-09)
     const computeGenerationForDraft = (draft, shouldPreserve) =>
       computeUnitMonthGeneration({
         draft,
@@ -645,23 +672,40 @@ export default function ScheduleGridModule({
         shiftsById,
         marketCalendarByDate,
         shouldPreserve,
+        targetSectorId,
       });
 
     const previewResult = computeGenerationForDraft(db, initialPreserve);
+    const scopeTag = targetSectorId ? `Setor "${sectorLabel}"` : "Toda a unidade";
+
+    if (previewResult.scopeBoundaryConflicts?.length > 0) {
+      const msg = previewResult.scopeBoundaryConflicts[0].message;
+      setValidationNotice(`Conflito de fronteira setorial: ${msg}`);
+      onNotify?.(msg, "err");
+    }
 
     const summaryText =
       previewResult.changedCellsCount > 0
-        ? `Escala de ${selectedYearMonth} gerada com continuidade de ${prevYearMonth}: ${previewResult.changedCellsCount} célula(s) atualizada(s) (${previewResult.employeesCount} colaboradores · ${previewResult.restCount} folgas · ${previewResult.sundayIntervalCount} intervalos).`
-        : `Escala de ${selectedYearMonth} recalculada com continuidade de ${prevYearMonth}: todos os ${previewResult.employeesCount} colaboradores (${previewResult.restCount} folgas e ${previewResult.sundayIntervalCount} intervalos) já estavam sincronizados com a regra.`;
+        ? `Escala de ${selectedYearMonth} (${scopeTag}) ${initialPreserve ? "gerada com continuidade" : "recalculada do zero"} (${prevYearMonth}): ${previewResult.changedCellsCount} célula(s) atualizada(s) (${previewResult.employeesCount} colaborador(es) · ${previewResult.restCount} folgas · ${previewResult.sundayIntervalCount} intervalos).`
+        : `Escala de ${selectedYearMonth} (${scopeTag}) recalculada (${prevYearMonth}): todos os ${previewResult.employeesCount} colaborador(es) já estavam sincronizados com a regra.`;
 
     onMutateDb({
       permission: "RECALCULATE_PROJECTIONS",
       module: "ESCALA_MENSAL",
-      action: "GERAR_ESCALA_COM_CONTINUIDADE",
+      action: initialPreserve ? "GERAR_ESCALA_COM_CONTINUIDADE" : "RECALCULAR_ESCALA_DO_ZERO",
       entityType: "MONTHLY_SCHEDULE",
       entityId: `${selectedUnitId}_${selectedYearMonth}`,
       unitId: selectedUnitId,
       yearMonth: selectedYearMonth,
+      afterState: {
+        sectorScope: targetSectorId ? "SECTOR" : "UNIT",
+        sectorId: targetSectorId,
+        sectorName: sectorLabel,
+        preserveManual: initialPreserve,
+        changedCellsCount: previewResult.changedCellsCount,
+        employeesCount: previewResult.employeesCount,
+        boundaryConflicts: previewResult.scopeBoundaryConflicts?.length || 0,
+      },
       summary: summaryText,
       updater: (draft) => {
         const applied = computeGenerationForDraft(draft, previewResult.effectivePreserve);
@@ -675,6 +719,7 @@ export default function ScheduleGridModule({
           existingHeader.status = "DRAFT";
           existingHeader.impactWarning = null;
           existingHeader.lastGeneratedAt = new Date().toISOString();
+          delete existingHeader.validatedEntriesHash;
         } else {
           draft.monthlySchedules.push({
             id: `MS_${selectedUnitId}_${selectedYearMonth}`,
@@ -690,6 +735,7 @@ export default function ScheduleGridModule({
       },
     });
     setImpactReport(null);
+    setPlanningConfirmOp(null);
   };
 
   // Aplicação explícita de status ou faixa de almoço em uma célula (Popover ou Pincel — Seções 9 e 10)
@@ -974,10 +1020,13 @@ export default function ScheduleGridModule({
     });
   };
 
-  // Fluxo "Construir Escala Manual" (Seção 11.1 — 3 opções)
-  const handleExecuteManualBuild = (mode) => {
+  // Fluxo "Construir Escala Manual" (Seção 11.1 — 3 opções com suporte a abrangência por setor)
+  const handleExecuteManualBuild = (mode, explicitTargetSectorId = null) => {
     if (!canEditSchedule || isLockedPublished) return;
-    pushUndoSnapshot(`Construir Escala Manual (${mode})`);
+    const targetSectorId =
+      explicitTargetSectorId !== null ? explicitTargetSectorId : resolveEffectiveTargetSectorId();
+    const sectorLabel = targetSectorId ? sectorsById[targetSectorId]?.name || targetSectorId : "Toda a unidade";
+    pushUndoSnapshot(`Construir Escala Manual (${mode} · ${sectorLabel})`);
 
     onMutateDb({
       permission: "EDIT_SCHEDULE",
@@ -987,142 +1036,53 @@ export default function ScheduleGridModule({
       entityId: `${selectedUnitId}_${selectedYearMonth}`,
       unitId: selectedUnitId,
       yearMonth: selectedYearMonth,
+      afterState: {
+        mode,
+        sectorScope: targetSectorId ? "SECTOR" : "UNIT",
+        sectorId: targetSectorId,
+        sectorName: sectorLabel,
+        sourceMonth: mode === "COPY" ? manualCopySourceMonth : null,
+      },
       summary:
         mode === "EMPTY"
-          ? `Iniciada escala manual vazia para ${selectedYearMonth} (${selectedUnitId}), preservando férias, afastamentos, admissões e feriados fechados.`
+          ? `Iniciada escala manual vazia para ${selectedYearMonth} (${selectedUnitId} · ${sectorLabel}), preservando férias, atestados, afastamentos, admissões e feriados fechados.`
           : mode === "COPY"
-            ? `Escala manual de ${selectedYearMonth} inicializada copiando padrão de ${manualCopySourceMonth}.`
-            : `Escala automática de ${selectedYearMonth} convertida em rascunho manual editável.`,
+            ? `Escala manual de ${selectedYearMonth} (${sectorLabel}) inicializada copiando padrão de ${manualCopySourceMonth}, preservando indisponibilidades da competência.`
+            : `Escala automática de ${selectedYearMonth} (${sectorLabel}) convertida em rascunho manual editável.`,
       updater: (draft) => {
-        const existingOtherUnits = (draft.dailyEntriesByMonth[selectedYearMonth] || []).filter(
-          (e) => e.unitId && e.unitId !== selectedUnitId
-        );
-        const curUnitEntries = (draft.dailyEntriesByMonth[selectedYearMonth] || []).filter(
-          (e) => !e.unitId || e.unitId === selectedUnitId
-        );
-
-        if (mode === "EMPTY") {
-          const emptyEntries = [];
-          for (const emp of draft.employees) {
-            for (const isoDate of monthDates) {
-              const alloc = getActiveAllocationOnDate(
-                draft.allocations,
-                emp.id,
-                isoDate,
-                selectedUnitId
-              );
-              if (!alloc) continue;
-
-              // Preserva eventos obrigatórios (Admissão, Demissão, Férias/Atestado/INSS/LM, Mercado Fechado)
-              const existing = curUnitEntries.find(
-                (e) => e.employeeId === emp.id && e.workDate === isoDate
-              );
-              const unavOnDate = getUnavailabilityOnDate(draft.unavailabilityEvents || [], emp.id, isoDate);
-              const unavStatus = mapUnavailabilityEventToCellStatus(unavOnDate);
-              const marketDay = marketCalendarByDate[isoDate];
-              let preservedStatus = null;
-              if (emp.hireDate && isoDate < emp.hireDate) preservedStatus = "ADM";
-              else if (
-                (emp.terminationDate && isoDate > emp.terminationDate) ||
-                (emp.noticePeriodEndDate && isoDate > emp.noticePeriodEndDate)
-              ) {
-                preservedStatus = "DEM";
-              } else if (unavStatus) {
-                preservedStatus = unavStatus;
-              } else if (existing && ["V", "LM", "INSS", "AT"].includes(existing.status)) {
-                preservedStatus = existing.status;
-              } else if (marketDay?.openingMode === "CLOSED") {
-                preservedStatus = "FECHADO";
-              }
-
-              emptyEntries.push({
-                employeeId: emp.id,
-                workPositionId: alloc.workPositionId,
-                unitId: selectedUnitId,
-                sectorId: alloc.sectorId,
-                workDate: isoDate,
-                status: preservedStatus || "EMPTY",
-                origin: preservedStatus ? "AUTO_GENERATED" : "MANUAL_EMPTY_DRAFT",
-                lunchSlot: null,
-                ruleId: alloc.scheduleRuleId,
-              });
-            }
-          }
-          draft.dailyEntriesByMonth[selectedYearMonth] = [...existingOtherUnits, ...emptyEntries];
-        } else if (mode === "COPY") {
-          const sourceEntries = (draft.dailyEntriesByMonth[manualCopySourceMonth] || []).filter(
-            (e) => !e.unitId || e.unitId === selectedUnitId
-          );
-          const copiedEntries = [];
-          for (const emp of draft.employees) {
-            for (let i = 0; i < monthDates.length; i++) {
-              const isoDate = monthDates[i];
-              const alloc = getActiveAllocationOnDate(
-                draft.allocations,
-                emp.id,
-                isoDate,
-                selectedUnitId
-              );
-              if (!alloc) continue;
-              const dayStr = isoDate.slice(8, 10);
-              const srcMatch = sourceEntries.find(
-                (e) => e.employeeId === emp.id && e.workDate.endsWith(`-${dayStr}`)
-              );
-              copiedEntries.push({
-                employeeId: emp.id,
-                workPositionId: alloc.workPositionId,
-                unitId: selectedUnitId,
-                sectorId: alloc.sectorId,
-                workDate: isoDate,
-                status: srcMatch?.status || "T",
-                origin: "MANUAL_OVERRIDE",
-                lunchSlot: srcMatch?.lunchSlot || null,
-                ruleId: alloc.scheduleRuleId,
-              });
-            }
-          }
-          draft.dailyEntriesByMonth[selectedYearMonth] = [...existingOtherUnits, ...copiedEntries];
-        } else if (mode === "CONVERT_DRAFT") {
-          const converted = curUnitEntries.map((e) => ({
-            ...e,
-            origin: ["V", "LM", "INSS", "AT", "ADM", "DEM", "FECHADO"].includes(e.status)
-              ? e.origin
-              : "MANUAL_OVERRIDE",
-          }));
-          draft.dailyEntriesByMonth[selectedYearMonth] = [...existingOtherUnits, ...converted];
-        }
-
-        let ms = draft.monthlySchedules.find(
-          (x) => x.unitId === selectedUnitId && x.yearMonth === selectedYearMonth
-        );
-        if (ms) {
-          ms.status = "DRAFT";
-        } else {
-          draft.monthlySchedules.push({
-            id: `MS_${selectedUnitId}_${selectedYearMonth}`,
-            unitId: selectedUnitId,
-            yearMonth: selectedYearMonth,
-            status: "DRAFT",
-            versionNumber: 1,
-            versionHistory: [],
-          });
-        }
+        applyUnitManualBuild({
+          draft,
+          mode,
+          selectedUnitId,
+          selectedYearMonth,
+          manualCopySourceMonth,
+          monthDates,
+          marketCalendarByDate,
+          targetSectorId,
+        });
       },
     });
 
     setManualBuildModalOpen(false);
   };
 
-  // Fluxo "Limpar Lançamentos do Mês" (Seção 11.2)
-  const handleConfirmClearMonth = () => {
+  // Fluxo "Limpar Lançamentos do Mês" (Seção 11.2 — unidade inteira ou setor isolado)
+  const handleConfirmClearMonth = (explicitTargetSectorId = null) => {
     if (!canEditSchedule || isLockedPublished) return;
-    pushUndoSnapshot(`Limpar Lançamentos de ${selectedYearMonth}`);
+    const targetSectorId =
+      explicitTargetSectorId !== null ? explicitTargetSectorId : resolveEffectiveTargetSectorId();
+    const sectorLabel = targetSectorId ? sectorsById[targetSectorId]?.name || targetSectorId : "Toda a unidade";
+    pushUndoSnapshot(`Limpar Lançamentos de ${selectedYearMonth} (${sectorLabel})`);
 
-    const affectedCount = monthEntries.filter(
-      (e) =>
-        (!e.unitId || e.unitId === selectedUnitId) &&
-        !["V", "LM", "INSS", "AT", "ADM", "DEM", "FECHADO"].includes(e.status)
-    ).length;
+    const preview = previewPlanningOperationScope({
+      db,
+      operation: "CLEAR",
+      selectedUnitId,
+      selectedYearMonth,
+      monthDates,
+      targetSectorId,
+      marketCalendarByDate,
+    });
 
     onMutateDb({
       permission: "EDIT_SCHEDULE",
@@ -1132,24 +1092,20 @@ export default function ScheduleGridModule({
       entityId: `${selectedUnitId}_${selectedYearMonth}`,
       unitId: selectedUnitId,
       yearMonth: selectedYearMonth,
-      summary: `Limpos ${affectedCount} lançamentos operacionais de ${selectedYearMonth} (${selectedUnitId}), preservando férias, afastamentos, admissões e feriados fechados.`,
+      afterState: {
+        sectorScope: targetSectorId ? "SECTOR" : "UNIT",
+        sectorId: targetSectorId,
+        sectorName: sectorLabel,
+        affectedEntriesCount: preview.affectedEntriesCount,
+      },
+      summary: `Limpos lançamentos operacionais de ${selectedYearMonth} (${selectedUnitId} · ${sectorLabel}), preservando férias, atestados, afastamentos, admissões e feriados fechados.`,
       updater: (draft) => {
-        const list = draft.dailyEntriesByMonth[selectedYearMonth] || [];
-        const homeMap = new Map((draft.employees || []).map((e) => [e.id, e.homeUnitId]));
-        draft.dailyEntriesByMonth[selectedYearMonth] = list.map((e) => {
-          if ((e.unitId || homeMap.get(e.employeeId) || selectedUnitId) !== selectedUnitId) return e;
-          if (["V", "LM", "INSS", "AT", "ADM", "DEM", "FECHADO"].includes(e.status)) return e;
-          return {
-            ...e,
-            status: "EMPTY",
-            lunchSlot: null,
-            origin: "MANUAL_EMPTY_DRAFT",
-          };
+        applyUnitClearMonth({
+          draft,
+          selectedUnitId,
+          selectedYearMonth,
+          targetSectorId,
         });
-        const ms = draft.monthlySchedules.find(
-          (x) => x.unitId === selectedUnitId && x.yearMonth === selectedYearMonth
-        );
-        if (ms) ms.status = "DRAFT";
       },
     });
     setClearMonthModalOpen(false);
@@ -1444,8 +1400,6 @@ export default function ScheduleGridModule({
     return `FOLGA ${projectedDate.slice(8, 10)}/${projectedDate.slice(5, 7)}`;
   };
 
-  const sortedSectors = useMemo(() => sortSectorsPtBr(db.sectors || []), [db.sectors]);
-
   // Agrupa postos e colaboradores por Setor na competência selecionada (ordenação visual alfabética pt-BR)
   // Inclui colaboradores em regime de RATEIO autorizados para a loja selecionada (constam em todas as lojas rateadas)
   const sectorsToRender = useMemo(() => {
@@ -1611,9 +1565,11 @@ export default function ScheduleGridModule({
     URL.revokeObjectURL(url);
   };
 
-  const handleRebalanceSundayLunch = () => {
+  const handleRebalanceSundayLunch = (explicitTargetSectorId = null) => {
     if (!canEditSchedule || isLockedPublished) return;
-    pushUndoSnapshot("Balancear Almoços de Domingo/Feriado");
+    const targetSectorId = explicitTargetSectorId || null;
+    const sectorLabel = targetSectorId ? sectorsById[targetSectorId]?.name || targetSectorId : "Toda a unidade";
+    pushUndoSnapshot(`Balancear Almoços de Domingo/Feriado (${sectorLabel})`);
     onMutateDb({
       permission: "EDIT_SCHEDULE",
       module: "ESCALA_MENSAL",
@@ -1622,25 +1578,23 @@ export default function ScheduleGridModule({
       entityId: `${selectedUnitId}_${selectedYearMonth}`,
       unitId: selectedUnitId,
       yearMonth: selectedYearMonth,
-      summary: `Redistribuídas faixas de almoço (1..4) por setor e turno em ${selectedYearMonth} (${selectedUnitId}).`,
+      afterState: {
+        sectorScope: targetSectorId ? "SECTOR" : "UNIT",
+        sectorId: targetSectorId,
+        sectorName: sectorLabel,
+      },
+      summary: `Redistribuídas faixas de almoço (1..4) em ${selectedYearMonth} (${selectedUnitId} · ${sectorLabel}).`,
       updater: (draft) => {
-        const cur = draft.dailyEntriesByMonth[selectedYearMonth] || [];
-        const homeMap = new Map((draft.employees || []).map((e) => [e.id, e.homeUnitId]));
-        const otherUnits = cur.filter(
-          (e) => (e.unitId || homeMap.get(e.employeeId) || selectedUnitId) !== selectedUnitId
-        );
-        const unitEntries = cur.filter(
-          (e) => (e.unitId || homeMap.get(e.employeeId) || selectedUnitId) === selectedUnitId
-        );
-        const balancedUnit = balanceSectorSundayLunchSlots({
-          entries: unitEntries,
-          allocations: draft.allocations,
+        applyUnitSundayLunchRebalance({
+          draft,
+          selectedUnitId,
+          selectedYearMonth,
           shiftsById,
-          preserveManual: true,
+          targetSectorId,
         });
-        draft.dailyEntriesByMonth[selectedYearMonth] = [...otherUnits, ...balancedUnit];
       },
     });
+    setPlanningConfirmOp(null);
   };
 
   const handleGridCellKeyDown = (ev, emp, pos, isoDate) => {
@@ -2275,14 +2229,14 @@ export default function ScheduleGridModule({
                   {
                     id: "gen_cont",
                     icon: "refresh",
-                    label: `Gerar com continuidade (${prevYearMonth})`,
-                    onClick: () => handleGenerateMonthSchedule(true),
+                    label: `Gerar com continuidade (${prevYearMonth})...`,
+                    onClick: () => openPlanningOperationModal("RECALC_CONT"),
                   },
                   {
                     id: "gen_cont_full",
                     icon: "refresh",
-                    label: `Recalcular competência do zero (${prevYearMonth})`,
-                    onClick: () => handleGenerateMonthSchedule(false),
+                    label: `Recalcular competência do zero (${prevYearMonth})...`,
+                    onClick: () => openPlanningOperationModal("RECALC_ZERO"),
                   },
                   ...(canEditSchedule
                     ? [
@@ -2290,14 +2244,14 @@ export default function ScheduleGridModule({
                         {
                           id: "lunch_bal",
                           icon: "clock",
-                          label: "Balancear intervalos de domingo (1 a 4)",
-                          onClick: handleRebalanceSundayLunch,
+                          label: "Balancear intervalos de domingo (1 a 4)...",
+                          onClick: () => openPlanningOperationModal("LUNCH_BALANCE"),
                         },
                         {
                           id: "manual_build",
                           icon: "sliders",
                           label: "Construir escala manual...",
-                          onClick: () => setManualBuildModalOpen(true),
+                          onClick: () => openPlanningOperationModal("MANUAL_BUILD"),
                         },
                       ]
                     : []),
@@ -2483,17 +2437,9 @@ export default function ScheduleGridModule({
                   {
                     id: "regen_overwrite",
                     icon: "refresh",
-                    label: "Recalcular descartando ajustes manuais",
+                    label: "Recalcular descartando ajustes manuais...",
                     danger: true,
-                    onClick: () => {
-                      if (
-                        window.confirm(
-                          "Recalcular integralmente a competência substituindo todas as edições manuais?"
-                        )
-                      ) {
-                        handleGenerateMonthSchedule(false);
-                      }
-                    },
+                    onClick: () => openPlanningOperationModal("RECALC_ZERO"),
                   },
                   { separator: true },
                   {
@@ -2501,7 +2447,7 @@ export default function ScheduleGridModule({
                     icon: "trash",
                     label: "Limpar lançamentos da competência...",
                     danger: true,
-                    onClick: () => setClearMonthModalOpen(true),
+                    onClick: () => openPlanningOperationModal("CLEAR"),
                   },
                 ]}
               />
@@ -3718,15 +3664,95 @@ export default function ScheduleGridModule({
         </div>
       )}
 
-      {/* MODAL: CONSTRUIR ESCALA MANUAL (Seção 11.1 — 3 Modos) */}
-      {manualBuildModalOpen && canEditSchedule && (
+      {/* MODAL: CONSTRUIR ESCALA MANUAL (Seção 11.1 + Seletor de Abrangência por Setor P3) */}
+      {manualBuildModalOpen && canEditSchedule && (() => {
+        const effTargetSec = resolveEffectiveTargetSectorId();
+        const scopePrev = previewPlanningOperationScope({
+          db,
+          operation: "EMPTY",
+          selectedUnitId,
+          selectedYearMonth,
+          monthDates,
+          targetSectorId: effTargetSec,
+          marketCalendarByDate,
+        });
+        return (
         <div style={ui.modalBackdrop}>
-          <div style={{ ...ui.modalCard, width: 520 }}>
+          <div style={{ ...ui.modalCard, width: 560 }}>
             <div style={{ fontSize: 15, fontWeight: 800, marginBottom: 6 }}>
               🛠️ Construir Escala Manual ({selectedYearMonth} · {activeUnitObj?.name || activeUnitObj?.code || selectedUnitId})
             </div>
-            <div style={{ fontSize: 12, color: "#475569", marginBottom: 14 }}>
-              Escolha como deseja iniciar ou estruturar a construção manual desta competência. Após concluir, valide a escala para que ela alimente automaticamente o próximo mês ({nextYearMonth}).
+            <div style={{ fontSize: 12, color: "#475569", marginBottom: 12 }}>
+              Escolha a abrangência (unidade inteira ou somente um setor) e como deseja iniciar ou estruturar a construção manual desta competência.
+            </div>
+
+            <div
+              style={{
+                padding: "10px 12px",
+                borderRadius: 8,
+                background: "#F8FAFC",
+                border: "1px solid #CBD5E1",
+                marginBottom: 12,
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                fontSize: 12,
+              }}
+            >
+              <div style={{ fontWeight: 700, color: "#0F172A" }}>Abrangência da operação:</div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                  <input
+                    type="radio"
+                    name="manual_build_scope"
+                    checked={planningScopeMode === "UNIT"}
+                    onChange={() => setPlanningScopeMode("UNIT")}
+                  />
+                  <span>Toda a unidade</span>
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                  <input
+                    type="radio"
+                    name="manual_build_scope"
+                    checked={planningScopeMode === "SECTOR"}
+                    onChange={() => {
+                      setPlanningScopeMode("SECTOR");
+                      if (!planningTargetSectorId) {
+                        setPlanningTargetSectorId(filterSectorId || sortedSectors[0]?.id || "");
+                      }
+                    }}
+                  />
+                  <span>Somente um setor específico</span>
+                </label>
+              </div>
+              {planningScopeMode === "SECTOR" && (
+                <select
+                  aria-label="Setor alvo da operação"
+                  value={planningTargetSectorId}
+                  onChange={(e) => setPlanningTargetSectorId(e.target.value)}
+                  style={ui.select}
+                >
+                  {sortedSectors.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <div style={{ fontSize: 11.5, color: "#334155", lineHeight: 1.45 }}>
+                <strong>Escopo:</strong> {scopePrev.sectorName} ·{" "}
+                <strong>{scopePrev.affectedEmployeesCount}</strong> colaborador(es) ·{" "}
+                <strong>{scopePrev.affectedEntriesCount}</strong> dia(s) operacionais ·{" "}
+                <strong>{scopePrev.preservedMandatoryCount}</strong> dia(s) obrigatórios preservados (Férias, AT, INSS, LM, ADM, DEM, FECH).
+                {planningScopeMode === "SECTOR" && (
+                  <> Todos os demais setores permanecem integralmente preservados.</>
+                )}
+                {scopePrev.willDowngradeValidated && (
+                  <div style={{ color: "#92400E", fontWeight: 700, marginTop: 4 }}>
+                    Atenção: a escala desta competência está VALIDADA e retornará para RASCUNHO após a alteração.
+                  </div>
+                )}
+              </div>
             </div>
 
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -3735,13 +3761,14 @@ export default function ScheduleGridModule({
                   1. Iniciar Escala Vazia (Células em Branco)
                 </div>
                 <div style={{ fontSize: 11.5, color: "#64748b", margin: "4px 0 8px" }}>
-                  Limpa todos os dias operacionais para preenchimento do zero com o Pincel ou Clique Contextual, preservando apenas Férias, Afastamentos, Admissões e Feriados Fechados.
+                  Substitui ajustes manuais no escopo selecionado ({scopePrev.manualOverridesInScope} célula(s) manuais) para preenchimento do zero, preservando Férias, Atestados (AT), Licenças, INSS, Admissões, Desligamentos e Feriados Fechados.
                 </div>
                 <button
-                  onClick={() => handleExecuteManualBuild("EMPTY")}
+                  disabled={planningScopeMode === "SECTOR" && !planningTargetSectorId}
+                  onClick={() => handleExecuteManualBuild("EMPTY", effTargetSec)}
                   style={ui.btnPrimary}
                 >
-                  Iniciar Grade Vazia para Preenchimento Manual
+                  Iniciar Grade Vazia ({scopePrev.sectorName})
                 </button>
               </div>
 
@@ -3750,7 +3777,7 @@ export default function ScheduleGridModule({
                   2. Copiar Escala de Outro Período
                 </div>
                 <div style={{ fontSize: 11.5, color: "#64748b", margin: "4px 0 8px" }}>
-                  Importa os lançamentos de outra competência como rascunho manual editável:
+                  Importa lançamentos operacionais de outra competência como rascunho manual (substitui ajustes manuais no escopo, mas preserva férias/afastamentos do destino e não importa afastamentos da origem):
                 </div>
                 <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                   <input
@@ -3760,10 +3787,11 @@ export default function ScheduleGridModule({
                     style={ui.input}
                   />
                   <button
-                    onClick={() => handleExecuteManualBuild("COPY")}
+                    disabled={planningScopeMode === "SECTOR" && !planningTargetSectorId}
+                    onClick={() => handleExecuteManualBuild("COPY", effTargetSec)}
                     style={ui.btnPrimary}
                   >
-                    Copiar de {manualCopySourceMonth}
+                    Copiar de {manualCopySourceMonth} ({scopePrev.sectorName})
                   </button>
                 </div>
               </div>
@@ -3773,13 +3801,14 @@ export default function ScheduleGridModule({
                   3. Converter Escala Automática Atual em Rascunho Editável
                 </div>
                 <div style={{ fontSize: 11.5, color: "#64748b", margin: "4px 0 8px" }}>
-                  Fixa os lançamentos automáticos atuais como base manual (`MANUAL_OVERRIDE`) para ajustes finos.
+                  Fixa os lançamentos operacionais atuais do escopo como base manual (`MANUAL_OVERRIDE`), preservando ajustes manuais e indisponibilidades.
                 </div>
                 <button
-                  onClick={() => handleExecuteManualBuild("CONVERT_DRAFT")}
+                  disabled={planningScopeMode === "SECTOR" && !planningTargetSectorId}
+                  onClick={() => handleExecuteManualBuild("CONVERT_DRAFT", effTargetSec)}
                   style={ui.btnSecondary}
                 >
-                  Converter Grade Atual em Rascunho Manual
+                  Converter em Rascunho Manual ({scopePrev.sectorName})
                 </button>
               </div>
             </div>
@@ -3791,37 +3820,256 @@ export default function ScheduleGridModule({
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
-      {/* MODAL: LIMPAR LANÇAMENTOS DO MÊS (Seção 11.2) */}
-      {clearMonthModalOpen && canEditSchedule && (
+      {/* MODAL: LIMPAR LANÇAMENTOS DO MÊS (Seção 11.2 + Abrangência por Setor P3) */}
+      {clearMonthModalOpen && canEditSchedule && (() => {
+        const effTargetSec = resolveEffectiveTargetSectorId();
+        const clearPrev = previewPlanningOperationScope({
+          db,
+          operation: "CLEAR",
+          selectedUnitId,
+          selectedYearMonth,
+          monthDates,
+          targetSectorId: effTargetSec,
+          marketCalendarByDate,
+        });
+        return (
         <div style={ui.modalBackdrop}>
-          <div style={ui.modalCard}>
+          <div style={{ ...ui.modalCard, width: 540 }}>
             <div style={{ fontSize: 15, fontWeight: 800, color: "#b45309", marginBottom: 8 }}>
-              🧹 Confirmar Limpeza dos Lançamentos de {selectedYearMonth}
+              🧹 Confirmar Limpeza dos Lançamentos ({selectedYearMonth} · {clearPrev.unitName})
             </div>
+
+            <div
+              style={{
+                padding: "10px 12px",
+                borderRadius: 8,
+                background: "#F8FAFC",
+                border: "1px solid #CBD5E1",
+                marginBottom: 12,
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                fontSize: 12,
+              }}
+            >
+              <div style={{ fontWeight: 700, color: "#0F172A" }}>Abrangência da limpeza:</div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                  <input
+                    type="radio"
+                    name="clear_month_scope"
+                    checked={planningScopeMode === "UNIT"}
+                    onChange={() => setPlanningScopeMode("UNIT")}
+                  />
+                  <span>Toda a unidade</span>
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                  <input
+                    type="radio"
+                    name="clear_month_scope"
+                    checked={planningScopeMode === "SECTOR"}
+                    onChange={() => {
+                      setPlanningScopeMode("SECTOR");
+                      if (!planningTargetSectorId) {
+                        setPlanningTargetSectorId(filterSectorId || sortedSectors[0]?.id || "");
+                      }
+                    }}
+                  />
+                  <span>Somente um setor específico</span>
+                </label>
+              </div>
+              {planningScopeMode === "SECTOR" && (
+                <select
+                  aria-label="Setor alvo da limpeza"
+                  value={planningTargetSectorId}
+                  onChange={(e) => setPlanningTargetSectorId(e.target.value)}
+                  style={ui.select}
+                >
+                  {sortedSectors.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
             <div style={{ fontSize: 12, color: "#334155", lineHeight: 1.5, marginBottom: 14 }}>
-              Esta operação irá redefinir para <strong>Vazio (—)</strong> todos os lançamentos de trabalho e folga dos colaboradores da unidade <strong>{activeUnitObj?.name || activeUnitObj?.code || selectedUnitId}</strong> na competência <strong>{selectedYearMonth}</strong>.
+              <strong>Unidade:</strong> {clearPrev.unitName} · <strong>Competência:</strong> {selectedYearMonth}
               <br />
+              <strong>Escopo selecionado:</strong> {clearPrev.sectorName} ({clearPrev.affectedEmployeesCount} colaborador(es) · {clearPrev.affectedEntriesCount} lançamento(s) operacionais)
               <br />
-              ✅ <strong>Serão preservados automaticamente:</strong> Férias (`FÉR`), Atestados (`AT`), Licenças (`LM`/`INSS`), datas de Admissão (`ADM`), Desligamentos (`DEM`) e dias de Mercado Fechado (`FECH`).
+              <strong>Intervenções manuais no escopo:</strong> {clearPrev.manualOverridesInScope} célula(s) serão substituídas por vazio (—).
+              {planningScopeMode === "SECTOR" && (
+                <>
+                  <br />
+                  🔒 <strong>Demais setores:</strong> integralmente preservados (lançamentos, manuais, intervalos e ciclos).
+                </>
+              )}
               <br />
-              ↩ Você poderá reverter esta ação imediatamente usando o botão <strong>Desfazer</strong>.
+              ✅ <strong>Preservados automaticamente:</strong> Férias (`FÉR`), Atestados (`AT`), Licenças (`LM`/`INSS`), Admissões (`ADM`), Desligamentos (`DEM`) e Mercado Fechado (`FECH`) ({clearPrev.preservedMandatoryCount} dia(s)).
+              {clearPrev.willDowngradeValidated && (
+                <div style={{ color: "#92400E", fontWeight: 700, marginTop: 6 }}>
+                  Atenção: a escala desta competência está VALIDADA e retornará para RASCUNHO.
+                </div>
+              )}
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button onClick={() => setClearMonthModalOpen(false)} style={ui.btnSecondary}>
                 Cancelar
               </button>
               <button
-                onClick={handleConfirmClearMonth}
+                disabled={planningScopeMode === "SECTOR" && !planningTargetSectorId}
+                onClick={() => handleConfirmClearMonth(effTargetSec)}
                 style={{ ...ui.btnPrimary, background: "#b45309" }}
               >
-                Confirmar Limpeza do Mês
+                Confirmar Limpeza ({clearPrev.sectorName})
               </button>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
+
+      {/* MODAL UNIFICADO DE CONFIRMAÇÃO E ABRANGÊNCIA (RECALC_CONT / RECALC_ZERO / LUNCH_BALANCE — Fase P3) */}
+      {planningConfirmOp && (canEditSchedule || canRecalculate) && !isLockedPublished && (() => {
+        const effTargetSec = resolveEffectiveTargetSectorId();
+        const opKey = planningConfirmOp.op;
+        const opMeta = {
+          RECALC_CONT: {
+            title: `Gerar / Recalcular com Continuidade (${prevYearMonth})`,
+            confirmLabel: "Confirmar geração com continuidade",
+            manualMsg: "Preserva todas as intervenções manuais (MANUAL_OVERRIDE) no escopo selecionado.",
+            danger: false,
+            onConfirm: () => handleGenerateMonthSchedule(true, effTargetSec),
+          },
+          RECALC_ZERO: {
+            title: `Recalcular Competência do Zero (${prevYearMonth})`,
+            confirmLabel: "Confirmar recálculo do zero",
+            manualMsg: "Substitui as intervenções manuais dentro do escopo selecionado (preservando férias, atestados, afastamentos, feriados fechados e todos os demais setores).",
+            danger: true,
+            onConfirm: () => handleGenerateMonthSchedule(false, effTargetSec),
+          },
+          LUNCH_BALANCE: {
+            title: "Balancear Intervalos de Domingo / Feriado (Faixas 1 a 4)",
+            confirmLabel: "Confirmar balanceamento de intervalos",
+            manualMsg: "Preserva intervalos definidos manualmente (MANUAL_OVERRIDE) e redistribui somente faixas automáticas no escopo selecionado.",
+            danger: false,
+            onConfirm: () => handleRebalanceSundayLunch(effTargetSec),
+          },
+        }[opKey];
+        if (!opMeta) return null;
+        const opPrev = previewPlanningOperationScope({
+          db,
+          operation: opKey,
+          selectedUnitId,
+          selectedYearMonth,
+          monthDates,
+          targetSectorId: effTargetSec,
+          marketCalendarByDate,
+        });
+        return (
+          <div style={ui.modalBackdrop}>
+            <div style={{ ...ui.modalCard, width: 540 }}>
+              <div style={{ fontSize: 15, fontWeight: 800, color: opMeta.danger ? "#991B1B" : "#0F172A", marginBottom: 8 }}>
+                {opMeta.title}
+              </div>
+
+              <div
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: 8,
+                  background: "#F8FAFC",
+                  border: "1px solid #CBD5E1",
+                  marginBottom: 12,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                  fontSize: 12,
+                }}
+              >
+                <div style={{ fontWeight: 700, color: "#0F172A" }}>Abrangência da operação:</div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 12 }}>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                    <input
+                      type="radio"
+                      name="planning_op_scope"
+                      checked={planningScopeMode === "UNIT"}
+                      onChange={() => setPlanningScopeMode("UNIT")}
+                    />
+                    <span>Toda a unidade</span>
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                    <input
+                      type="radio"
+                      name="planning_op_scope"
+                      checked={planningScopeMode === "SECTOR"}
+                      onChange={() => {
+                        setPlanningScopeMode("SECTOR");
+                        if (!planningTargetSectorId) {
+                          setPlanningTargetSectorId(filterSectorId || sortedSectors[0]?.id || "");
+                        }
+                      }}
+                    />
+                    <span>Somente um setor específico</span>
+                  </label>
+                </div>
+                {planningScopeMode === "SECTOR" && (
+                  <select
+                    aria-label="Setor selecionado para planejamento"
+                    value={planningTargetSectorId}
+                    onChange={(e) => setPlanningTargetSectorId(e.target.value)}
+                    style={ui.select}
+                  >
+                    {sortedSectors.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              <div style={{ fontSize: 12, color: "#334155", lineHeight: 1.55, marginBottom: 14 }}>
+                <strong>Unidade:</strong> {opPrev.unitName} · <strong>Competência:</strong> {selectedYearMonth}
+                <br />
+                <strong>Setor / Escopo:</strong> {opPrev.sectorName}
+                <br />
+                <strong>Impacto estimado:</strong> {opPrev.affectedEmployeesCount} colaborador(es) · {opPrev.affectedEntriesCount} lançamento(s) operacionais
+                <br />
+                <strong>Intervenções manuais ({opPrev.manualOverridesInScope} no escopo):</strong> {opMeta.manualMsg}
+                {planningScopeMode === "SECTOR" && (
+                  <>
+                    <br />
+                    🔒 <strong>Isolamento garantido:</strong> Todos os demais setores (lançamentos, ajustes manuais, intervalos e ciclos) permanecerão intactos.
+                  </>
+                )}
+                {opPrev.willDowngradeValidated && (
+                  <div style={{ color: "#92400E", fontWeight: 700, marginTop: 6 }}>
+                    Atenção: esta competência está VALIDADA e retornará para RASCUNHO após a execução.
+                  </div>
+                )}
+              </div>
+
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                <button onClick={() => setPlanningConfirmOp(null)} style={ui.btnSecondary}>
+                  Cancelar
+                </button>
+                <button
+                  disabled={planningScopeMode === "SECTOR" && !planningTargetSectorId}
+                  onClick={opMeta.onConfirm}
+                  style={opMeta.danger ? { ...ui.btnPrimary, background: "#B91C1C" } : ui.btnPrimary}
+                >
+                  {opMeta.confirmLabel}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* MODAL: CHECKLIST DE VALIDAÇÃO EM 10 NÍVEIS (Seção 12) */}
       {validationModalData && (
