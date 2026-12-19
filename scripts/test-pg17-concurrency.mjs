@@ -162,6 +162,7 @@ async function run() {
   psqlSync(`
     SET ROLE service_role;
     SELECT public.admin_bootstrap_first_master('${users.master.id}', '${users.master.email}', 'Master PG17');
+    UPDATE public.erp_profiles SET status = 'ACTIVE', must_change_password = false WHERE id = '${users.master.id}';
     SELECT public.admin_create_profile('${users.master.id}', '${users.dir.id}',      '${users.dir.email}',      'Diretoria PG17', 'HR_DIRECTOR',  '{}'::text[],         '{}'::text[], '{}'::text[], 'GLOBAL', '[]'::jsonb, null);
     SELECT public.admin_create_profile('${users.master.id}', '${users.hr.id}',       '${users.hr.email}',       'RH PG17',        'HR',           '{}'::text[],         '{}'::text[], '{}'::text[], 'GLOBAL', '[]'::jsonb, null);
     SELECT public.admin_create_profile('${users.master.id}', '${users.dp.id}',       '${users.dp.email}',       'DP PG17',        'DP',           '{}'::text[],         '{}'::text[], '{}'::text[], 'GLOBAL', '[]'::jsonb, null);
@@ -497,13 +498,21 @@ async function run() {
   // 9. INTEGRIDADE REFERENCIAL, RBAC V2 E RLS NO PG17 REAL
   // ---------------------------------------------------------------------------
   console.log("=== 9. INTEGRIDADE REFERENCIAL, RBAC V2 E RLS ===");
+  const getRev = (scope, kind, period = "") =>
+    Number(
+      psqlSync(
+        `SELECT coalesce((SELECT revision FROM public.erp_partitions WHERE scope='${scope}' AND kind='${kind}' AND period='${period}'), 0);`
+      ).trim()
+    );
+
   // 9a) DUPLICATE_PARTITION_IN_BATCH
+  const revL3Av = getRev("LOJA_03", "availability");
   const dupRes = lastJsonLine(
     psqlSync(
       jwtSessionSql(
         users.hr,
         rpcSql(
-          `public.erp_save_batch('[{"scope":"LOJA_03","kind":"availability","period":"","expected_revision":1,"data":{"unavailabilityEvents":[]}},{"scope":"LOJA_03","kind":"availability","period":"","expected_revision":1,"data":{"unavailabilityEvents":[]}}]'::jsonb, '[]'::jsonb)`
+          `public.erp_save_batch('[{"scope":"LOJA_03","kind":"availability","period":"","expected_revision":${revL3Av},"data":{"unavailabilityEvents":[]}},{"scope":"LOJA_03","kind":"availability","period":"","expected_revision":${revL3Av},"data":{"unavailabilityEvents":[]}}]'::jsonb, '[]'::jsonb)`
         )
       )
     )
@@ -517,7 +526,7 @@ async function run() {
       jwtSessionSql(
         users.hr,
         rpcSql(
-          `public.erp_save_batch('[{"scope":"LOJA_03","kind":"availability","period":"","expected_revision":1,"data":{"unavailabilityEvents":[{"id":"EV_X","employeeId":"GHOST","eventType":"VACATION","startDate":"2027-01-01","endDate":"2027-01-10"}]}}]'::jsonb, '[]'::jsonb)`
+          `public.erp_save_batch('[{"scope":"LOJA_03","kind":"availability","period":"","expected_revision":${revL3Av},"data":{"unavailabilityEvents":[{"id":"EV_X","employeeId":"GHOST","eventType":"VACATION","startDate":"2027-01-01","endDate":"2027-01-10"}]}}]'::jsonb, '[]'::jsonb)`
         )
       )
     )
@@ -529,7 +538,7 @@ async function run() {
       jwtSessionSql(
         users.hr,
         rpcSql(
-          `public.erp_save_batch('[{"scope":"LOJA_03","kind":"availability","period":"","expected_revision":1,"data":{"unavailabilityEvents":[{"id":"EV_D","employeeId":"E3","eventType":"VACATION","startDate":"2027-01-01","endDate":"2027-01-10"},{"id":"EV_D","employeeId":"E3","eventType":"VACATION","startDate":"2027-02-01","endDate":"2027-02-10"}]}}]'::jsonb, '[]'::jsonb)`
+          `public.erp_save_batch('[{"scope":"LOJA_03","kind":"availability","period":"","expected_revision":${revL3Av},"data":{"unavailabilityEvents":[{"id":"EV_D","employeeId":"E3","eventType":"VACATION","startDate":"2027-01-01","endDate":"2027-01-10"},{"id":"EV_D","employeeId":"E3","eventType":"VACATION","startDate":"2027-02-01","endDate":"2027-02-10"}]}}]'::jsonb, '[]'::jsonb)`
         )
       )
     )
@@ -537,25 +546,27 @@ async function run() {
   assert.equal(dupEv.error, "DUPLICATE_EVENT_ID");
 
   // Sobreposição cross-partition rateio (E_RAT em LOJA_01 vs LOJA_02)
+  const revL1Av = getRev("LOJA_01", "availability");
   assert.equal(
     lastJsonLine(
       psqlSync(
         jwtSessionSql(
           users.hr,
           rpcSql(
-            `public.erp_save_batch('[{"scope":"LOJA_01","kind":"availability","period":"","expected_revision":1,"data":{"unavailabilityEvents":[{"id":"EV_RAT_1","employeeId":"E_RAT","eventType":"VACATION","startDate":"2027-03-01","endDate":"2027-03-15"}]}}]'::jsonb, '[]'::jsonb)`
+            `public.erp_save_batch('[{"scope":"LOJA_01","kind":"availability","period":"","expected_revision":${revL1Av},"data":{"unavailabilityEvents":[{"id":"EV_RAT_1","employeeId":"E_RAT","eventType":"VACATION","startDate":"2027-03-01","endDate":"2027-03-15"}]}}]'::jsonb, '[]'::jsonb)`
           )
         )
       )
     ).ok,
     true
   );
+  const revL2Av = getRev("LOJA_02", "availability");
   const crossOv = lastJsonLine(
     psqlSync(
       jwtSessionSql(
         users.hr,
         rpcSql(
-          `public.erp_save_batch('[{"scope":"LOJA_02","kind":"availability","period":"","expected_revision":1,"data":{"unavailabilityEvents":[{"id":"EV_RAT_2","employeeId":"E_RAT","eventType":"MEDICAL_CERTIFICATE","startDate":"2027-03-10","endDate":"2027-03-12"}]}}]'::jsonb, '[]'::jsonb)`
+          `public.erp_save_batch('[{"scope":"LOJA_02","kind":"availability","period":"","expected_revision":${revL2Av},"data":{"unavailabilityEvents":[{"id":"EV_RAT_2","employeeId":"E_RAT","eventType":"MEDICAL_CERTIFICATE","startDate":"2027-03-10","endDate":"2027-03-12"}]}}]'::jsonb, '[]'::jsonb)`
         )
       )
     )
@@ -563,25 +574,27 @@ async function run() {
   assert.equal(crossOv.error, "OVERLAPPING_UNAVAILABILITY");
 
   // 9c) DP cria NOTICE_PERIOD em LOJA_01 (2027-04); DP_ASSISTANT bloqueado ao tentar remover
+  const revL1Av2 = getRev("LOJA_01", "availability");
   assert.equal(
     lastJsonLine(
       psqlSync(
         jwtSessionSql(
           users.dp,
           rpcSql(
-            `public.erp_save_batch('[{"scope":"LOJA_01","kind":"availability","period":"","expected_revision":2,"data":{"unavailabilityEvents":[{"id":"EV_RAT_1","employeeId":"E_RAT","eventType":"VACATION","startDate":"2027-03-01","endDate":"2027-03-15"},{"id":"EV_NP_1","employeeId":"E1","eventType":"NOTICE_PERIOD","startDate":"2027-04-01","endDate":"2027-04-30"}]}}]'::jsonb, '[]'::jsonb)`
+            `public.erp_save_batch('[{"scope":"LOJA_01","kind":"availability","period":"","expected_revision":${revL1Av2},"data":{"unavailabilityEvents":[{"id":"EV_RAT_1","employeeId":"E_RAT","eventType":"VACATION","startDate":"2027-03-01","endDate":"2027-03-15"},{"id":"EV_NP_1","employeeId":"E1","eventType":"NOTICE_PERIOD","startDate":"2027-04-01","endDate":"2027-04-30"}]}}]'::jsonb, '[]'::jsonb)`
           )
         )
       )
     ).ok,
     true
   );
+  const revL1Av3 = getRev("LOJA_01", "availability");
   const dpaRem = lastJsonLine(
     psqlSync(
       jwtSessionSql(
         users.dpAssist,
         rpcSql(
-          `public.erp_save_batch('[{"scope":"LOJA_01","kind":"availability","period":"","expected_revision":3,"data":{"unavailabilityEvents":[{"id":"EV_RAT_1","employeeId":"E_RAT","eventType":"VACATION","startDate":"2027-03-01","endDate":"2027-03-15"}]}}]'::jsonb, '[]'::jsonb)`
+          `public.erp_save_batch('[{"scope":"LOJA_01","kind":"availability","period":"","expected_revision":${revL1Av3},"data":{"unavailabilityEvents":[{"id":"EV_RAT_1","employeeId":"E_RAT","eventType":"VACATION","startDate":"2027-03-01","endDate":"2027-03-15"}]}}]'::jsonb, '[]'::jsonb)`
         )
       )
     )
@@ -631,7 +644,10 @@ async function run() {
          FROM public.erp_load_authorized_partitions()
         WHERE kind = 'schedule' AND period = '2026-11';`
     )
-  ).trim();
+  )
+    .trim()
+    .split(/\r?\n/)
+    .pop();
   assert.equal(empVis, "PUBLISHED|v1", "EMPLOYEE deve continuar vendo snapshot oficial v1 PUBLISHED enquanto v2 está em DRAFT");
 
   console.log("OK: Integridade referencial, RBAC V2 (DP_ASSISTANT, MANAGER) e RLS (EMPLOYEE v1 snapshot) validados.");
