@@ -1141,3 +1141,369 @@ test("SECTOR-PLAN-01 (P3): Isolamento estrutural das 7 operações de planejamen
   assert.equal(rPubSector.ok, false);
   assert.equal(rPubSector.error, "SCHEDULE_LOCKED", "Operação por setor jamais pode contornar bloqueio de escala PUBLISHED");
 });
+
+// =============================================================================
+// FASE P5 — FECHAMENTO DAS LACUNAS DE TESTES PERMANENTES (REV-01 A REV-08)
+// =============================================================================
+
+test("P5-REV01: Recusa formal de solicitação de reabertura mantém PUBLISHED intacta e registra decisão", async () => {
+  const { db, users } = await buildThreeStoreWorld();
+
+  // HR solicita reabertura de LOJA_01/2026-11 (PUBLISHED)
+  const reqRes = await asUser(db, claims(users.hr), () =>
+    rpc(db, "erp_create_reopen_request", ["LOJA_01", "2026-11", "Solicitação para teste de recusa pela diretoria"])
+  );
+  assert.equal(reqRes.ok, true);
+  assert.equal(reqRes.request.status, "PENDING");
+
+  // HR_DIRECTOR recusa a solicitação (approve = false)
+  const rejRes = await asUser(db, claims(users.hrDirector), () =>
+    rpc(db, "erp_review_reopen_request", [reqRes.request.id, false, "Ajuste não autorizado nesta competência"])
+  );
+  assert.equal(rejRes.ok, true);
+  assert.equal(rejRes.request?.status, "REJECTED");
+
+  // Escala LOJA_01/2026-11 continua estritamente PUBLISHED (v1)
+  const stAfter = await loadState(db, users.hrDirector);
+  const ms1 = stAfter.memDb.monthlySchedules.find((m) => m.unitId === "LOJA_01" && m.yearMonth === "2026-11");
+  assert.equal(ms1.status, "PUBLISHED");
+  assert.equal(ms1.versionNumber, 1);
+
+  // Lista de solicitações reflete status REJECTED
+  const listRes = await asUser(db, claims(users.hrDirector), () =>
+    rpc(db, "erp_list_reopen_requests", [JSON.stringify({ unitId: "LOJA_01" })])
+  );
+  assert.equal(listRes.ok, true);
+  const found = listRes.requests.find((r) => r.id === reqRes.request.id);
+  assert.equal(found?.status, "REJECTED");
+});
+
+test("P5-REV04: DUPLICATE_PARTITION_IN_BATCH e bloqueios indiretos de PUBLISHED em structure, rules, positions e employees", async () => {
+  const { db, users } = await buildThreeStoreWorld();
+  const st = await loadState(db, users.master);
+
+  // 1) DUPLICATE_PARTITION_IN_BATCH recusado antes de qualquer escrita
+  const schedL2 = st.partitionsMap.get("LOJA_02|schedule|2026-11");
+  const revL2 = st.revisionsByKey.get("LOJA_02|schedule|2026-11");
+  const dupPayload = [
+    { scope: "LOJA_02", kind: "schedule", period: "2026-11", expected_revision: revL2, data: schedL2.data },
+    { scope: "LOJA_02", kind: "schedule", period: "2026-11", expected_revision: revL2, data: schedL2.data },
+  ];
+  const rDup = await asUser(db, claims(users.hr), () =>
+    rpc(db, "erp_save_batch", [JSON.stringify(dupPayload), "[]"])
+  );
+  assert.equal(rDup.ok, false);
+  assert.equal(rDup.error, "DUPLICATE_PARTITION_IN_BATCH");
+
+  // 2) Bloqueio indireto em `positions`: excluir posto POS_L1_1 usado em LOJA_01/2026-11 PUBLISHED
+  let nd = structuredClone(st.memDb);
+  nd.workPositions = nd.workPositions.filter((p) => p.id !== "POS_L1_1");
+  const rDelPos = await saveDiff(db, users.master, st.partitionsMap, nd, st.revisionsByKey);
+  assert.equal(rDelPos.ok, false);
+  assert.equal(rDelPos.error, "SCHEDULE_LOCKED_INDIRECT");
+
+  // 3) Bloqueio indireto em `structure`: excluir unidade LOJA_01 com escala PUBLISHED
+  nd = structuredClone(st.memDb);
+  nd.units = nd.units.filter((u) => u.id !== "LOJA_01");
+  const rDelUnit = await saveDiff(db, users.master, st.partitionsMap, nd, st.revisionsByKey);
+  assert.equal(rDelUnit.ok, false);
+  assert.equal(rDelUnit.error, "SCHEDULE_LOCKED_INDIRECT");
+
+  // 4) Bloqueio indireto em `rules`: excluir regra R_6X1 usada em escala PUBLISHED
+  nd = structuredClone(st.memDb);
+  nd.scheduleRules = nd.scheduleRules.filter((r) => r.id !== "R_6X1");
+  const rDelRule = await saveDiff(db, users.master, st.partitionsMap, nd, st.revisionsByKey);
+  assert.equal(rDelRule.ok, false);
+  assert.equal(rDelRule.error, "SCHEDULE_LOCKED_INDIRECT");
+
+  // 5) Bloqueio indireto em `employees`: alterar hireDate de EMP_L1_1 presente em escala PUBLISHED
+  nd = structuredClone(st.memDb);
+  nd.employees.find((e) => e.id === "EMP_L1_1").hireDate = "2026-07-01";
+  const rHire = await saveDiff(db, users.master, st.partitionsMap, nd, st.revisionsByKey);
+  assert.equal(rHire.ok, false);
+  assert.equal(rHire.error, "SCHEDULE_LOCKED_INDIRECT");
+});
+
+test("P5-REV05: Server-side EMPLOYEE_NOT_FOUND, DUPLICATE_EVENT_ID, sobreposição cross-partition de rateio e férias fracionadas/virada de ano", async () => {
+  const { db, users } = await buildThreeStoreWorld();
+  let st = await loadState(db, users.hr);
+
+  // 1) EMPLOYEE_NOT_FOUND
+  const revL2Av = st.revisionsByKey.get("LOJA_02|availability|") ?? 0;
+  const rNotFound = await asUser(db, claims(users.hr), () =>
+    rpc(db, "erp_save_batch", [
+      JSON.stringify([
+        {
+          scope: "LOJA_02",
+          kind: "availability",
+          period: "",
+          expected_revision: revL2Av,
+          data: {
+            unavailabilityEvents: [
+              { id: "EV_GHOST_1", employeeId: "EMP_INEXISTENTE", eventType: "VACATION", startDate: "2026-12-01", endDate: "2026-12-15" },
+            ],
+          },
+        },
+      ]),
+      "[]",
+    ])
+  );
+  assert.equal(rNotFound.ok, false);
+  assert.equal(rNotFound.error, "EMPLOYEE_NOT_FOUND");
+
+  // 2) DUPLICATE_EVENT_ID dentro da mesma partição
+  const rDupEv = await asUser(db, claims(users.hr), () =>
+    rpc(db, "erp_save_batch", [
+      JSON.stringify([
+        {
+          scope: "LOJA_02",
+          kind: "availability",
+          period: "",
+          expected_revision: revL2Av,
+          data: {
+            unavailabilityEvents: [
+              { id: "EV_SAME_ID", employeeId: "EMP_L2_1", eventType: "VACATION", startDate: "2026-12-01", endDate: "2026-12-10" },
+              { id: "EV_SAME_ID", employeeId: "EMP_L2_1", eventType: "VACATION", startDate: "2026-12-15", endDate: "2026-12-25" },
+            ],
+          },
+        },
+      ]),
+      "[]",
+    ])
+  );
+  assert.equal(rDupEv.ok, false);
+  assert.equal(rDupEv.error, "DUPLICATE_EVENT_ID");
+
+  // 3) Sobreposição entre partições de unidades distintas (rateio EMP_RAT_1: férias em LOJA_01 colidem com atestado em LOJA_02)
+  const revL1Av = st.revisionsByKey.get("LOJA_01|availability|") ?? 0;
+  const rRat1 = await asUser(db, claims(users.hr), () =>
+    rpc(db, "erp_save_batch", [
+      JSON.stringify([
+        {
+          scope: "LOJA_01",
+          kind: "availability",
+          period: "",
+          expected_revision: revL1Av,
+          data: {
+            unavailabilityEvents: [
+              { id: "EV_RAT_L1", employeeId: "EMP_RAT_1", eventType: "VACATION", startDate: "2026-12-10", endDate: "2026-12-24" },
+            ],
+          },
+        },
+      ]),
+      "[]",
+    ])
+  );
+  assert.equal(rRat1.ok, true);
+
+  const rRatCrossOverlap = await asUser(db, claims(users.hr), () =>
+    rpc(db, "erp_save_batch", [
+      JSON.stringify([
+        {
+          scope: "LOJA_02",
+          kind: "availability",
+          period: "",
+          expected_revision: revL2Av,
+          data: {
+            unavailabilityEvents: [
+              { id: "EV_RAT_L2_CONFLICT", employeeId: "EMP_RAT_1", eventType: "MEDICAL_CERTIFICATE", startDate: "2026-12-20", endDate: "2026-12-22" },
+            ],
+          },
+        },
+      ]),
+      "[]",
+    ])
+  );
+  assert.equal(rRatCrossOverlap.ok, false);
+  assert.equal(rRatCrossOverlap.error, "OVERLAPPING_UNAVAILABILITY");
+
+  // 4) Férias fracionadas válidas + virada de ano (2026-12-28 a 2027-01-11 e 2027-01-12 a 2027-01-21) aceitas sem colisão
+  st = await loadState(db, users.hr);
+  const revL2AvFresh = st.revisionsByKey.get("LOJA_02|availability|") ?? 0;
+  const rFracYear = await asUser(db, claims(users.hr), () =>
+    rpc(db, "erp_save_batch", [
+      JSON.stringify([
+        {
+          scope: "LOJA_02",
+          kind: "availability",
+          period: "",
+          expected_revision: revL2AvFresh,
+          data: {
+            unavailabilityEvents: [
+              { id: "EV_FRAC_A", employeeId: "EMP_L2_1", eventType: "VACATION", startDate: "2026-12-28", endDate: "2027-01-11" },
+              { id: "EV_FRAC_B", employeeId: "EMP_L2_1", eventType: "VACATION", startDate: "2027-01-12", endDate: "2027-01-21" },
+            ],
+          },
+        },
+      ]),
+      "[]",
+    ])
+  );
+  assert.equal(rFracYear.ok, true);
+});
+
+test("P5-REV07: VALIDATION_HASH_REQUIRED, VALIDATION_HASH_MISMATCH, VERSION_CONFLICT, imutabilidade documental e restauração com SUPERSEDED", async () => {
+  const { db, users } = await buildThreeStoreWorld();
+
+  // 1) VALIDATION_HASH_REQUIRED: força partição LOJA_03/2026-11 como VALIDATED legado SEM hash -> bloqueia publicação direta
+  await asService(db, () =>
+    db.query(
+      `update public.erp_partitions
+          set data = jsonb_set(data, '{monthlySchedule,status}', '"VALIDATED"'::jsonb, true)
+        where scope = 'LOJA_03' and kind = 'schedule' and period = '2026-11'`
+    )
+  );
+  let st = await loadState(db, users.hrDirector);
+  let nd = structuredClone(st.memDb);
+  nd.monthlySchedules.find((m) => m.unitId === "LOJA_03" && m.yearMonth === "2026-11").status = "PUBLISHED";
+  const rHashReq = await saveDiff(db, users.hrDirector, st.partitionsMap, nd, st.revisionsByKey);
+  assert.equal(rHashReq.ok, false);
+  assert.equal(rHashReq.error, "VALIDATION_HASH_REQUIRED");
+
+  // 2) VALIDATION_HASH_MISMATCH: valida LOJA_02 (servidor grava hash canônico), depois tenta publicar adulterando 1 lançamento
+  st = await loadState(db, users.hrDirector);
+  nd = structuredClone(st.memDb);
+  nd.monthlySchedules.find((m) => m.unitId === "LOJA_02" && m.yearMonth === "2026-11").status = "VALIDATED";
+  const rVal = await saveDiff(db, users.hrDirector, st.partitionsMap, nd, st.revisionsByKey);
+  assert.equal(rVal.ok, true);
+
+  st = await loadState(db, users.hrDirector);
+  nd = structuredClone(st.memDb);
+  nd.monthlySchedules.find((m) => m.unitId === "LOJA_02" && m.yearMonth === "2026-11").status = "PUBLISHED";
+  const tamperedEntry = nd.dailyEntriesByMonth["2026-11"].find(
+    (e) => e.unitId === "LOJA_02" && e.employeeId === "EMP_L2_1" && e.workDate === "2026-11-05"
+  );
+  tamperedEntry.status = tamperedEntry.status === "F" ? "T" : "F";
+  const rHashMis = await saveDiff(db, users.hrDirector, st.partitionsMap, nd, st.revisionsByKey);
+  assert.equal(rHashMis.ok, false);
+  assert.equal(rHashMis.error, "VALIDATION_HASH_MISMATCH");
+
+  // 3) Publica LOJA_02 v1 validada com sucesso -> cria snapshot imutável em erp_schedule_versions
+  st = await loadState(db, users.hrDirector);
+  nd = structuredClone(st.memDb);
+  nd.monthlySchedules.find((m) => m.unitId === "LOJA_02" && m.yearMonth === "2026-11").status = "PUBLISHED";
+  const rPubV1 = await saveDiff(db, users.hrDirector, st.partitionsMap, nd, st.revisionsByKey);
+  assert.equal(rPubV1.ok, true);
+
+  // Trigger de imutabilidade impede UPDATE em snapshot_data e DELETE em erp_schedule_versions
+  const rMutSnap = await asService(db, () =>
+    attempt(
+      db,
+      `update public.erp_schedule_versions set snapshot_data = '{}'::jsonb where unit_id = 'LOJA_02' and year_month = '2026-11' and version_number = 1`
+    )
+  );
+  assert.equal(rMutSnap.ok, false, "snapshot_data de versão publicada deve ser imutável");
+  const rDelSnap = await asService(db, () =>
+    attempt(
+      db,
+      `delete from public.erp_schedule_versions where unit_id = 'LOJA_02' and year_month = '2026-11' and version_number = 1`
+    )
+  );
+  assert.equal(rDelSnap.ok, false, "DELETE em erp_schedule_versions deve ser bloqueado");
+
+  // 4) VERSION_CONFLICT: cria backup da v1, reabre -> v2, publica v2 (v1 vira SUPERSEDED),
+  //    e testa conflito ao tentar publicar novamente com versionNumber = 1 já existente em erp_schedule_versions
+  const bkp1 = await asUser(db, claims(users.master), () =>
+    rpc(db, "erp_create_backup", ["BKP_V1_TEST", "MANUAL"])
+  );
+  assert.equal(bkp1.ok, true);
+
+  // Reabre LOJA_02 v1 -> v2
+  st = await loadState(db, users.hrDirector);
+  nd = structuredClone(st.memDb);
+  const msL2 = nd.monthlySchedules.find((m) => m.unitId === "LOJA_02" && m.yearMonth === "2026-11");
+  msL2.status = "DRAFT";
+  msL2.versionNumber = 2;
+  msL2.reopenReason = "Reabertura para teste de versionamento e restore";
+  assert.equal((await saveDiff(db, users.hrDirector, st.partitionsMap, nd, st.revisionsByKey)).ok, true);
+
+  // Valida v2 mas tenta forjar publicação com versionNumber = 1 (já existente!) -> VERSION_CONFLICT
+  st = await loadState(db, users.hrDirector);
+  nd = structuredClone(st.memDb);
+  nd.monthlySchedules.find((m) => m.unitId === "LOJA_02" && m.yearMonth === "2026-11").status = "VALIDATED";
+  assert.equal((await saveDiff(db, users.hrDirector, st.partitionsMap, nd, st.revisionsByKey)).ok, true);
+
+  st = await loadState(db, users.hrDirector);
+  nd = structuredClone(st.memDb);
+  const msConf = nd.monthlySchedules.find((m) => m.unitId === "LOJA_02" && m.yearMonth === "2026-11");
+  msConf.status = "PUBLISHED";
+  msConf.versionNumber = 1;
+  const rVerConf = await saveDiff(db, users.hrDirector, st.partitionsMap, nd, st.revisionsByKey);
+  assert.equal(rVerConf.ok, false);
+  assert.equal(rVerConf.error, "VERSION_CONFLICT");
+
+  // Publica v2 corretamente -> v1 vira SUPERSEDED e v2 fica PUBLISHED
+  st = await loadState(db, users.hrDirector);
+  nd = structuredClone(st.memDb);
+  nd.monthlySchedules.find((m) => m.unitId === "LOJA_02" && m.yearMonth === "2026-11").status = "PUBLISHED";
+  assert.equal((await saveDiff(db, users.hrDirector, st.partitionsMap, nd, st.revisionsByKey)).ok, true);
+
+  const versBeforeRestore = await asService(db, () =>
+    db.query("select version_number, status from public.erp_schedule_versions where unit_id='LOJA_02' and year_month='2026-11' order by version_number")
+  );
+  assert.deepEqual(versBeforeRestore.rows, [
+    { version_number: 1, status: "SUPERSEDED" },
+    { version_number: 2, status: "PUBLISHED" },
+  ]);
+
+  // 5) Restaura backup de v1 -> reconcilia erp_schedule_versions marcando v2 como SUPERSEDED sem apagar histórico
+  const restRes = await asUser(db, claims(users.master), () =>
+    rpc(db, "erp_restore_backup", [bkp1.id, `RESTAURAR ${String(bkp1.id).slice(0, 8)}`])
+  );
+  assert.equal(restRes.ok, true);
+  assert.ok(restRes.pre_restore_backup);
+
+  const versAfterRestore = await asService(db, () =>
+    db.query("select version_number, status from public.erp_schedule_versions where unit_id='LOJA_02' and year_month='2026-11' order by version_number")
+  );
+  assert.equal(versAfterRestore.rows.length, 2, "Restauração nunca destrói versões históricas");
+  const v2After = versAfterRestore.rows.find((r) => r.version_number === 2);
+  assert.equal(v2After?.status, "SUPERSEDED", "Versão posterior à restaurada deve ser reconciliada como SUPERSEDED");
+});
+
+test("P5-REV08: DP_ASSISTANT bloqueado pelo servidor ao criar ou remover NOTICE_PERIOD", async () => {
+  const { db, users } = await buildThreeStoreWorld();
+
+  // 1) DP (autorizado com MANAGE_EMPLOYEES_CONTRACT) cria NOTICE_PERIOD válido na LOJA_01 (mês 2026-12 em DRAFT)
+  let stDp = await loadState(db, users.dp);
+  let ndDp = structuredClone(stDp.memDb);
+  ndDp.unavailabilityEvents.push({
+    id: "EV_NP_PROTECTED",
+    employeeId: "EMP_L1_1",
+    eventType: "NOTICE_PERIOD",
+    startDate: "2026-12-01",
+    endDate: "2026-12-30",
+  });
+  const rCreateDp = await saveDiff(db, users.dp, stDp.partitionsMap, ndDp, stDp.revisionsByKey);
+  assert.equal(rCreateDp.ok, true);
+
+  // 2) DP_ASSISTANT (escopo LOJA_01, sem MANAGE_EMPLOYEES_CONTRACT) tenta REMOVER o NOTICE_PERIOD -> BLOQUEADO (FORBIDDEN)
+  const stAssist = await loadState(db, users.dpAssist);
+  const ndAssistRem = structuredClone(stAssist.memDb);
+  ndAssistRem.unavailabilityEvents = ndAssistRem.unavailabilityEvents.filter((e) => e.id !== "EV_NP_PROTECTED");
+  const rRemAssist = await saveDiff(db, users.dpAssist, stAssist.partitionsMap, ndAssistRem, stAssist.revisionsByKey);
+  assert.equal(rRemAssist.ok, false);
+  assert.equal(rRemAssist.error, "FORBIDDEN");
+
+  // 3) DP_ASSISTANT tenta CRIAR novo NOTICE_PERIOD -> BLOQUEADO (FORBIDDEN)
+  const ndAssistAdd = structuredClone(stAssist.memDb);
+  ndAssistAdd.unavailabilityEvents.push({
+    id: "EV_NP_FORGED",
+    employeeId: "EMP_L1_1",
+    eventType: "NOTICE_PERIOD",
+    startDate: "2027-01-01",
+    endDate: "2027-01-30",
+  });
+  const rAddAssist = await saveDiff(db, users.dpAssist, stAssist.partitionsMap, ndAssistAdd, stAssist.revisionsByKey);
+  assert.equal(rAddAssist.ok, false);
+  assert.equal(rAddAssist.error, "FORBIDDEN");
+
+  // Auditoria de segurança registrada para ambas as tentativas negadas
+  const denyAud = await asService(db, () =>
+    db.query("select action from public.erp_audit_logs where action in ('REMOCAO_AVISO_PREVIO_NEGADA','AVISO_PREVIO_NEGADO') order by action")
+  );
+  assert.deepEqual(
+    denyAud.rows.map((r) => r.action),
+    ["AVISO_PREVIO_NEGADO", "REMOCAO_AVISO_PREVIO_NEGADA"]
+  );
+});
