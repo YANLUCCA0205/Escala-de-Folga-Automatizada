@@ -57,6 +57,9 @@ Este roteiro destina-se à validação funcional assistida com as equipes de **R
 | H-19 | `HR` | Recalcular setor com colaborador transferido no meio do mês | Dias no setor anterior permanecem como âncoras imutáveis; conflitos de fronteira são informados sem ampliar o escopo automaticamente | [ ] |
 | H-20 | `MANAGER` | Verificar botões de planejamento por setor | Gerente e Líder continuam sem permissão de edição/recalculo da escala | [ ] |
 
+> **Nota técnica sobre o escopo atual do Balanceamento de Intervalos por Setor (`applyUnitSundayLunchRebalance` / `balanceSectorSundayLunchSlots`):**
+> A função reequilibra as faixas `1` a `4` exclusivamente entre lançamentos (`T` ou `MEIO_EXP`) do setor selecionado que **já possuem `lunchSlot` atribuído**, agrupados por `(unitId, sectorId, shiftPeriod, workDate)` e preservando `MANUAL_OVERRIDE`, `VALIDATED` e `PUBLISHED` como âncoras. Na geração automática (`generateEmployeeScheduleForMonth`), `lunchSlot` é atribuído em **domingos (`dow === 0`), feriados (`HOLIDAY`), pontos facultativos (`OPTIONAL_HOLIDAY`) e eventos do tipo `SUNDAY`** (não cria faixas automaticamente em dias úteis comuns ou ofertas sem `lunchSlot`). O escopo funcional foi documentado fielmente sem ampliação automática.
+
 ---
 
 ## 6. Edição Manual Rápida, Modo Pincel e Rateio (P4 / REV-02)
@@ -70,7 +73,21 @@ Este roteiro destina-se à validação funcional assistida com as equipes de **R
 
 ---
 
-## 7. Assinatura de Homologação
+## 7. Controles Críticos Complementares (Segurança, Resiliência, Rateio e Publicação v+1)
+
+| # | Perfil | Cenário | Resultado Esperado | Status |
+|---|---|---|---|---|
+| H-25 | `DP_ASSISTANT` | Tentar criar ou remover um evento de Aviso Prévio (`NOTICE_PERIOD`) na unidade autorizada | Operação bloqueada pelo servidor (`FORBIDDEN`) com registro de auditoria (`AVISO_PREVIO_NEGADO` / `REMOCAO_AVISO_PREVIO_NEGADA`); registro preservado intacto | [ ] |
+| H-26 | `HR` / `MASTER` | Conferir a trilha oficial na aba de Auditoria após operações individuais, planejamento por setor e cadastro multiunidade de calendário | Todos os registros constam com módulo, ação, unidade, operador, resultado e metadados de revisão gerados server-side | [ ] |
+| H-27 | `HR` | Simular queda de conexão (modo offline/DevTools) durante alterações manuais consecutivas na grade | Erro exibido claramente ao operador, mutações pendentes dependentes canceladas sem perda silenciosa e grade restaurada ao último estado confirmado pelo servidor | [ ] |
+| H-28 | `HR` | Expiração de sessão durante sincronização pendente | Servidor retorna `UNAUTHENTICATED`, tela redireciona para portão de sessão expirada e nenhuma edição local fica marcada falsamente como sincronizada | [ ] |
+| H-29 | `HR` | Recuperação após falha intermediária na fila de mutações (ex.: 3ª de 5 edições falha) | Usuário recebe aviso explícito informando a falha e a quantidade de alterações pendentes canceladas; estado exibido coincide com o último salvo no banco; nova edição subsequente volta a gravar normalmente | [ ] |
+| H-30 | `HR` | Tentar editar célula de colaborador em posto rateado quando a **unidade proprietária está `PUBLISHED`** e a **unidade visualizada está em `DRAFT`** | Edição bloqueada preventivamente na grade com alerta identificando a unidade proprietária publicada (e igualmente bloqueada server-side) | [ ] |
+| H-31 | `HR_DIRECTOR` + `EMPLOYEE` | Após reabertura (`v2 DRAFT`) e ajustes, validar e **publicar a nova versão (`v2 PUBLISHED`)** e consultar no perfil `EMPLOYEE` | Versão anterior (`v1`) passa para `SUPERSEDED` em `erp_schedule_versions`; colaborador passa a visualizar oficialmente a escala atualizada `v2 PUBLISHED` | [ ] |
+
+---
+
+## 8. Assinatura de Homologação
 
 - **Responsável RH:** ____________________________ Data: ___/___/_____
 - **Diretoria de RH:** ___________________________ Data: ___/___/_____

@@ -12,6 +12,7 @@
 // =============================================================================
 
 import { execFile, execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,12 +22,86 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
 
+const ALLOWED_CONTAINER_RE = /^erp_(audit|test)_pg17_[a-z0-9_-]+$/i;
+const ALLOWED_TEMP_DB_RE = /^erp_audit_pg17_tmp_[0-9]+_[a-f0-9]{6}$/;
+const SYSTEM_DATABASES = new Set(["postgres", "template0", "template1"]);
+
 const containerArgIdx = process.argv.indexOf("--container");
 const CONTAINER =
   containerArgIdx >= 0 && process.argv[containerArgIdx + 1]
     ? process.argv[containerArgIdx + 1]
     : process.env.ERP_PG17_CONTAINER || "erp_audit_pg17_isolated";
-const DB_NAME = process.env.ERP_PG17_DB || "erp_audit_pg17_test";
+
+if (!ALLOWED_CONTAINER_RE.test(CONTAINER)) {
+  console.error(
+    `RECUSADO POR SEGURANÇA: nome de container '${CONTAINER}' fora do padrão estrito de testes (${ALLOWED_CONTAINER_RE}).`
+  );
+  process.exit(2);
+}
+
+// Banco temporário exclusivo por execução (nunca reutiliza nem apaga bancos pré-existentes)
+const DB_NAME = `erp_audit_pg17_tmp_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+if (!ALLOWED_TEMP_DB_RE.test(DB_NAME)) {
+  console.error(`RECUSADO POR SEGURANÇA: nome de banco temporário inválido ('${DB_NAME}').`);
+  process.exit(2);
+}
+
+function assertSafeTestContainer() {
+  const inspectOut = execFileSync(
+    "docker",
+    [
+      "inspect",
+      "--format",
+      "{{.Config.Image}}|{{.State.Running}}|{{.Name}}",
+      CONTAINER,
+    ],
+    { encoding: "utf8" }
+  ).trim();
+
+  const [imageName = "", isRunning = "", rawName = ""] = inspectOut.split("|");
+  const cleanName = rawName.replace(/^\//, "");
+  assert.equal(isRunning, "true", `Container '${CONTAINER}' não está em execução.`);
+  assert.match(
+    cleanName,
+    ALLOWED_CONTAINER_RE,
+    `Nome inspecionado do container ('${cleanName}') não corresponde ao padrão exclusivo de testes.`
+  );
+  assert.match(
+    imageName,
+    /^postgres:17(\b|-|\.)/i,
+    `Imagem '${imageName}' recusada: o teste exige container dedicado 'postgres:17*'.`
+  );
+
+  // Recusa execução destrutiva se o container contiver qualquer banco não-sistema e não-temporário de teste
+  const existingDbs = psqlSync(
+    "SELECT datname FROM pg_database WHERE NOT datistemplate ORDER BY datname;",
+    "postgres"
+  )
+    .trim()
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const unexpectedDbs = existingDbs.filter(
+    (name) => !SYSTEM_DATABASES.has(name) && !ALLOWED_TEMP_DB_RE.test(name)
+  );
+  if (unexpectedDbs.length > 0) {
+    throw new Error(
+      `RECUSADO POR SEGURANÇA: container '${CONTAINER}' contém banco(s) não-temporário(s): ${unexpectedDbs.join(", ")}. Utilize um container exclusivo de testes.`
+    );
+  }
+}
+
+function dropEphemeralTestDbSafely() {
+  if (!ALLOWED_TEMP_DB_RE.test(DB_NAME)) {
+    throw new Error(`Tentativa de DROP recusada para nome de banco não permitido: '${DB_NAME}'.`);
+  }
+  psqlSync(
+    `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${DB_NAME}' AND pid <> pg_backend_pid();
+     DROP DATABASE IF EXISTS "${DB_NAME}";`,
+    "postgres"
+  );
+}
 
 function psqlSync(sql, dbName = DB_NAME) {
   return execFileSync(
@@ -96,10 +171,12 @@ function rpcSql(fnCallSql) {
 
 async function run() {
   // ---------------------------------------------------------------------------
-  // 0. COMPROVAÇÃO OBRIGATÓRIA DE VERSÃO REAL DO POSTGRESQL 17
+  // 0. VERIFICAÇÃO DE SEGURANÇA DO CONTAINER E VERSÃO REAL DO POSTGRESQL 17
   // ---------------------------------------------------------------------------
+  assertSafeTestContainer();
   const pgVersion = psqlSync("SELECT version();", "postgres").trim();
-  console.log("=== 0. VERSÃO REAL DO POSTGRESQL ===");
+  console.log("=== 0. VERSÃO REAL DO POSTGRESQL E ISOLAMENTO DO CONTAINER ===");
+  console.log(`Container validado: ${CONTAINER} | Banco efêmero exclusivo: ${DB_NAME}`);
   console.log(pgVersion);
   assert.match(
     pgVersion,
@@ -107,12 +184,14 @@ async function run() {
     `Container '${CONTAINER}' deve executar PostgreSQL 17.x real (recebido: ${pgVersion})`
   );
 
+  let dbCreated = false;
+  try {
   // ---------------------------------------------------------------------------
-  // 1. BANCO ISOLADO + MIGRATIONS BASE (20261201..20261215)
+  // 1. BANCO TEMPORÁRIO EXCLUSIVO + MIGRATIONS BASE (20261201..20261215)
   // ---------------------------------------------------------------------------
-  console.log("=== 1. CRIANDO BANCO ISOLADO E APLICANDO MIGRATIONS PRE-V2 ===");
-  psqlSync(`DROP DATABASE IF EXISTS ${DB_NAME};`, "postgres");
-  psqlSync(`CREATE DATABASE ${DB_NAME};`, "postgres");
+  console.log("=== 1. CRIANDO BANCO TEMPORÁRIO EXCLUSIVO E APLICANDO MIGRATIONS PRE-V2 ===");
+  psqlSync(`CREATE DATABASE "${DB_NAME}";`, "postgres");
+  dbCreated = true;
 
   const preMigrations = [
     "supabase/tests/supabase_stub.sql",
@@ -294,13 +373,25 @@ async function run() {
   // 6. CONCORRÊNCIA REAL #3: OPERAÇÕES SIMULTÂNEAS EM UNIDADES DISTINTAS (LOJA_02 x LOJA_03)
   // ---------------------------------------------------------------------------
   console.log("=== 6. CONCORRÊNCIA #3: OPERAÇÕES SIMULTÂNEAS EM UNIDADES DISTINTAS (PARALELISMO REAL) ===");
+  const parallelStartWall = Date.now();
   const u2Prom = psqlAsync(
     jwtSessionSql(
       users.hr,
       `
       BEGIN;
-      SELECT public.erp_save_batch('[{"scope":"LOJA_02","kind":"schedule","period":"2026-11","expected_revision":2,"data":{"monthlySchedule":{"id":"MS2","unitId":"LOJA_02","yearMonth":"2026-11","status":"DRAFT","versionNumber":1},"entries":[{"employeeId":"E2_OP","unitId":"LOJA_02","sectorId":"SEC_OP","ruleId":"R_6X1","workDate":"2026-11-01","status":"F"},{"employeeId":"E2_CX","unitId":"LOJA_02","sectorId":"SEC_CX","ruleId":"R_6X1","workDate":"2026-11-01","status":"A"}],"cycleStates":[]}}]'::jsonb, '[]'::jsonb)::text;
-      SELECT pg_sleep(0.5);
+      WITH r AS (
+        SELECT public.erp_save_batch('[{"scope":"LOJA_02","kind":"schedule","period":"2026-11","expected_revision":2,"data":{"monthlySchedule":{"id":"MS2","unitId":"LOJA_02","yearMonth":"2026-11","status":"DRAFT","versionNumber":1},"entries":[{"employeeId":"E2_OP","unitId":"LOJA_02","sectorId":"SEC_OP","ruleId":"R_6X1","workDate":"2026-11-01","status":"F"},{"employeeId":"E2_CX","unitId":"LOJA_02","sectorId":"SEC_CX","ruleId":"R_6X1","workDate":"2026-11-01","status":"A"}],"cycleStates":[]}}]'::jsonb, '[]'::jsonb) AS payload,
+               (extract(epoch from clock_timestamp()) * 1000)::bigint AS acquired_ms
+      ),
+      s AS (
+        SELECT pg_sleep(0.9) AS slept FROM r
+      )
+      SELECT json_build_object(
+        'res', r.payload,
+        'acquiredMs', r.acquired_ms,
+        'beforeCommitMs', (extract(epoch from clock_timestamp()) * 1000)::bigint
+      )::text
+      FROM r, s;
       COMMIT;
       `
     )
@@ -310,16 +401,47 @@ async function run() {
       users.hr,
       `
       BEGIN;
-      SELECT public.erp_save_batch('[{"scope":"LOJA_03","kind":"schedule","period":"2026-11","expected_revision":1,"data":{"monthlySchedule":{"id":"MS3","unitId":"LOJA_03","yearMonth":"2026-11","status":"DRAFT","versionNumber":1},"entries":[{"employeeId":"E3","unitId":"LOJA_03","sectorId":"SEC_OP","ruleId":"R_6X1","workDate":"2026-11-01","status":"F"}],"cycleStates":[]}}]'::jsonb, '[]'::jsonb)::text;
-      SELECT pg_sleep(0.5);
+      WITH r AS (
+        SELECT public.erp_save_batch('[{"scope":"LOJA_03","kind":"schedule","period":"2026-11","expected_revision":1,"data":{"monthlySchedule":{"id":"MS3","unitId":"LOJA_03","yearMonth":"2026-11","status":"DRAFT","versionNumber":1},"entries":[{"employeeId":"E3","unitId":"LOJA_03","sectorId":"SEC_OP","ruleId":"R_6X1","workDate":"2026-11-01","status":"F"}],"cycleStates":[]}}]'::jsonb, '[]'::jsonb) AS payload,
+               (extract(epoch from clock_timestamp()) * 1000)::bigint AS acquired_ms
+      ),
+      s AS (
+        SELECT pg_sleep(0.9) AS slept FROM r
+      )
+      SELECT json_build_object(
+        'res', r.payload,
+        'acquiredMs', r.acquired_ms,
+        'beforeCommitMs', (extract(epoch from clock_timestamp()) * 1000)::bigint
+      )::text
+      FROM r, s;
       COMMIT;
       `
     )
   );
   const [u2Res, u3Res] = await Promise.all([u2Prom, u3Prom]);
-  assert.equal(lastJsonLine(u2Res.stdout).ok, true);
-  assert.equal(lastJsonLine(u3Res.stdout).ok, true);
-  console.log(`OK: LOJA_02 (${u2Res.elapsedMs}ms) e LOJA_03 (${u3Res.elapsedMs}ms) gravaram em paralelo sem contenção entre unidades.`);
+  const parallelTotalWallMs = Date.now() - parallelStartWall;
+  const u2Data = lastJsonLine(u2Res.stdout);
+  const u3Data = lastJsonLine(u3Res.stdout);
+  assert.equal(u2Data.res.ok, true);
+  assert.equal(u3Data.res.ok, true);
+
+  // Comprovação matemática de ausência de contenção:
+  // 1) Sobreposição temporal real das janelas com lock ativo no PostgreSQL (>= 400ms simultâneos)
+  const overlapMs =
+    Math.min(Number(u2Data.beforeCommitMs), Number(u3Data.beforeCommitMs)) -
+    Math.max(Number(u2Data.acquiredMs), Number(u3Data.acquiredMs));
+  assert.ok(
+    overlapMs >= 400,
+    `Esperada sobreposição simultânea >= 400ms entre LOJA_02 e LOJA_03 sem contenção (obtido: ${overlapMs}ms)`
+  );
+  // 2) Tempo total de parede inferior à soma das durações individuais - 400ms (prova não-serialização)
+  assert.ok(
+    parallelTotalWallMs < u2Res.elapsedMs + u3Res.elapsedMs - 400,
+    `Tempo total (${parallelTotalWallMs}ms) indica serialização indevida frente a u2=${u2Res.elapsedMs}ms + u3=${u3Res.elapsedMs}ms`
+  );
+  console.log(
+    `OK: Paralelismo real comprovado entre unidades distintas — LOJA_02=${u2Res.elapsedMs}ms, LOJA_03=${u3Res.elapsedMs}ms, parede=${parallelTotalWallMs}ms, sobreposição simultânea no PG=${overlapMs}ms.`
+  );
 
   // ---------------------------------------------------------------------------
   // 7. CADASTRO MULTIUNIDADE ATÔMICO DE CALENDÁRIO (SUCESSO + ROLLBACK INTEGRAL)
@@ -616,7 +738,9 @@ async function run() {
   assert.equal(mgrSched.ok, false);
   assert.equal(mgrSched.error, "FORBIDDEN");
 
-  // 9e) RLS de EMPLOYEE: após reabrir LOJA_01/2026-11 para v2 DRAFT, EMPLOYEE continua vendo v1 PUBLISHED!
+  // 9e) RLS de EMPLOYEE: valida o CONJUNTO COMPLETO de partições retornadas (sem .pop())
+  //     garantindo: zero DRAFT, zero outra versão, zero vazamento de outras unidades ou outros colaboradores,
+  //     e existência exclusiva do snapshot oficial v1 PUBLISHED para LOJA_01/2026-11!
   const reqR = lastJsonLine(
     psqlSync(
       jwtSessionSql(
@@ -637,21 +761,90 @@ async function run() {
     ).ok,
     true
   );
-  const empVis = psqlSync(
-    jwtSessionSql(
-      users.emp1,
-      `SELECT (data -> 'monthlySchedule' ->> 'status') || '|v' || (data -> 'monthlySchedule' ->> 'versionNumber')
-         FROM public.erp_load_authorized_partitions()
-        WHERE kind = 'schedule' AND period = '2026-11';`
-    )
-  )
-    .trim()
-    .split(/\r?\n/)
-    .pop();
-  assert.equal(empVis, "PUBLISHED|v1", "EMPLOYEE deve continuar vendo snapshot oficial v1 PUBLISHED enquanto v2 está em DRAFT");
 
-  console.log("OK: Integridade referencial, RBAC V2 (DP_ASSISTANT, MANAGER) e RLS (EMPLOYEE v1 snapshot) validados.");
+  const empClaimsJson = JSON.stringify({
+    sub: users.emp1.id,
+    role: "authenticated",
+    session_id: users.emp1.sid,
+    aal: "aal2",
+    amr: [
+      { method: "password", timestamp: Math.floor(Date.now() / 1000) - 5 },
+      { method: "totp", timestamp: Math.floor(Date.now() / 1000) - 5 },
+    ],
+    email: users.emp1.email,
+  }).replace(/'/g, "''");
+
+  const empAllPartitionsRaw = psqlSync(`
+    BEGIN;
+    SET LOCAL ROLE authenticated;
+    WITH cfg AS (SELECT set_config('request.jwt.claims', '${empClaimsJson}', true))
+    SELECT coalesce(
+      jsonb_agg(
+        jsonb_build_object(
+          'scope', p.scope,
+          'kind', p.kind,
+          'period', p.period,
+          'status', p.data -> 'monthlySchedule' ->> 'status',
+          'versionNumber', (p.data -> 'monthlySchedule' ->> 'versionNumber')::int,
+          'entryEmployeeIds', coalesce(
+            (SELECT jsonb_agg(DISTINCT en ->> 'employeeId')
+               FROM jsonb_array_elements(coalesce(p.data -> 'entries', '[]'::jsonb)) en),
+            '[]'::jsonb
+          )
+        )
+        ORDER BY p.scope, p.kind, p.period
+      ),
+      '[]'::jsonb
+    )::text
+    FROM cfg, public.erp_load_authorized_partitions() p;
+    COMMIT;
+  `).trim();
+
+  const empAllPartitions = JSON.parse(empAllPartitionsRaw);
+  assert.ok(Array.isArray(empAllPartitions) && empAllPartitions.length > 0, "EMPLOYEE deve receber suas partições autorizadas");
+
+  // Nenhum registro fora do escopo autorizado (LOJA_02, LOJA_03 jamais podem ser retornadas)
+  const forbiddenUnitRows = empAllPartitions.filter(
+    (r) => r.scope !== "GLOBAL" && r.scope !== "LOJA_01"
+  );
+  assert.deepEqual(
+    forbiddenUnitRows,
+    [],
+    `EMPLOYEE não pode receber partições de outras unidades (recebido: ${JSON.stringify(forbiddenUnitRows)})`
+  );
+
+  // Avalia TODAS as partições `schedule` retornadas ao EMPLOYEE
+  const empScheduleRows = empAllPartitions.filter((r) => r.kind === "schedule");
+  assert.equal(
+    empScheduleRows.length,
+    1,
+    `EMPLOYEE deve receber exatamente 1 escala oficial (LOJA_01/2026-11 v1 PUBLISHED), recebido: ${JSON.stringify(empScheduleRows)}`
+  );
+  assert.equal(
+    empScheduleRows.filter((r) => r.status !== "PUBLISHED").length,
+    0,
+    "Nenhuma escala DRAFT ou VALIDATED pode ser retornada ao EMPLOYEE"
+  );
+  assert.equal(empScheduleRows[0].scope, "LOJA_01");
+  assert.equal(empScheduleRows[0].period, "2026-11");
+  assert.equal(empScheduleRows[0].status, "PUBLISHED");
+  assert.equal(empScheduleRows[0].versionNumber, 1);
+  assert.deepEqual(
+    empScheduleRows[0].entryEmployeeIds,
+    ["E1"],
+    "Escala retornada ao EMPLOYEE deve conter exclusivamente lançamentos do próprio colaborador E1"
+  );
+
+  console.log(
+    "OK: Integridade referencial, RBAC V2 (DP_ASSISTANT, MANAGER) e RLS completo do EMPLOYEE (1/1 snapshot v1 PUBLISHED, 0 DRAFT, 0 vazamento de unidade/colaborador) validados."
+  );
   console.log("\n=== TODOS OS TESTES EM POSTGRESQL 17 REAL PASSARAM 100% ===");
+  } finally {
+    if (dbCreated) {
+      dropEphemeralTestDbSafely();
+      console.log(`Limpeza concluída: banco temporário '${DB_NAME}' removido com segurança.`);
+    }
+  }
 }
 
 run().catch((err) => {

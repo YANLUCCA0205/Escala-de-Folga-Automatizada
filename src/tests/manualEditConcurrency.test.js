@@ -778,3 +778,65 @@ test("P4-05: edição de colaborador rateado em LOJA_02 atualiza in-place na par
     assert.equal(getCellStatus(finalServerDb, "EMP_RATEIO", d), "A");
   }
 });
+
+// -----------------------------------------------------------------------------
+// P4-06: Expiração de sessão (UNAUTHENTICATED) durante sincronização pendente (H-28)
+// -----------------------------------------------------------------------------
+test("P4-06: expiração de sessão (UNAUTHENTICATED) durante fila pendente aciona onSessionExpired, cancela dependentes e restaura confirmedDb", async () => {
+  const initialDb = buildTestDb();
+  const server = createMockBatchServer(initialDb, {
+    latencyMs: 10,
+    beforeApply: (seq) => {
+      if (seq === 2) {
+        return { rejectPayload: { ok: false, error: "UNAUTHENTICATED" } };
+      }
+      return null;
+    },
+  });
+  const initialLoaded = server.getServerDb();
+
+  let currentUiDb = null;
+  let sessionExpiredCount = 0;
+  let lastAbortedCount = 0;
+  const controller = createMutationQueueController({
+    persistMutation: ({ prevPartitionsMap, nextDb, revisionsByKey, spec }) =>
+      ErpRepository.saveMutation({
+        client: server.client,
+        prevPartitionsMap,
+        nextDb,
+        revisionsByKey,
+        auditPayload: spec,
+      }),
+    onDbChange: (d) => {
+      currentUiDb = d;
+    },
+    onMutationError: (_err, _spec, info) => {
+      lastAbortedCount = info?.abortedCount || 0;
+    },
+    onSessionExpired: () => {
+      sessionExpiredCount += 1;
+    },
+  });
+
+  controller.hydrate({
+    db: initialLoaded.db,
+    partitionsMap: splitDatabaseIntoPartitions(initialLoaded.db),
+    revisionsByKey: initialLoaded.revisionsByKey,
+  });
+
+  const p1 = controller.enqueue({ updater: (d) => setCellStatus(d, "EMP_1", "2026-11-02", "F") });
+  const p2 = controller.enqueue({ updater: (d) => setCellStatus(d, "EMP_1", "2026-11-03", "F") });
+  const p3 = controller.enqueue({ updater: (d) => setCellStatus(d, "EMP_1", "2026-11-04", "F") });
+
+  await p1;
+  await assert.rejects(p2, (err) => err?.code === "UNAUTHENTICATED");
+  await assert.rejects(p3, (err) => err?.code === "QUEUE_ABORTED_AFTER_ERROR");
+
+  assert.equal(sessionExpiredCount, 1);
+  assert.equal(lastAbortedCount, 1);
+  assert.equal(getCellStatus(currentUiDb, "EMP_1", "2026-11-02"), "F");
+  assert.equal(getCellStatus(currentUiDb, "EMP_1", "2026-11-03"), "T");
+  assert.equal(getCellStatus(currentUiDb, "EMP_1", "2026-11-04"), "T");
+  assert.equal(controller.getState().syncState.status, "error");
+  assert.equal(controller.getState().pendingCount, 0);
+});
