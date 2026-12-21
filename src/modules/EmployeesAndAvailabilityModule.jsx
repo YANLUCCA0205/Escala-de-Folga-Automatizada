@@ -6,7 +6,7 @@
 // =============================================================================
 
 import { useState, useMemo } from "react";
-import { computeDynamicEmploymentStatus } from "../domain/scheduleEngine.js";
+import { computeDynamicEmploymentStatus, currentISODate, currentYearMonth, listDatesInYearMonth } from "../domain/scheduleEngine.js";
 import { validateUnavailabilityMutation } from "../domain/businessRulesValidator.js";
 import {
   applyUnavailabilitySaveToDraft,
@@ -73,7 +73,7 @@ export default function EmployeesAndAvailabilityModule({
 }) {
   const activeReferenceDate = selectedYearMonth
     ? `${selectedYearMonth}-01`
-    : new Date().toISOString().slice(0, 10);
+    : currentISODate();
 
   // Permissões efetivas (mantém compatibilidade com testes SSR isolados quando permissions=null)
   const effectivePerms = useMemo(() => {
@@ -111,6 +111,7 @@ export default function EmployeesAndAvailabilityModule({
     hasPermission(effectivePerms, "MANAGE_RULES_SHIFTS");
   const canCreatePositions =
     isMasterUnrestricted || hasPermission(effectivePerms, "CREATE_POSITIONS");
+  const canEditSchedule = isMasterUnrestricted || hasPermission(effectivePerms, "EDIT_SCHEDULE");
   const canManageUnavailability =
     isMasterUnrestricted || hasPermission(effectivePerms, "MANAGE_UNAVAILABILITY");
   const canViewPii =
@@ -201,8 +202,8 @@ export default function EmployeesAndAvailabilityModule({
   const [editingUnavId, setEditingUnavId] = useState(null);
   const [unavEmpId, setUnavEmpId] = useState(db.employees?.[0]?.id || "");
   const [unavType, setUnavType] = useState("VACATION");
-  const [unavStart, setUnavStart] = useState(`${selectedYearMonth || "2026-11"}-01`);
-  const [unavEnd, setUnavEnd] = useState(`${selectedYearMonth || "2026-11"}-30`);
+  const [unavStart, setUnavStart] = useState(`${selectedYearMonth || currentYearMonth()}-01`);
+  const [unavEnd, setUnavEnd] = useState(() => listDatesInYearMonth(selectedYearMonth || currentYearMonth()).slice(0, 30).at(-1));
   const [unavNotes, setUnavNotes] = useState("");
   const [unavAccrualPeriod, setUnavAccrualPeriod] = useState("");
   const [unavFeedback, setUnavFeedback] = useState({ errors: [], warnings: [] });
@@ -555,6 +556,8 @@ export default function EmployeesAndAvailabilityModule({
             unavNotes,
             syncStatus,
             canManageContract,
+            canEditSchedule,
+            authorizedUnitIds: isMasterUnrestricted ? null : Array.from(authorizedUnitIdsSet),
             activeReferenceDate,
           });
         },
@@ -602,6 +605,8 @@ export default function EmployeesAndAvailabilityModule({
             evId,
             targetEv,
             canManageContract,
+            canEditSchedule,
+            authorizedUnitIds: isMasterUnrestricted ? null : Array.from(authorizedUnitIdsSet),
             activeReferenceDate,
           });
         },

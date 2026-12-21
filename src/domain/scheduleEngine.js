@@ -72,6 +72,29 @@ export function getDayOfWeekISO(isoStr) {
   return parseISODate(isoStr).getUTCDay(); // 0=Dom .. 6=Sab
 }
 
+export function currentISODate(now = new Date()) {
+  const [day, month, year] = new Intl.DateTimeFormat("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  })
+    .format(now)
+    .split("/");
+  return `${year}-${month}-${day}`;
+}
+
+export function currentYearMonth(now = new Date()) {
+  const [month, year] = new Intl.DateTimeFormat("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    month: "2-digit",
+    year: "numeric",
+  })
+    .format(now)
+    .split("/");
+  return `${year}-${month}`;
+}
+
 export function getDaysInYearMonth(yearMonth) {
   const [y, m] = yearMonth.split("-").map(Number);
   return new Date(Date.UTC(y, m, 0)).getUTCDate();
@@ -536,7 +559,7 @@ export function getUnavailabilityOnDate(unavailabilityEvents, employeeId, isoDat
 export function computeDynamicEmploymentStatus({
   employee,
   unavailabilityEvents = [],
-  referenceDate = "2026-11-01",
+  referenceDate = currentISODate(),
 }) {
   if (!employee) return "ACTIVE";
   if (employee.terminationDate && referenceDate > employee.terminationDate) {
@@ -1052,14 +1075,14 @@ function findPreviousWeeklyComboAnchor({
 }) {
   if (!canonicalCombos || canonicalCombos.length === 0) return null;
 
-  for (let wBack = 1; wBack <= 8; wBack++) {
+  for (let wBack = 1; wBack <= 12; wBack++) {
     const candWeekStart = addDaysISO(weekStartISO, -7 * wBack);
     const weekEntries = [0, 1, 2, 3, 4, 5, 6].map((d) => priorEntriesByDate[addDaysISO(candWeekStart, d)]);
     if (
       weekEntries.some(
         (e) =>
           !e ||
-          ["V", "LM", "INSS", "ADM", "DEM", "EMPTY"].includes(e.status)
+          ["V", "LM", "INSS", "AT", "ADM", "DEM", "EMPTY"].includes(e.status)
       )
     ) {
       continue;
@@ -1373,7 +1396,18 @@ function solveConstrainedWeeklyRestDows({
     return posMod((employeeRotationRank || 0) + weekNumber, canonicalCombos.length);
   };
 
-  if (currentDow > 0 && !hasAnyPriorInWeek && canonicalCombos.length > 0) {
+  // A semana segue o rodízio mesmo durante as férias. Uma folga coberta
+  // por V não gera saldo para redistribuir na volta, inclusive na virada do mês.
+  const activeUnavailabilityForWeek = (unavailabilityEvents || []).filter(
+    (ev) => ev?.scheduleSyncStatus !== "PENDING_SCHEDULE_REVISION"
+  );
+  const vacationWeek = weekDates.some(
+    (date) =>
+      priorEntriesByDate[date]?.status === "V" ||
+      getUnavailabilityOnDate(activeUnavailabilityForWeek, employee.id, date)?.eventType ===
+        "VACATION"
+  );
+  if ((vacationWeek || (currentDow > 0 && !hasAnyPriorInWeek)) && canonicalCombos.length > 0) {
     const desiredIdx = computeDesiredCanonicalIdx();
     const canonicalCombo = canonicalCombos[desiredIdx];
     const expectedOpenDows = canonicalCombo
@@ -1383,24 +1417,27 @@ function solveConstrainedWeeklyRestDows({
           ((dayKinds[d] === "OPEN" && openAllowedDows.includes(d)) || dayKinds[d] === "OPEN_FUTURE")
       )
       .sort((a, b) => a - b);
+    const openPlannedCount = expectedOpenDows.filter((d) => openAllowedDows.includes(d)).length;
 
     let streak = consecutiveWorkAtCurrentDate;
-    let ok = true;
+    let ok = openPlannedCount <= needed;
     const chosenSet = new Set(expectedOpenDows);
-    for (let d = currentDow; d < 7; d++) {
-      const kind = dayKinds[d];
-      if (
-        kind === "REST" ||
-        kind === "CLOSED_REST" ||
-        kind === "NEUTRAL_RESET" ||
-        chosenSet.has(d)
-      ) {
-        streak = 0;
-      } else if (kind !== "NEUTRAL_PRESERVE") {
-        streak += 1;
-        if (streak > maxConsec) {
-          ok = false;
-          break;
+    if (ok) {
+      for (let d = currentDow; d < 7; d++) {
+        const kind = dayKinds[d];
+        if (
+          kind === "REST" ||
+          kind === "CLOSED_REST" ||
+          kind === "NEUTRAL_RESET" ||
+          chosenSet.has(d)
+        ) {
+          streak = 0;
+        } else if (kind !== "NEUTRAL_PRESERVE") {
+          streak += 1;
+          if (streak > maxConsec) {
+            ok = false;
+            break;
+          }
         }
       }
     }
@@ -1748,6 +1785,13 @@ export function generateEmployeeScheduleForMonth({
         consecutiveWork = 0;
         restDaysRemainingInCycle = 0;
         lastRestDate = isoDate;
+        // Mantém a progressão semanal virtual do rodízio 6x1 flex durante férias
+        if (unav.eventType === "VACATION" && normRule?.ruleType === "6X1_FLEX") {
+          const flexAllowed = normRule.allowedRestDows?.length ? normRule.allowedRestDows : [0, 1];
+          if (dow === flexAllowed[flexAllowed.length - 1]) {
+            flexWeekIndex += 1;
+          }
+        }
       }
       continue;
     }

@@ -16,6 +16,8 @@
 import {
   balanceSectorSundayLunchSlots,
   computeDynamicEmploymentStatus,
+  computeCycleStateFromEntries,
+  getPreviousYearMonth,
   computeEmployeeRotationRanks,
   detectFutureScheduleImpact,
   generateEmployeeScheduleForMonth,
@@ -25,7 +27,12 @@ import {
   listDatesInYearMonth,
   normalizeScheduleRule,
 } from "./scheduleEngine.js";
-import { mapUnavailabilityEventToCellStatus } from "./schedulePrintDocument.js";
+import {
+  mapUnavailabilityEventToCellStatus,
+  projectVacationCells,
+} from "./schedulePrintDocument.js";
+
+export { projectVacationCells };
 
 export const PROTECTED_ABSENCE_STATUSES = new Set([
   "V",
@@ -1037,6 +1044,207 @@ export function applyUnitLifecycleUpdate({
   });
 }
 
+// Atualiza só as células atingidas, na mesma mutação do cadastro. O plano
+// anterior fica disponível para desfazer férias sem perder ajustes manuais.
+function syncVacationEntries(draft, before, after, { authorizedUnitIds = null } = {}) {
+  const ranges = [before, after].filter((ev) => ev?.eventType === "VACATION");
+  if (!ranges.length) return;
+  const allowedUnits = Array.isArray(authorizedUnitIds)
+    ? new Set(authorizedUnitIds.filter(Boolean))
+    : authorizedUnitIds instanceof Set
+      ? authorizedUnitIds
+      : null;
+  const activeUnavailabilityEvents = (draft.unavailabilityEvents || []).filter(
+    (ev) => ev?.scheduleSyncStatus !== "PENDING_SCHEDULE_REVISION"
+  );
+  const rulesById = Object.fromEntries((draft.scheduleRules || []).map((r) => [r.id, r]));
+  const months = draft.dailyEntriesByMonth || {};
+  const sortedMonths = Object.keys(months).sort();
+  const changedChains = new Map(); // key: `${employeeId}|${unitId}` -> { employee, unitId, lastChangedMonth }
+
+  for (const yearMonth of sortedMonths) {
+    const entries = months[yearMonth] || [];
+    const affected = entries.filter((e) =>
+      ranges.some(
+        (ev) =>
+          ev.employeeId === e.employeeId && ev.startDate <= e.workDate && e.workDate <= ev.endDate
+      )
+    );
+    for (const employeeId of new Set(affected.map((e) => e.employeeId))) {
+      const employee = (draft.employees || []).find((e) => e.id === employeeId);
+      if (!employee) continue;
+      const owner = (e) => e.unitId || employee.homeUnitId;
+      const cells = affected.filter((e) => e.employeeId === employeeId);
+      for (const unitId of new Set(cells.map(owner))) {
+        if (allowedUnits && unitId && !allowedUnits.has(unitId)) continue;
+        const header = draft.monthlySchedules?.find(
+          (m) => m.yearMonth === yearMonth && m.unitId === unitId
+        );
+        if (header?.status === "PUBLISHED") continue;
+        const inScope = (e) => e.employeeId === employeeId && owner(e) === unitId;
+        const prevMonth = getPreviousYearMonth(yearMonth);
+        const previousMonthEntries = (months[prevMonth] || []).filter(inScope);
+        const previousCycleState = draft.cycleStates?.find(
+          (s) => inScope(s) && s.yearMonth === prevMonth
+        );
+        const context = {
+          employee,
+          yearMonth,
+          rulesById,
+          previousCycleState,
+          previousMonthEntries,
+          allocations: draft.allocations || [],
+          ruleAssignments: draft.ruleAssignments || [],
+          unavailabilityEvents: activeUnavailabilityEvents,
+          marketCalendarByDate: Object.fromEntries(
+            (draft.marketCalendarDays || [])
+              .filter((c) => c.unitId === unitId)
+              .map((c) => [c.calendarDate, c])
+          ),
+        };
+        let generated;
+        let changed = false;
+        for (const cell of cells.filter(inScope)) {
+          const mandatory = resolveMandatoryPreservedStatus({
+            ...context,
+            isoDate: cell.workDate,
+          });
+          if (mandatory === "V" && cell.status !== "V") {
+            cell.beforeVacation = {
+              status: cell.status,
+              origin: cell.origin,
+              lunchSlot: cell.lunchSlot ?? null,
+            };
+            Object.assign(cell, { status: "V", origin: "AUTO_GENERATED", lunchSlot: null });
+          } else if (mandatory !== "V" && cell.status === "V") {
+            if (mandatory) {
+              Object.assign(cell, {
+                status: mandatory,
+                origin: "AUTO_GENERATED",
+                lunchSlot: null,
+              });
+            } else if (cell.beforeVacation) {
+              Object.assign(cell, cell.beforeVacation);
+            } else {
+              // Férias antigas ou geradas pelo motor, sem lançamento anterior.
+              generated ??= generateEmployeeScheduleForMonth({
+                ...context,
+                employeeRotationRank:
+                  computeEmployeeRotationRanks({
+                    ...context,
+                    unitId,
+                    employees: draft.employees,
+                    workPositions: draft.workPositions,
+                  })[employeeId] ?? 0,
+                existingManualEntriesByDate: Object.fromEntries(
+                  entries
+                    .filter(inScope)
+                    .filter((e) => e.origin === "MANUAL_OVERRIDE" && e.status !== "V")
+                    .map((e) => [e.workDate, e])
+                ),
+                preserveManualOverrides: true,
+              }).entries;
+              const day = generated.find((e) => e.workDate === cell.workDate);
+              if (day) {
+                Object.assign(cell, {
+                  status: day.status,
+                  origin: day.origin,
+                  lunchSlot: day.lunchSlot,
+                });
+              }
+            }
+            delete cell.beforeVacation;
+          } else continue;
+          changed = true;
+        }
+        if (!changed) continue;
+        if (header?.status === "VALIDATED") markMonthlyScheduleDraft(draft, unitId, yearMonth);
+        const cycle = draft.cycleStates?.find((s) => inScope(s) && s.yearMonth === yearMonth);
+        const state = computeCycleStateFromEntries({
+          ...context,
+          entriesUpToDate: [...previousMonthEntries, ...entries.filter(inScope)],
+          lastFlexRotationIndex: cycle?.flexRotationIndex ?? previousCycleState?.flexRotationIndex,
+        });
+        if (cycle) Object.assign(cycle, state);
+        else (draft.cycleStates ??= []).push({ ...state, yearMonth, unitId });
+        changedChains.set(`${employeeId}|${unitId}`, {
+          employee,
+          employeeId,
+          unitId,
+          lastChangedMonth: yearMonth,
+        });
+      }
+    }
+  }
+
+  // Propaga atualização de estado de continuidade e sinaliza impacto em competências futuras já geradas
+  for (const { employee, employeeId, unitId, lastChangedMonth } of changedChains.values()) {
+    const owner = (e) => e.unitId || employee.homeUnitId;
+    const inScope = (e) => e.employeeId === employeeId && owner(e) === unitId;
+    const marketCalendarByDate = Object.fromEntries(
+      (draft.marketCalendarDays || [])
+        .filter((c) => c.unitId === unitId)
+        .map((c) => [c.calendarDate, c])
+    );
+
+    for (const futureYm of sortedMonths) {
+      if (futureYm <= lastChangedMonth) continue;
+      const futureEntries = (months[futureYm] || []).filter(inScope);
+      if (futureEntries.length === 0) continue;
+      const futureHeader = draft.monthlySchedules?.find(
+        (m) => m.yearMonth === futureYm && m.unitId === unitId
+      );
+      if (futureHeader?.status === "PUBLISHED") continue;
+
+      const prevYm = getPreviousYearMonth(futureYm);
+      const prevEntries = (months[prevYm] || []).filter(inScope);
+      const prevCycle = draft.cycleStates?.find((s) => inScope(s) && s.yearMonth === prevYm) || null;
+      const cycle = draft.cycleStates?.find((s) => inScope(s) && s.yearMonth === futureYm);
+      const state = computeCycleStateFromEntries({
+        employee,
+        entriesUpToDate: [...prevEntries, ...futureEntries],
+        lastFlexRotationIndex: cycle?.flexRotationIndex ?? prevCycle?.flexRotationIndex,
+        unavailabilityEvents: activeUnavailabilityEvents,
+        allocations: draft.allocations || [],
+        ruleAssignments: draft.ruleAssignments || [],
+        rulesById,
+        previousCycleState: prevCycle,
+      });
+      if (cycle) Object.assign(cycle, state);
+      else (draft.cycleStates ??= []).push({ ...state, yearMonth: futureYm, unitId });
+
+      if (futureHeader && futureHeader.status !== "PUBLISHED") {
+        const impact = detectFutureScheduleImpact({
+          employee,
+          nextYearMonth: futureYm,
+          currentNextMonthEntries: futureEntries,
+          updatedCurrentMonthEntries: prevEntries,
+          allocations: draft.allocations || [],
+          ruleAssignments: draft.ruleAssignments || [],
+          rulesById,
+          unavailabilityEvents: activeUnavailabilityEvents,
+          marketCalendarByDate,
+          previousCycleState: prevCycle,
+          employeeRotationRank:
+            computeEmployeeRotationRanks({
+              yearMonth: futureYm,
+              unitId,
+              employees: draft.employees,
+              allocations: draft.allocations || [],
+              workPositions: draft.workPositions || [],
+              ruleAssignments: draft.ruleAssignments || [],
+              rulesById,
+            })[employeeId] ?? 0,
+        });
+        if (impact.isImpacted) {
+          futureHeader.status = "IMPACTED_BY_PAST_CHANGE";
+          futureHeader.impactWarning = `Alteração de férias de ${employee.fullName || employeeId} impacta ${impact.differences.length} dia(s) em ${futureYm}.`;
+        }
+      }
+    }
+  }
+}
+
 /**
  * Aplica salvamento de férias/afastamento no draft preservando desligamentos
  * administrativos independentes (REV-08) e isolando status funcional (AUD-07).
@@ -1052,6 +1260,8 @@ export function applyUnavailabilitySaveToDraft({
   unavNotes = "",
   syncStatus = "APPLIED",
   canManageContract = false,
+  canEditSchedule = false,
+  authorizedUnitIds = null,
   activeReferenceDate,
   eventId = null,
 }) {
@@ -1090,6 +1300,19 @@ export function applyUnavailabilitySaveToDraft({
     });
   }
 
+  if (canEditSchedule && syncStatus === "APPLIED") {
+    syncVacationEntries(
+      draft,
+      prevEv,
+      {
+        employeeId: effectiveEmpId,
+        eventType: unavType,
+        startDate: unavStart,
+        endDate: unavEnd,
+      },
+      { authorizedUnitIds }
+    );
+  }
   const targetEmp = (draft.employees || []).find((empItem) => empItem.id === effectiveEmpId);
   if (targetEmp) {
     if (
@@ -1129,9 +1352,12 @@ export function applyUnavailabilityRemoveFromDraft({
   evId,
   targetEv,
   canManageContract = false,
+  canEditSchedule = false,
+  authorizedUnitIds = null,
   activeReferenceDate,
 }) {
   draft.unavailabilityEvents = (draft.unavailabilityEvents || []).filter((x) => x.id !== evId);
+  if (canEditSchedule) syncVacationEntries(draft, targetEv, null, { authorizedUnitIds });
   const targetEmp = (draft.employees || []).find((empItem) => empItem.id === targetEv?.employeeId);
   if (targetEmp) {
     if (targetEv?.eventType === "NOTICE_PERIOD" && canManageContract) {

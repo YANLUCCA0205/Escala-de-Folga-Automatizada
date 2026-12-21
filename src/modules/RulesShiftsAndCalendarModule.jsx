@@ -1,3 +1,5 @@
+import { currentYearMonth } from "../domain/scheduleEngine.js";
+import { calendarDescription, calendarDayLabel } from "../domain/calendarVisuals.js";
 // =============================================================================
 // REGRAS DE ESCALA, JORNADAS CONTRATUAIS E CALENDÁRIO OPERACIONAL (v9.0)
 // =============================================================================
@@ -42,6 +44,7 @@ const SHIFT_COLUMNS = [
 export default function RulesShiftsAndCalendarModule({
   db,
   selectedUnitId,
+  selectedYearMonth = currentYearMonth(),
   availableUnits = null,
   initialTab = "rules",
   currentUser = null,
@@ -75,7 +78,7 @@ export default function RulesShiftsAndCalendarModule({
   // 1. ESTADO DO CALENDÁRIO OPERACIONAL (CORES PADRONIZADAS + MULTIUNIDADE)
   // ───────────────────────────────────────────────────────────────────────────
   const [editingCalId, setEditingCalId] = useState(null);
-  const [calDate, setCalDate] = useState("2026-11-15");
+  const [calDate, setCalDate] = useState(`${selectedYearMonth}-01`);
   const [calType, setCalType] = useState("HOLIDAY");
   const [calMode, setCalMode] = useState("FULL_DAY");
   const [calDesc, setCalDesc] = useState("");
@@ -120,18 +123,18 @@ export default function RulesShiftsAndCalendarModule({
   const liveCalPreview = useMemo(() => {
     const dow = calDate ? new Date(`${calDate}T12:00:00Z`).getUTCDay() : 0;
     return resolveCalendarDayVisual({
-      isoDate: calDate || "2026-11-15",
+      isoDate: calDate || `${selectedYearMonth}-01`,
       dow: Number.isNaN(dow) ? 0 : dow,
       marketDay: {
         calendarDate: calDate,
         dayType: calType,
         openingMode: calMode,
-        description: calDesc || calType,
+        description: calDesc || calendarDayLabel(calType),
         requiresLunchScale: Boolean(calLunch && calMode !== "CLOSED"),
         headerColor: calColor,
       },
     });
-  }, [calDate, calType, calMode, calDesc, calLunch, calColor]);
+  }, [calDate, calType, calMode, calDesc, calLunch, calColor, selectedYearMonth]);
 
   // ───────────────────────────────────────────────────────────────────────────
   // 2. ESTADO DAS REGRAS DE ESCALA (FORMULÁRIO ÚNICO + VIGÊNCIAS)
@@ -151,7 +154,7 @@ export default function RulesShiftsAndCalendarModule({
   // Alteração de regra por colaborador e vigência
   const [ovEmpId, setOvEmpId] = useState(db.employees[0]?.id || "");
   const [ovRuleId, setOvRuleId] = useState(db.scheduleRules[0]?.id || "RULE_5X2");
-  const [ovFromDate, setOvFromDate] = useState("2026-11-16");
+  const [ovFromDate, setOvFromDate] = useState(`${selectedYearMonth}-01`);
   const [ovToDate, setOvToDate] = useState("");
 
   // ───────────────────────────────────────────────────────────────────────────
@@ -490,7 +493,7 @@ export default function RulesShiftsAndCalendarModule({
           unitsSkipped: plan.skippedUnits.map((u) => u.unitId),
           conflictMode,
         },
-        summary: `Calendário ${calDate} (${calType} · ${ABERTURA_MERCADO_META[calMode]?.label} · Cor: ${colorMeta.shortLabel}) salvo em ${targetNames.join(", ")}${skippedNames.length > 0 ? ` (preservado existente em: ${skippedNames.join(", ")})` : ""}.${downgradeNote}`,
+        summary: `Calendário ${calDate} (${calendarDayLabel(calType)} · ${ABERTURA_MERCADO_META[calMode]?.label} · Cor: ${colorMeta.shortLabel}) salvo em ${targetNames.join(", ")}${skippedNames.length > 0 ? ` (preservado existente em: ${skippedNames.join(", ")})` : ""}.${downgradeNote}`,
         updater: (draft) => {
           // Revalida contra o estado mais recente no momento da persistência
           const freshPlan = planMultiUnitCalendarSave({
@@ -1093,7 +1096,7 @@ export default function RulesShiftsAndCalendarModule({
                                 background: "#FEF3C7",
                                 color: "#92400E",
                               }}
-                              title={`Já cadastrado: ${existingOnDate.description}`}
+                              title={`Já cadastrado: ${calendarDescription(existingOnDate)}`}
                             >
                               Já cadastrado
                             </span>
@@ -1309,7 +1312,7 @@ export default function RulesShiftsAndCalendarModule({
                         <td style={{ ...ui.td, textAlign: "center", fontSize: 11.5, fontWeight: 700, whiteSpace: "nowrap" }}>
                           {unitsById[c.unitId]?.name || unitsById[c.unitId]?.code || c.unitId}
                         </td>
-                        <td style={{ ...ui.td, textAlign: "center", fontSize: 11.5, whiteSpace: "nowrap" }}>{c.dayType}</td>
+                        <td style={{ ...ui.td, textAlign: "center", fontSize: 11.5, whiteSpace: "nowrap" }}>{calendarDayLabel(c.dayType)}</td>
                         <td style={{ ...ui.td, textAlign: "center", whiteSpace: "nowrap" }}>
                           <span
                             style={{
@@ -1355,7 +1358,7 @@ export default function RulesShiftsAndCalendarModule({
                             {c.openingMode === "HALF_DAY" ? ` (até ${c.halfDayClosingTime})` : ""}
                           </span>
                         </td>
-                        <td style={{ ...ui.td, fontWeight: 600 }}>{c.description}</td>
+                        <td style={{ ...ui.td, fontWeight: 600 }}>{calendarDescription(c)}</td>
                         <td style={{ ...ui.td, textAlign: "center", whiteSpace: "nowrap" }}>
                           {c.requiresLunchScale ? "Sim (N 01 a N 04)" : "Não"}
                         </td>
@@ -1369,7 +1372,7 @@ export default function RulesShiftsAndCalendarModule({
                                 setCalDate(c.calendarDate);
                                 setCalType(c.dayType);
                                 setCalMode(c.openingMode);
-                                setCalDesc(c.description);
+                                setCalDesc(calendarDescription(c));
                                 setCalHalfTime(c.halfDayClosingTime || "13:00");
                                 setCalLunch(Boolean(c.requiresLunchScale));
                                 setCalColor(normalizeCalendarColorKey(c.headerColor));

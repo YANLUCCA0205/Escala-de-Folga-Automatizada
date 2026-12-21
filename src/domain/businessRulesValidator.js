@@ -4,6 +4,7 @@
 // =============================================================================
 
 import { addDaysISO, diffDaysISO, getDayOfWeekISO } from "./scheduleEngine.js";
+import { calendarDescription } from "./calendarVisuals.js";
 
 export const UNAVAILABILITY_PRECEDENCE = {
   SOCIAL_SECURITY_LEAVE: 5,
@@ -235,7 +236,7 @@ export function validateUnavailabilityMutation({
         if (holidayAhead) {
           errors.push({
             code: "CLT_VACATION_BEFORE_HOLIDAY",
-            message: `CLT art. 134, §3º: é vedado o início de férias nos 2 dias que antecedem feriado (${holidayAhead.calendarDate} — ${holidayAhead.description || "Feriado"}).`,
+            message: `CLT art. 134, §3º: é vedado o início de férias nos 2 dias que antecedem feriado (${holidayAhead.calendarDate} — ${calendarDescription(holidayAhead)}).`,
           });
         } else {
           // REV-05: Consulta tanto o mês de início quanto o mês seguinte (caso next1/next2 cruze virada de mês)

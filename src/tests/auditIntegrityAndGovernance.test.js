@@ -1507,3 +1507,77 @@ test("P5-REV08: DP_ASSISTANT bloqueado pelo servidor ao criar ou remover NOTICE_
     ["AVISO_PREVIO_NEGADO", "REMOCAO_AVISO_PREVIO_NEGADA"]
   );
 });
+
+test("Férias do RH na Loja 02 persistem com a escala e a exclusão restaura os dias", async () => {
+  const { db, users } = await buildThreeStoreWorld();
+  const employeeId = "EMP_L2_1";
+  const readDays = (data) => data.dailyEntriesByMonth["2026-11"].filter((e) =>
+    e.employeeId === employeeId && e.workDate >= "2026-11-03" && e.workDate <= "2026-11-16");
+  let st = await loadState(db, users.hr);
+  const original = structuredClone(readDays(st.memDb));
+  const params = { effectiveEmpId: employeeId, eventId: "VAC_L2", unavType: "VACATION",
+    unavStart: "2026-11-03", unavEnd: "2026-11-16", activeReferenceDate: "2026-11-01" };
+  const draft = structuredClone(st.memDb);
+  applyUnavailabilitySaveToDraft({ ...params, draft, canEditSchedule: true });
+  const result = await saveDiff(db, users.hr, st.partitionsMap, draft, st.revisionsByKey);
+  assert.equal(result.ok, true, JSON.stringify(result.error || result.code));
+  assert.ok(result.writes.every((w) => w.scope === "LOJA_02"));
+  st = await loadState(db, users.hr);
+  assert.equal(readDays(st.memDb).filter((e) => e.status === "V").length, 14);
+  const next = structuredClone(st.memDb);
+  applyUnavailabilityRemoveFromDraft({ draft: next, canEditSchedule: true, evId: params.eventId,
+    targetEv: next.unavailabilityEvents.find((e) => e.id === params.eventId),
+    activeReferenceDate: params.activeReferenceDate });
+  const removed = await saveDiff(db, users.hr, st.partitionsMap, next, st.revisionsByKey);
+  assert.equal(removed.ok, true);
+  assert.deepEqual(readDays((await loadState(db, users.hr)).memDb), original);
+});
+
+test("Férias em escala VALIDATED rebaixa para DRAFT, respeita isolamento e bloqueia PUBLISHED", async () => {
+  const { db, users } = await buildThreeStoreWorld();
+  const employeeId = "EMP_L2_1";
+  const st0 = await loadState(db, users.hr);
+
+  // 1) Valida escala 2026-11 da LOJA_02
+  const draftVal = structuredClone(st0.memDb);
+  const msL2 = draftVal.monthlySchedules.find((m) => m.unitId === "LOJA_02" && m.yearMonth === "2026-11");
+  msL2.status = "VALIDATED";
+  const rVal = await saveDiff(db, users.hr, st0.partitionsMap, draftVal, st0.revisionsByKey);
+  assert.equal(rVal.ok, true, JSON.stringify(rVal.error || rVal.code));
+
+  // 2) RH LOJA_02 salva férias -> rebaixa VALIDATED -> DRAFT na LOJA_02 sem tocar LOJA_01
+  const st1 = await loadState(db, users.hr);
+  const l1Before = structuredClone(st1.memDb.dailyEntriesByMonth["2026-11"].filter((e) => e.unitId === "LOJA_01"));
+  const draftVac = structuredClone(st1.memDb);
+  applyUnavailabilitySaveToDraft({
+    draft: draftVac,
+    canEditSchedule: true,
+    authorizedUnitIds: ["LOJA_02"],
+    effectiveEmpId: employeeId,
+    eventId: "VAC_VAL_L2",
+    unavType: "VACATION",
+    unavStart: "2026-11-05",
+    unavEnd: "2026-11-19",
+    activeReferenceDate: "2026-11-01",
+  });
+  const rVac = await saveDiff(db, users.hr, st1.partitionsMap, draftVac, st1.revisionsByKey);
+  assert.equal(rVac.ok, true, JSON.stringify(rVac.error || rVac.code));
+  assert.ok(rVac.writes.every((w) => w.scope === "LOJA_02"));
+
+  const st2 = await loadState(db, users.hr);
+  assert.equal(st2.memDb.monthlySchedules.find((m) => m.unitId === "LOJA_02" && m.yearMonth === "2026-11").status, "DRAFT");
+  assert.deepEqual(st2.memDb.dailyEntriesByMonth["2026-11"].filter((e) => e.unitId === "LOJA_01"), l1Before);
+  assert.equal(
+    st2.memDb.dailyEntriesByMonth["2026-11"].filter((e) => e.employeeId === employeeId && e.workDate >= "2026-11-05" && e.workDate <= "2026-11-19" && e.status === "V").length,
+    15
+  );
+
+  // 3) DP_ASSISTANT (sem EDIT_SCHEDULE) NÃO consegue gravar partição schedule diretamente
+  const stAssist = await loadState(db, users.dpAssist);
+  const draftAssist = structuredClone(stAssist.memDb);
+  const assistCell = draftAssist.dailyEntriesByMonth["2026-11"].find((e) => e.unitId === "LOJA_01");
+  if (assistCell) assistCell.status = "V";
+  const rAssist = await saveDiff(db, users.dpAssist, stAssist.partitionsMap, draftAssist, stAssist.revisionsByKey);
+  assert.equal(rAssist.ok, false);
+  assert.equal(rAssist.error, "FORBIDDEN");
+});

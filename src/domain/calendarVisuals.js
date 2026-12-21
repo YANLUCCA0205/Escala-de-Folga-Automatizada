@@ -1,3 +1,24 @@
+const dayLabels = {
+  HOLIDAY: "Feriado", OPTIONAL_HOLIDAY: "Ponto facultativo", SUNDAY: "Domingo especial",
+  CRITICAL_OFFER: "Oferta", PAYDAY: "Dia de pagamento", HIGH_TRAFFIC: "Alto movimento",
+  SPECIAL: "Data especial",
+};
+
+export function calendarDayLabel(type) {
+  const key = String(type || "").trim().toUpperCase();
+  return dayLabels[key] || "Data especial";
+}
+
+export function calendarDescription(day) {
+  const raw = String(day?.description || "").trim();
+  if (!raw) return calendarDayLabel(day?.dayType);
+  const autoMatch = raw.match(/^Configura[çc][ãa]o operacional\s*\(([^)]+)\)$/i);
+  if (autoMatch) return calendarDayLabel(autoMatch[1]);
+  const upper = raw.toUpperCase();
+  if (dayLabels[upper]) return dayLabels[upper];
+  return raw;
+}
+
 // =============================================================================
 // CLASSIFICAÇÃO VISUAL UNIFICADA E CADASTRO MULTIUNIDADE DO CALENDÁRIO OPERACIONAL
 // Fonte única compartilhada entre:
@@ -148,7 +169,7 @@ export function resolveCalendarDayVisual({ isoDate, dow, marketDay }) {
       borderHex: "#7F1D1D",
       headerSubTag: "FECH",
       tooltip: marketDay?.description
-        ? `${marketDay.description} (Unidade Fechada)`
+        ? `${calendarDescription(marketDay)} (Unidade Fechada)`
         : `Unidade Fechada (${isoDate})`,
     };
   } else if (isPeakOrSpecial) {
@@ -161,7 +182,7 @@ export function resolveCalendarDayVisual({ isoDate, dow, marketDay }) {
       borderHex: "#991B1B",
       headerSubTag: isHalfDayMarket ? "1/2" : "",
       tooltip: marketDay?.description
-        ? `${marketDay.description}${isHalfDayMarket ? " · Meio Expediente" : ""}`
+        ? `${calendarDescription(marketDay)}${isHalfDayMarket ? " · Meio Expediente" : ""}`
         : `Data Especial / Oferta (${isoDate})`,
     };
   } else if (isHoliday) {
@@ -174,7 +195,7 @@ export function resolveCalendarDayVisual({ isoDate, dow, marketDay }) {
       borderHex: "#1E3A8A",
       headerSubTag: isHalfDayMarket ? "1/2" : "",
       tooltip: marketDay?.description
-        ? `${marketDay.description}${isHalfDayMarket ? " · Meio Expediente" : ""}`
+        ? `${calendarDescription(marketDay)}${isHalfDayMarket ? " · Meio Expediente" : ""}`
         : `Feriado (${isoDate})`,
     };
   } else if (isHalfDayMarket) {
@@ -187,7 +208,7 @@ export function resolveCalendarDayVisual({ isoDate, dow, marketDay }) {
       borderHex: "#B45309",
       headerSubTag: "1/2",
       tooltip: marketDay?.description
-        ? `${marketDay.description} (Meio Expediente)`
+        ? `${calendarDescription(marketDay)} (Meio Expediente)`
         : `Meio Expediente (${isoDate})`,
     };
   } else if (isSunday || dayType === "SUNDAY") {
@@ -199,7 +220,7 @@ export function resolveCalendarDayVisual({ isoDate, dow, marketDay }) {
       gridTextHex: "#1E293B",
       borderHex: "#64748B",
       headerSubTag: "",
-      tooltip: marketDay?.description || `Domingo (${isoDate})`,
+      tooltip: marketDay?.description ? calendarDescription(marketDay) : `Domingo (${isoDate})`,
     };
   } else {
     base = {
@@ -508,7 +529,7 @@ export function applyMultiUnitCalendarSaveToDraft({
 }) {
   const normalizedColor = normalizeCalendarColorKey(headerColor);
   const effectiveLunch = Boolean(requiresLunchScale && openingMode !== "CLOSED");
-  const cleanDesc = String(description || "").trim() || `Configuração operacional (${dayType})`;
+  const cleanDesc = String(description || "").trim() || calendarDayLabel(dayType);
   const weight = dayType === "HOLIDAY" ? 2.5 : 1.8;
   const nowIso = new Date().toISOString();
 

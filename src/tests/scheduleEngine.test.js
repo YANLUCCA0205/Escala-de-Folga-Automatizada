@@ -4,6 +4,11 @@
 // =============================================================================
 
 import test from "node:test";
+import { currentISODate, currentYearMonth } from "../domain/scheduleEngine.js";
+import { applyUnavailabilitySaveToDraft, applyUnavailabilityRemoveFromDraft, projectVacationCells } from "../domain/scheduleOperations.js";
+import { calendarDayLabel, calendarDescription } from "../domain/calendarVisuals.js";
+import { buildSchedulePrintDocument } from "../domain/schedulePrintDocument.js";
+import { validateUnavailabilityMutation } from "../domain/businessRulesValidator.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import {
@@ -3255,3 +3260,449 @@ test("Cenário 64: formatShiftScheduleDisplay distingue entrada, saída normal e
 
 
 
+
+function vacationFixture() {
+  const employee = { id: "rot", homeUnitId: "L2", hireDate: "2025-01-01" };
+  const rule = { ...STANDARD_5X2_SCHEDULE_RULES[0], allowedRestDows: [0,1,2,3,4,5,6] };
+  const allocations = [{ employeeId: employee.id, unitId: "L2", scheduleRuleId: rule.id,
+    workPositionId: "pos", startDate: employee.hireDate }];
+  // Semana 4, de 25 a 31 de janeiro, com domingo e quinta.
+  const previousMonthEntries = listDatesBetweenISO("2026-01-25", "2026-01-31").map((workDate, d) =>
+    ({ employeeId: employee.id, workDate, status: [0, 4].includes(d) ? "F" : "T" }));
+  const context = { employee, allocations, rulesById: { [rule.id]: rule }, previousMonthEntries };
+  const vacation = { employeeId: employee.id, eventType: "VACATION", startDate: "2026-02-01",
+    endDate: "2026-02-28", cycleBehavior: "RESET_ON_RETURN" };
+  return { context, vacation, rule };
+}
+
+test("Férias nas semanas 5–8 mantêm quarta e domingo na 9ª sem compensar na volta", () => {
+  const { context, vacation } = vacationFixture();
+  for (const endDate of ["2026-02-28", "2026-03-02", "2026-03-04"]) {
+    const unavailabilityEvents = [{ ...vacation, endDate }];
+    const feb = generateEmployeeScheduleForMonth({ ...context, yearMonth: "2026-02", unavailabilityEvents });
+    assert.ok(feb.entries.every((e) => e.status === "V"));
+    const march = generateEmployeeScheduleForMonth({ ...context, yearMonth: "2026-03", unavailabilityEvents,
+      previousMonthEntries: feb.entries, previousCycleState: feb.endCycleState });
+    const rests = march.entries.slice(0, 14).filter((e) => e.status === "F").map((e) => e.workDate);
+    assert.deepEqual(rests, ["2026-03-01", "2026-03-04", "2026-03-08", "2026-03-12"].filter((d) => d > endDate));
+  }
+});
+
+test("Salvar, mover e excluir férias atualiza as duas competências sem perder ajuste manual", () => {
+  const { context, rule } = vacationFixture();
+  const cell = (workDate) => ({ employeeId: "rot", workDate, unitId: "L2", origin: "MANUAL_OVERRIDE",
+    status: "T", lunchSlot: "N02" });
+  const draft = { employees: [context.employee], allocations: context.allocations, scheduleRules: [rule],
+    monthlySchedules: [{ unitId: "L2", yearMonth: "2026-02", status: "VALIDATED" }],
+    unavailabilityEvents: [], dailyEntriesByMonth: {
+      "2026-02": [cell("2026-02-28"), { ...cell("2026-02-28"), employeeId: "outro" }],
+      "2026-03": [cell("2026-03-01")],
+    } };
+  const original = structuredClone(draft.dailyEntriesByMonth);
+  const params = { draft, canEditSchedule: true, effectiveEmpId: "rot", unavType: "VACATION", unavStart: "2026-02-28",
+    unavEnd: "2026-03-14", activeReferenceDate: "2026-03-01", eventId: "vac" };
+  applyUnavailabilitySaveToDraft(params);
+  assert.equal(draft.monthlySchedules[0].status, "DRAFT");
+  assert.deepEqual(Object.values(draft.dailyEntriesByMonth).flat().map((e) => e.status), ["V", "T", "V"]);
+  assert.equal(draft.dailyEntriesByMonth["2026-03"][0].lunchSlot, null);
+  applyUnavailabilitySaveToDraft({ ...params, editingUnavId: "vac", unavStart: "2026-03-01" });
+  assert.deepEqual(draft.dailyEntriesByMonth["2026-02"], original["2026-02"]);
+  applyUnavailabilityRemoveFromDraft({ ...params, evId: "vac", targetEv: draft.unavailabilityEvents[0] });
+  assert.deepEqual(draft.dailyEntriesByMonth, original);
+});
+
+test("Competência muda no horário de Brasília e calendário traduz descrições antigas", () => {
+  assert.equal(currentYearMonth(new Date("2027-01-01T02:59:59Z")), "2026-12");
+  assert.equal(currentYearMonth(new Date("2027-01-01T03:00:00Z")), "2027-01");
+  assert.equal(calendarDescription({ dayType: "HOLIDAY", description: "Configuração operacional (HOLIDAY)" }), "Feriado");
+  assert.equal(calendarDescription({ dayType: "CRITICAL_OFFER" }), "Oferta");
+  assert.equal(calendarDescription({ dayType: "HOLIDAY", description: "Natal" }), "Natal");
+});
+
+test("DP visualiza férias sem escrever escala e sem sobrepor publicação ou evento pendente", () => {
+  const { context, vacation } = vacationFixture();
+  const draft = { employees: [context.employee], unavailabilityEvents: [], dailyEntriesByMonth: {
+    "2026-02": [{ employeeId: "rot", unitId: "L2", workDate: "2026-02-01", status: "T" }],
+  } };
+  applyUnavailabilitySaveToDraft({ draft, effectiveEmpId: "rot", unavType: "VACATION",
+    unavStart: vacation.startDate, unavEnd: vacation.endDate, activeReferenceDate: vacation.startDate });
+  const args = { entries: draft.dailyEntriesByMonth["2026-02"], unitId: "L2",
+    dates: listDatesInYearMonth("2026-02"), events: draft.unavailabilityEvents };
+  assert.equal(projectVacationCells(args).rot["2026-02-01"].status, "V");
+  assert.equal(projectVacationCells(args).rot["2026-02-02"].status, "V");
+  assert.equal(args.entries[0].status, "T");
+  assert.equal(projectVacationCells({ ...args, schedules: [
+    { unitId: "L2", yearMonth: "2026-02", status: "PUBLISHED" },
+  ] }).rot["2026-02-01"].status, "T");
+  args.events[0].scheduleSyncStatus = "PENDING_SCHEDULE_REVISION";
+  assert.equal(projectVacationCells(args).rot["2026-02-01"].status, "T");
+});
+
+test("Continuidade completa 10 semanas: virada de ano, férias fracionadas e histórico manual + AT", () => {
+  const employee = { id: "rot10", fullName: "Operador Teste", homeUnitId: "L2", hireDate: "2025-01-01" };
+  const rule = { ...STANDARD_5X2_SCHEDULE_RULES[0], allowedRestDows: [0, 1, 2, 3, 4, 5, 6] };
+  const allocations = [{ employeeId: employee.id, unitId: "L2", scheduleRuleId: rule.id,
+    workPositionId: "pos", startDate: employee.hireDate }];
+
+  // Virada de ano: Dez/2026 -> Jan/2027 (férias de 2026-12-20 a 2027-01-16 = 4 semanas)
+  const decVac = [{ id: "v_yr", employeeId: employee.id, eventType: "VACATION",
+    startDate: "2026-12-20", endDate: "2027-01-16", cycleBehavior: "RESET_ON_RETURN" }];
+  // Semanas 1..4: 2026-11-22 (dom) a 2026-12-19 (sáb)
+  const seedNov = listDatesBetweenISO("2026-11-22", "2026-11-28").map((workDate) => {
+    const dow = new Date(`${workDate}T12:00:00Z`).getUTCDay();
+    return { employeeId: employee.id, workDate, status: [0, 1].includes(dow) ? "F" : "T", origin: "MANUAL_OVERRIDE" };
+  });
+  const nov = generateEmployeeScheduleForMonth({
+    employee, yearMonth: "2026-11", allocations, rulesById: { [rule.id]: rule },
+    unavailabilityEvents: decVac, previousMonthEntries: seedNov,
+    existingManualEntriesByDate: Object.fromEntries(seedNov.map((e) => [e.workDate, e])),
+    preserveManualOverrides: true,
+  });
+  const dec = generateEmployeeScheduleForMonth({
+    employee, yearMonth: "2026-12", allocations, rulesById: { [rule.id]: rule },
+    unavailabilityEvents: decVac, previousMonthEntries: nov.entries, previousCycleState: nov.endCycleState,
+  });
+  const jan = generateEmployeeScheduleForMonth({
+    employee, yearMonth: "2027-01", allocations, rulesById: { [rule.id]: rule },
+    unavailabilityEvents: decVac, previousMonthEntries: dec.entries, previousCycleState: dec.endCycleState,
+  });
+  // Semana 1 (2026-11-22): Dom(0)+Seg(1) -> Semana 4 (2026-12-13): Dom(0)+Qui(4)
+  // Semanas 5..8 (2026-12-20..2027-01-16): Férias (Sex, Sáb, Seg, Ter)
+  // Semana 9 (2027-01-17): Dom(0)+Qua(3) -> Semana 10 (2027-01-24): Dom(0)+Qui(4)
+  const w1 = nov.entries.filter((e) => e.workDate >= "2026-11-22" && e.workDate <= "2026-11-28" && e.status === "F").map((e) => e.workDate);
+  const w2 = dec.entries.filter((e) => e.workDate >= "2026-11-29" && e.workDate <= "2026-12-05" && e.status === "F").map((e) => e.workDate);
+  const w3 = dec.entries.filter((e) => e.workDate >= "2026-12-06" && e.workDate <= "2026-12-12" && e.status === "F").map((e) => e.workDate);
+  const decW4Rests = dec.entries.filter((e) => e.workDate >= "2026-12-13" && e.workDate <= "2026-12-19" && e.status === "F").map((e) => e.workDate);
+  assert.deepEqual(w1, ["2026-11-22", "2026-11-23"]);
+  assert.deepEqual(
+    [...nov.entries.filter((e) => e.workDate >= "2026-11-29" && e.status === "F").map((e) => e.workDate), ...w2],
+    ["2026-11-29", "2026-12-01"]
+  );
+  assert.deepEqual(w3, ["2026-12-06", "2026-12-09"]);
+  assert.deepEqual(decW4Rests, ["2026-12-13", "2026-12-17"]);
+  const janW9W10Rests = jan.entries.filter((e) => e.workDate >= "2027-01-17" && e.workDate <= "2027-01-30" && e.status === "F").map((e) => e.workDate);
+  assert.deepEqual(janW9W10Rests, ["2027-01-17", "2027-01-20", "2027-01-24", "2027-01-28"]);
+
+  // Férias fracionadas (14d + intervalo ativo + 10d) com atestado AT no histórico anterior
+  const fracEvents = [
+    { id: "at1", employeeId: employee.id, eventType: "MEDICAL_CERTIFICATE", startDate: "2026-01-12", endDate: "2026-01-14", cycleBehavior: "RESET_ON_RETURN" },
+    { id: "f1", employeeId: employee.id, eventType: "VACATION", startDate: "2026-02-01", endDate: "2026-02-14", cycleBehavior: "RESET_ON_RETURN" },
+    { id: "f2", employeeId: employee.id, eventType: "VACATION", startDate: "2026-03-01", endDate: "2026-03-10", cycleBehavior: "RESET_ON_RETURN" },
+  ];
+  const janFrac = generateEmployeeScheduleForMonth({
+    employee, yearMonth: "2026-01", allocations, rulesById: { [rule.id]: rule }, unavailabilityEvents: fracEvents,
+  });
+  const febFrac = generateEmployeeScheduleForMonth({
+    employee, yearMonth: "2026-02", allocations, rulesById: { [rule.id]: rule },
+    unavailabilityEvents: fracEvents, previousMonthEntries: janFrac.entries, previousCycleState: janFrac.endCycleState,
+  });
+  const marFrac = generateEmployeeScheduleForMonth({
+    employee, yearMonth: "2026-03", allocations, rulesById: { [rule.id]: rule },
+    unavailabilityEvents: fracEvents, previousMonthEntries: febFrac.entries, previousCycleState: febFrac.endCycleState,
+  });
+  assert.equal(febFrac.entries.filter((e) => e.status === "V").length, 14);
+  assert.equal(marFrac.entries.filter((e) => e.status === "V").length, 10);
+  // Nenhuma folga compensatória no dia exato do retorno após férias
+  assert.notEqual(febFrac.entries.find((e) => e.workDate === "2026-02-15")?.status, "T"); // domingo é fixo ou V
+  assert.ok(marFrac.entries.filter((e) => e.workDate >= "2026-03-11" && e.status === "F").length > 0);
+});
+
+test("6X1_FLEX avança o rodízio semanal virtualmente durante as férias", () => {
+  const employee = { id: "flex1", fullName: "Flex", homeUnitId: "L2", hireDate: "2025-01-01" };
+  const rule = {
+    id: "R_FLEX", code: "6X1_FLEX", name: "6x1 Flex", ruleType: "6X1_FLEX",
+    workDaysInCycle: 6, restDaysInCycle: 1, maxConsecutiveWorkDays: 7,
+    allowedRestDows: [0, 1], fixedRestDows: [], requiresSundayLunchSlot: true,
+  };
+  const allocations = [{ employeeId: employee.id, unitId: "L2", scheduleRuleId: rule.id,
+    workPositionId: "p1", startDate: "2025-01-01" }];
+  const vac = [{ id: "vf", employeeId: employee.id, eventType: "VACATION",
+    startDate: "2026-02-01", endDate: "2026-02-14", cycleBehavior: "RESET_ON_RETURN" }];
+  const baseJan = generateEmployeeScheduleForMonth({
+    employee, yearMonth: "2026-01", allocations, rulesById: { [rule.id]: rule }, unavailabilityEvents: [],
+  });
+  const febWithVac = generateEmployeeScheduleForMonth({
+    employee, yearMonth: "2026-02", allocations, rulesById: { [rule.id]: rule },
+    unavailabilityEvents: vac, previousMonthEntries: baseJan.entries, previousCycleState: baseJan.endCycleState,
+  });
+  const febNoVac = generateEmployeeScheduleForMonth({
+    employee, yearMonth: "2026-02", allocations, rulesById: { [rule.id]: rule },
+    unavailabilityEvents: [], previousMonthEntries: baseJan.entries, previousCycleState: baseJan.endCycleState,
+  });
+  // As duas semanas de férias (2 ocorrências do último dia permitido) devem avançar flexRotationIndex em +2
+  assert.equal(febWithVac.endCycleState.flexRotationIndex, febNoVac.endCycleState.flexRotationIndex);
+});
+
+test("Impressão reflete férias cadastradas pelo DP, protege publicada e ignora pendente", () => {
+  const db = {
+    companies: [{ id: "C1", legalName: "União", tradeName: "União" }],
+    units: [{ id: "L2", code: "L2", name: "Loja 02" }],
+    sectors: [{ id: "S1", name: "Caixa" }],
+    workShifts: [{ id: "SH1", code: "M", name: "Manhã", entryTime: "07:00", breakStart: "11:00", breakEnd: "12:00", exitBaseTime: "15:20", effectiveExitTime: "15:20", shiftPeriod: "MANHÃ" }],
+    scheduleRules: [STANDARD_5X2_SCHEDULE_RULES[0]],
+    workPositions: [{ id: "P1", unitId: "L2", sectorId: "S1", code: "01", title: "Caixa 01", defaultShiftId: "SH1", defaultRuleId: STANDARD_5X2_SCHEDULE_RULES[0].id, status: "FILLED" }],
+    employees: [{ id: "E1", fullName: "Maria Teste", homeUnitId: "L2", hireDate: "2025-01-01" }],
+    allocations: [{ id: "A1", employeeId: "E1", workPositionId: "P1", unitId: "L2", sectorId: "S1", workShiftId: "SH1", scheduleRuleId: STANDARD_5X2_SCHEDULE_RULES[0].id, startDate: "2025-01-01" }],
+    marketCalendarDays: [],
+    monthlySchedules: [{ unitId: "L2", yearMonth: "2026-04", status: "DRAFT", versionNumber: 1 }],
+    unavailabilityEvents: [{ id: "V1", employeeId: "E1", eventType: "VACATION", startDate: "2026-04-06", endDate: "2026-04-12", scheduleSyncStatus: "APPLIED" }],
+    dailyEntriesByMonth: {
+      "2026-04": listDatesInYearMonth("2026-04").map((workDate) => ({ employeeId: "E1", unitId: "L2", sectorId: "S1", workDate, status: "T", origin: "AUTO_GENERATED" })),
+    },
+  };
+  const draftDoc = buildSchedulePrintDocument({ db, unitId: "L2", yearMonth: "2026-04" });
+  const getCells = (doc) => doc.pages[0].blocks.flatMap((b) => b.rows || [])[0].cells;
+  const draftCells = getCells(draftDoc);
+  assert.equal(draftCells.filter((c) => c.status === "V").length, 7);
+
+  // Publicada: deve permanecer congelada em "T"
+  const pubDb = structuredClone(db);
+  pubDb.monthlySchedules[0].status = "PUBLISHED";
+  const pubDoc = buildSchedulePrintDocument({ db: pubDb, unitId: "L2", yearMonth: "2026-04" });
+  const pubCells = getCells(pubDoc);
+  assert.equal(pubCells.filter((c) => c.status === "V").length, 0);
+
+  // Pendente: não deve aparecer na impressão
+  const pendDb = structuredClone(db);
+  pendDb.unavailabilityEvents[0].scheduleSyncStatus = "PENDING_SCHEDULE_REVISION";
+  const pendDoc = buildSchedulePrintDocument({ db: pendDb, unitId: "L2", yearMonth: "2026-04" });
+  const pendCells = getCells(pendDoc);
+  assert.equal(pendCells.filter((c) => c.status === "V").length, 0);
+});
+
+test("Calendário humaniza todos os rótulos, tokens legados e validações de férias", () => {
+  assert.equal(calendarDayLabel("HOLIDAY"), "Feriado");
+  assert.equal(calendarDayLabel("CRITICAL_OFFER"), "Oferta");
+  assert.equal(calendarDayLabel("OPTIONAL_HOLIDAY"), "Ponto facultativo");
+  assert.equal(calendarDayLabel("PAYDAY"), "Dia de pagamento");
+  assert.equal(calendarDayLabel("SUNDAY"), "Domingo especial");
+  assert.equal(calendarDescription({ dayType: "CRITICAL_OFFER", description: "Configuração operacional (CRITICAL_OFFER)" }), "Oferta");
+  assert.equal(calendarDescription({ dayType: "PAYDAY", description: "PAYDAY" }), "Dia de pagamento");
+  assert.equal(calendarDescription({ dayType: "OPTIONAL_HOLIDAY", description: "  configuração operacional (OPTIONAL_HOLIDAY)  " }), "Ponto facultativo");
+  assert.equal(calendarDescription({ dayType: "HOLIDAY", description: "Finados" }), "Finados");
+
+  const val = validateUnavailabilityMutation({
+    mode: "create",
+    event: { employeeId: "E1", eventType: "VACATION", startDate: "2026-11-18", endDate: "2026-11-27" },
+    employee: { id: "E1", homeUnitId: "L2", hireDate: "2025-01-01" },
+    allEvents: [],
+    allocations: [],
+    monthlySchedules: [],
+    marketCalendarDays: [{ unitId: "L2", calendarDate: "2026-11-20", dayType: "HOLIDAY", description: "Configuração operacional (HOLIDAY)" }],
+  });
+  assert.equal(val.ok, false);
+  assert.ok(val.errors[0].message.includes("Feriado"));
+  assert.ok(!val.errors[0].message.includes("HOLIDAY"));
+  assert.ok(!val.errors[0].message.includes("Configuração operacional"));
+});
+
+test("currentISODate respeita fuso America/Sao_Paulo e projectVacationCells prioriza unidade selecionada", () => {
+  assert.equal(currentISODate(new Date("2027-01-01T02:59:59Z")), "2026-12-31");
+  assert.equal(currentISODate(new Date("2027-01-01T03:00:00Z")), "2027-01-01");
+  const projected = projectVacationCells({
+    unitId: "L2",
+    dates: ["2026-02-01"],
+    events: [],
+    schedules: [],
+    entries: [
+      { employeeId: "E1", unitId: "L1", workDate: "2026-02-01", status: "T" },
+      { employeeId: "E1", unitId: "L2", workDate: "2026-02-01", status: "F" },
+    ],
+  });
+  assert.equal(projected.E1["2026-02-01"].status, "F");
+  assert.equal(projected.E1["2026-02-01"].unitId, "L2");
+});
+
+test("syncVacationEntries propaga cycleState e respeita authorizedUnitIds no rateio", () => {
+  const { context, rule } = vacationFixture();
+  const draft = {
+    employees: [{ ...context.employee, isSharedRateio: true, authorizedUnitIds: ["L1", "L2"] }],
+    allocations: context.allocations,
+    scheduleRules: [rule],
+    monthlySchedules: [
+      { unitId: "L2", yearMonth: "2026-02", status: "DRAFT" },
+      { unitId: "L2", yearMonth: "2026-03", status: "DRAFT" },
+    ],
+    cycleStates: [],
+    unavailabilityEvents: [],
+    dailyEntriesByMonth: {
+      "2026-02": listDatesInYearMonth("2026-02").map((workDate) => ({ employeeId: "rot", unitId: "L2", workDate, status: "T", origin: "AUTO_GENERATED" }))
+        .concat([{ employeeId: "rot", unitId: "L1", workDate: "2026-02-05", status: "T", origin: "AUTO_GENERATED" }]),
+      "2026-03": listDatesInYearMonth("2026-03").map((workDate) => ({ employeeId: "rot", unitId: "L2", workDate, status: "T", origin: "AUTO_GENERATED" })),
+    },
+  };
+  applyUnavailabilitySaveToDraft({
+    draft,
+    canEditSchedule: true,
+    authorizedUnitIds: ["L2"],
+    effectiveEmpId: "rot",
+    eventId: "vac_rat",
+    unavType: "VACATION",
+    unavStart: "2026-02-01",
+    unavEnd: "2026-02-28",
+    activeReferenceDate: "2026-02-01",
+  });
+  // L2 virou V; L1 (fora de authorizedUnitIds) permaneceu intacta em T
+  assert.equal(draft.dailyEntriesByMonth["2026-02"].filter((e) => e.unitId === "L2" && e.status === "V").length, 28);
+  assert.equal(draft.dailyEntriesByMonth["2026-02"].find((e) => e.unitId === "L1").status, "T");
+  // Competência futura (2026-03) teve cycleState criado/atualizado
+  assert.ok(draft.cycleStates.some((c) => c.employeeId === "rot" && c.unitId === "L2" && c.yearMonth === "2026-03"));
+});
+
+test("DP exclui/encurta férias antigas sem beforeVacation: reconstrução determinística, ambiguidade e impressão", () => {
+  const { context, rule } = vacationFixture();
+  const febDates = listDatesInYearMonth("2026-02");
+  // Férias antigas gravadas SEM `beforeVacation` (simulando base legada antes da integração)
+  const legacyFebEntries = febDates.map((workDate) => ({
+    employeeId: "rot",
+    unitId: "L2",
+    sectorId: "S1",
+    workDate,
+    status: "V",
+    origin: "AUTO_GENERATED",
+    lunchSlot: null,
+  }));
+  // Preserva um ajuste manual real em 2026-02-20 e um V manual explícito em 2026-02-21
+  legacyFebEntries[19] = { employeeId: "rot", unitId: "L2", sectorId: "S1", workDate: "2026-02-20", status: "T", origin: "MANUAL_OVERRIDE", lunchSlot: null };
+  legacyFebEntries[20] = { employeeId: "rot", unitId: "L2", sectorId: "S1", workDate: "2026-02-21", status: "V", origin: "MANUAL_OVERRIDE", lunchSlot: null };
+
+  // Evento foi ENCURTADO pelo DP para 01..14 (15..28 ficaram órfãos sem beforeVacation!)
+  // E há um atestado AT ativo em 2026-02-25..26
+  const events = [
+    { id: "v_old", employeeId: "rot", eventType: "VACATION", startDate: "2026-02-01", endDate: "2026-02-14", scheduleSyncStatus: "APPLIED" },
+    { id: "at_ov", employeeId: "rot", eventType: "MEDICAL_CERTIFICATE", startDate: "2026-02-25", endDate: "2026-02-26", scheduleSyncStatus: "APPLIED" },
+  ];
+  const reconstructContext = {
+    employees: [{ ...context.employee, fullName: "Operador Teste" }],
+    allocations: context.allocations,
+    ruleAssignments: [],
+    rulesById: { [rule.id]: rule },
+    marketCalendarByDate: {},
+    dailyEntriesByMonth: {
+      "2026-01": context.previousMonthEntries.map((e) => ({ ...e, unitId: "L2" })),
+      "2026-02": legacyFebEntries,
+    },
+    cycleStates: [],
+    workPositions: [],
+  };
+
+  // 1) Com âncora histórica em Jan -> reconstrução determinística sem ambiguidade
+  const projected = projectVacationCells({
+    entries: legacyFebEntries,
+    dates: febDates,
+    events,
+    schedules: [{ unitId: "L2", yearMonth: "2026-02", status: "DRAFT" }],
+    unitId: "L2",
+    reconstructContext,
+  });
+  // Dias 01..14 permanecem V
+  assert.equal(projected.rot["2026-02-10"].status, "V");
+  // Dia 15 (domingo) reconstruído pelo motor como F sem inventar MANUAL_OVERRIDE
+  assert.equal(projected.rot["2026-02-15"].status, "F");
+  assert.equal(projected.rot["2026-02-15"].origin, "AUTO_GENERATED");
+  assert.equal(projected.rot["2026-02-15"].vacationRestoreKind, "ENGINE_RECONSTRUCTED");
+  assert.equal(projected.rot["2026-02-15"].reconstructionAmbiguity, null);
+  assert.equal(projected.rot["2026-02-15"].reconstructionHasNearbyManual, true);
+  // Ajuste manual real em 20/02 preservado
+  assert.equal(projected.rot["2026-02-20"].status, "T");
+  assert.equal(projected.rot["2026-02-20"].origin, "MANUAL_OVERRIDE");
+  // V manual explícito em 21/02 NÃO sobrescrito
+  assert.equal(projected.rot["2026-02-21"].status, "V");
+  assert.equal(projected.rot["2026-02-21"].origin, "MANUAL_OVERRIDE");
+  // Atestado AT ativo em 25/02 restaurado como AT
+  assert.equal(projected.rot["2026-02-25"].status, "AT");
+  assert.equal(projected.rot["2026-02-25"].reconstructionSource, "ACTIVE_UNAVAILABILITY");
+  // Banco bruto permanece intocado (DP não escreveu na escala)
+  assert.equal(legacyFebEntries[14].status, "V");
+
+  // 2) Sem âncora histórica -> reconstrói pelo motor MAS sinaliza ambiguidade MISSING_HISTORICAL_ANCHOR
+  const projectedNoAnchor = projectVacationCells({
+    entries: legacyFebEntries,
+    dates: febDates,
+    events,
+    schedules: [{ unitId: "L2", yearMonth: "2026-02", status: "DRAFT" }],
+    unitId: "L2",
+    reconstructContext: { ...reconstructContext, dailyEntriesByMonth: { "2026-02": legacyFebEntries } },
+  });
+  assert.equal(projectedNoAnchor.rot["2026-02-15"].vacationRestoreKind, "ENGINE_RECONSTRUCTED");
+  assert.equal(projectedNoAnchor.rot["2026-02-15"].reconstructionAmbiguity, "MISSING_HISTORICAL_ANCHOR");
+  assert.equal(projectedNoAnchor.rot["2026-02-15"].origin, "AUTO_GENERATED");
+
+  // 3) Escala PUBLISHED permanece 100% congelada em V (não reconstrói)
+  const projectedPub = projectVacationCells({
+    entries: legacyFebEntries,
+    dates: febDates,
+    events,
+    schedules: [{ unitId: "L2", yearMonth: "2026-02", status: "PUBLISHED" }],
+    unitId: "L2",
+    reconstructContext,
+  });
+  assert.equal(projectedPub.rot["2026-02-15"].status, "V");
+
+  // 4) Impressão/PDF reflete a mesma reconstrução determinística
+  const printDb = {
+    companies: [{ id: "C1", legalName: "União", tradeName: "União" }],
+    units: [{ id: "L2", code: "L2", name: "Loja 02" }],
+    sectors: [{ id: "S1", name: "Caixa" }],
+    workShifts: [{ id: "SH1", code: "M", name: "Manhã", entryTime: "07:00", breakStart: "11:00", breakEnd: "12:00", exitBaseTime: "15:20", effectiveExitTime: "15:20", shiftPeriod: "MANHÃ" }],
+    scheduleRules: [rule],
+    workPositions: [{ id: "pos", unitId: "L2", sectorId: "S1", code: "01", title: "Caixa 01", defaultShiftId: "SH1", defaultRuleId: rule.id, status: "FILLED" }],
+    employees: [{ ...context.employee, fullName: "Operador Teste" }],
+    allocations: [{ ...context.allocations[0], id: "A1", sectorId: "S1", workShiftId: "SH1" }],
+    marketCalendarDays: [],
+    monthlySchedules: [{ unitId: "L2", yearMonth: "2026-02", status: "DRAFT", versionNumber: 1 }],
+    unavailabilityEvents: events,
+    dailyEntriesByMonth: reconstructContext.dailyEntriesByMonth,
+    cycleStates: [],
+  };
+  const doc = buildSchedulePrintDocument({ db: printDb, unitId: "L2", yearMonth: "2026-02" });
+  const docCells = doc.pages[0].blocks.flatMap((b) => b.rows || [])[0].cells;
+  assert.equal(docCells.find((c) => c.isoDate === "2026-02-15").status, "F");
+  assert.equal(docCells.find((c) => c.isoDate === "2026-02-25").status, "AT");
+});
+
+test("Coerência futura após férias (5X1): atualiza cycleState e sinaliza IMPACTED_BY_PAST_CHANGE sem sobrescrever publicada", () => {
+  const emp = { id: "e5x1", fullName: "Carlos 5x1", homeUnitId: "L2", hireDate: "2025-01-01" };
+  const rule5x1 = {
+    id: "RULE_5X1", code: "5X1", name: "5x1", ruleType: "5X1",
+    workDaysInCycle: 5, restDaysInCycle: 1, maxConsecutiveWorkDays: 5,
+    allowedRestDows: [], fixedRestDows: [], closedMarketCountsAsRest: true,
+  };
+  const allocations = [{ employeeId: emp.id, unitId: "L2", scheduleRuleId: rule5x1.id, workPositionId: "p1", startDate: "2025-01-01" }];
+  const febGen = generateEmployeeScheduleForMonth({ employee: emp, yearMonth: "2026-02", allocations, rulesById: { RULE_5X1: rule5x1 } });
+  const marGen = generateEmployeeScheduleForMonth({
+    employee: emp, yearMonth: "2026-03", allocations, rulesById: { RULE_5X1: rule5x1 },
+    previousMonthEntries: febGen.entries, previousCycleState: febGen.endCycleState,
+  });
+  const marOriginal = structuredClone(marGen.entries);
+
+  const draft = {
+    employees: [emp], allocations, scheduleRules: [rule5x1],
+    monthlySchedules: [
+      { unitId: "L2", yearMonth: "2026-02", status: "DRAFT" },
+      { unitId: "L2", yearMonth: "2026-03", status: "DRAFT" },
+    ],
+    cycleStates: [
+      { ...febGen.endCycleState, unitId: "L2", yearMonth: "2026-02" },
+      { ...marGen.endCycleState, unitId: "L2", yearMonth: "2026-03" },
+    ],
+    unavailabilityEvents: [],
+    dailyEntriesByMonth: {
+      "2026-02": febGen.entries.map((e) => ({ ...e })),
+      "2026-03": marGen.entries.map((e) => ({ ...e })),
+    },
+  };
+  applyUnavailabilitySaveToDraft({
+    draft, canEditSchedule: true, effectiveEmpId: emp.id, eventId: "v5x1",
+    unavType: "VACATION", unavStart: "2026-02-15", unavEnd: "2026-02-28",
+    activeReferenceDate: "2026-02-15",
+  });
+  // Fevereiro atualizado automaticamente (14 V) e cycleState atualizado (consecutiveWorkDays=0)
+  assert.equal(draft.dailyEntriesByMonth["2026-02"].filter((e) => e.status === "V").length, 14);
+  assert.equal(draft.cycleStates.find((c) => c.yearMonth === "2026-02").consecutiveWorkDays, 0);
+  // Março NÃO foi sobrescrito silenciosamente — mas foi explicitamente sinalizado como IMPACTED_BY_PAST_CHANGE
+  assert.deepEqual(draft.dailyEntriesByMonth["2026-03"], marOriginal);
+  const marHeader = draft.monthlySchedules.find((m) => m.yearMonth === "2026-03");
+  assert.equal(marHeader.status, "IMPACTED_BY_PAST_CHANGE");
+  assert.ok(marHeader.impactWarning.includes("2026-03"));
+});

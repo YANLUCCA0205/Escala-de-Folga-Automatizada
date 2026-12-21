@@ -30,8 +30,8 @@ export default function DashboardAndBiModule({
   const [selectedDayDate, setSelectedDayDate] = useState(() => `${selectedYearMonth}-10`);
   const [queryWeekNum, setQueryWeekNum] = useState(2); // 1..5 (inclui dias 29..31!)
   const [queryFortnight, setQueryFortnight] = useState(1); // 1 (01-15) | 2 (16-fim)
-  const [customStartDate, setCustomStartDate] = useState("2026-10-25");
-  const [customEndDate, setCustomEndDate] = useState("2026-11-05");
+  const [customStartDate, setCustomStartDate] = useState(() => `${selectedYearMonth}-01`);
+  const [customEndDate, setCustomEndDate] = useState(() => listDatesInYearMonth(selectedYearMonth).at(-1));
 
   // Filtros dimensionais da Inteligência Analítica
   const [querySectorId, setQuerySectorId] = useState("ALL");

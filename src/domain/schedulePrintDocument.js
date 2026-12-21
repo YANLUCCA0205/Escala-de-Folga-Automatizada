@@ -23,7 +23,11 @@
 import {
   listDatesInYearMonth,
   getDayOfWeekISO,
+  getPreviousYearMonth,
+  getActiveAllocationOnDate,
   getUnavailabilityOnDate,
+  computeEmployeeRotationRanks,
+  generateEmployeeScheduleForMonth,
   calculateEmployeeMonthlyWorkload,
   formatShiftScheduleDisplay,
   FAIXAS_ALMOCO_DOMINGO,
@@ -338,6 +342,269 @@ export function mapUnavailabilityEventToCellStatus(ev) {
     return "INSS";
   }
   return "INSS";
+}
+
+// Exibe também férias cadastradas pelo DP (sem permissão de editar a escala),
+// registros antigos e competências ainda sem lançamentos. Quando férias antigas
+// sem `beforeVacation` são excluídas/encurtadas pelo DP, realiza reconstrução
+// determinística pelo motor (se `reconstructContext` for fornecido), distinguindo
+// recuperação exata vs reconstrução e sinalizando ambiguidades. Nunca altera o banco.
+export function projectVacationCells({
+  entries = [],
+  dates = [],
+  events = [],
+  schedules = [],
+  unitId = "",
+  reconstructContext = null,
+}) {
+  const map = {};
+  const published = new Set(
+    (schedules || [])
+      .filter((s) => s.status === "PUBLISHED")
+      .map((s) => `${s.unitId}|${s.yearMonth}`)
+  );
+  const locked = (owner, date) => {
+    const ym = date.slice(0, 7);
+    return published.has(`${unitId}|${ym}`) || (Boolean(owner) && published.has(`${owner}|${ym}`));
+  };
+  for (const e of entries) {
+    if (!e?.employeeId || !e?.workDate) continue;
+    const row = (map[e.employeeId] ??= {});
+    const existing = row[e.workDate];
+    // Se houver duas entradas para o mesmo dia (rateio), prioriza a da unidade selecionada
+    if (existing && existing.unitId === unitId && e.unitId !== unitId) continue;
+    row[e.workDate] = e;
+    if (e.status === "V" && e.beforeVacation && !locked(e.unitId, e.workDate)) {
+      row[e.workDate] = {
+        ...e,
+        ...e.beforeVacation,
+        vacationRestoreKind: "EXACT_PREVIOUS",
+      };
+    }
+  }
+  const active = (events || []).filter(
+    (ev) => ev?.scheduleSyncStatus !== "PENDING_SCHEDULE_REVISION"
+  );
+  for (const ev of active) {
+    if (ev?.eventType !== "VACATION" || !ev.employeeId) continue;
+    const row = (map[ev.employeeId] ??= {});
+    for (const date of dates) {
+      if (date < ev.startDate || date > ev.endDate) continue;
+      const e = row[date];
+      if (locked(e?.unitId, date) || ["ADM", "DEM"].includes(e?.status)) continue;
+      const effective = getUnavailabilityOnDate(active, ev.employeeId, date);
+      const mappedStatus = mapUnavailabilityEventToCellStatus(effective);
+      if (!mappedStatus) continue;
+      row[date] = {
+        ...e,
+        employeeId: ev.employeeId,
+        workDate: date,
+        unitId: e?.unitId || unitId || null,
+        status: mappedStatus,
+        origin: "AUTO_GENERATED",
+        lunchSlot: null,
+      };
+    }
+  }
+
+  // Reconstrução determinística de férias órfãs (sem `beforeVacation` e sem evento VACATION ativo)
+  if (reconstructContext) {
+    const employeesById = new Map(
+      (reconstructContext.employees || []).map((emp) => [emp.id, emp])
+    );
+    const rulesById = reconstructContext.rulesById || {};
+    const allocations = reconstructContext.allocations || [];
+    const ruleAssignments = reconstructContext.ruleAssignments || [];
+    const marketCalendarByDate = reconstructContext.marketCalendarByDate || {};
+    const dailyEntriesByMonth = reconstructContext.dailyEntriesByMonth || {};
+    const cycleStates = reconstructContext.cycleStates || [];
+    const workPositions = reconstructContext.workPositions || [];
+    const datesSet = dates.length > 0 ? new Set(dates) : null;
+    const engineCache = new Map();
+    const rankCache = new Map();
+
+    const getRank = (ym, ownerUnit, empId) => {
+      const rkKey = `${ownerUnit}|${ym}`;
+      if (!rankCache.has(rkKey)) {
+        rankCache.set(
+          rkKey,
+          computeEmployeeRotationRanks({
+            employees: reconstructContext.employees || [],
+            allocations,
+            workPositions,
+            ruleAssignments,
+            rulesById,
+            unitId: ownerUnit,
+            yearMonth: ym,
+          })
+        );
+      }
+      return rankCache.get(rkKey)[empId] ?? 0;
+    };
+
+    for (const [employeeId, row] of Object.entries(map)) {
+      for (const [date, cell] of Object.entries(row)) {
+        if (datesSet && !datesSet.has(date)) continue;
+        if (!cell || cell.status !== "V") continue;
+        if (cell.origin === "MANUAL_OVERRIDE") continue;
+        if (cell.beforeVacation) continue;
+        if (locked(cell.unitId, date)) continue;
+
+        const effective = getUnavailabilityOnDate(active, employeeId, date);
+        if (effective?.eventType === "VACATION") continue;
+        if (effective) {
+          const mappedStatus = mapUnavailabilityEventToCellStatus(effective);
+          if (mappedStatus) {
+            row[date] = {
+              ...cell,
+              status: mappedStatus,
+              origin: "AUTO_GENERATED",
+              lunchSlot: null,
+              projectedFromOrphanVacation: true,
+              vacationRestoreKind: "ACTIVE_UNAVAILABILITY",
+              reconstructionSource: "ACTIVE_UNAVAILABILITY",
+              reconstructionAmbiguity: null,
+            };
+            continue;
+          }
+        }
+
+        const employee = employeesById.get(employeeId);
+        if (!employee) {
+          row[date] = {
+            ...cell,
+            projectedFromOrphanVacation: true,
+            reconstructionAmbiguity: "EMPLOYEE_NOT_FOUND",
+          };
+          continue;
+        }
+        if (employee.hireDate && date < employee.hireDate) {
+          row[date] = {
+            ...cell,
+            status: "ADM",
+            origin: "AUTO_GENERATED",
+            lunchSlot: null,
+            projectedFromOrphanVacation: true,
+            vacationRestoreKind: "ENGINE_RECONSTRUCTED",
+            reconstructionSource: "CONTRACT_BOUNDARY",
+            reconstructionAmbiguity: null,
+          };
+          continue;
+        }
+        if (
+          (employee.terminationDate && date > employee.terminationDate) ||
+          (employee.noticePeriodEndDate && date > employee.noticePeriodEndDate)
+        ) {
+          row[date] = {
+            ...cell,
+            status: "DEM",
+            origin: "AUTO_GENERATED",
+            lunchSlot: null,
+            projectedFromOrphanVacation: true,
+            vacationRestoreKind: "ENGINE_RECONSTRUCTED",
+            reconstructionSource: "CONTRACT_BOUNDARY",
+            reconstructionAmbiguity: null,
+          };
+          continue;
+        }
+        const marketDay = marketCalendarByDate[date];
+        if (marketDay?.openingMode === "CLOSED") {
+          row[date] = {
+            ...cell,
+            status: "FECHADO",
+            origin: "AUTO_GENERATED",
+            lunchSlot: null,
+            projectedFromOrphanVacation: true,
+            vacationRestoreKind: "ENGINE_RECONSTRUCTED",
+            reconstructionSource: "MARKET_CALENDAR",
+            reconstructionAmbiguity: null,
+          };
+          continue;
+        }
+
+        const ownerUnitId = cell.unitId || employee.homeUnitId || unitId;
+        const ym = date.slice(0, 7);
+        const allocOnDate = getActiveAllocationOnDate(allocations, employeeId, date);
+        if (!allocOnDate) {
+          row[date] = {
+            ...cell,
+            projectedFromOrphanVacation: true,
+            reconstructionAmbiguity: "MISSING_ALLOCATION",
+          };
+          continue;
+        }
+
+        const cacheKey = `${employeeId}|${ownerUnitId}|${ym}`;
+        if (!engineCache.has(cacheKey)) {
+          const inScope = (en) =>
+            en.employeeId === employeeId &&
+            (en.unitId || employee.homeUnitId || unitId) === ownerUnitId;
+          const prevYm = getPreviousYearMonth(ym);
+          const prevEntries = (dailyEntriesByMonth[prevYm] || []).filter(inScope);
+          const prevCycleState =
+            cycleStates.find(
+              (cs) =>
+                cs.employeeId === employeeId &&
+                cs.yearMonth === prevYm &&
+                (!cs.unitId || cs.unitId === ownerUnitId)
+            ) || null;
+          const monthList = (dailyEntriesByMonth[ym] || []).filter(inScope);
+          const existingManualEntriesByDate = Object.fromEntries(
+            monthList
+              .filter((en) => en.origin === "MANUAL_OVERRIDE" && en.status !== "V")
+              .map((en) => [en.workDate, en])
+          );
+          const generated = generateEmployeeScheduleForMonth({
+            employee,
+            yearMonth: ym,
+            allocations,
+            ruleAssignments,
+            rulesById,
+            unavailabilityEvents: active,
+            marketCalendarByDate,
+            previousMonthEntries: prevEntries,
+            previousCycleState: prevCycleState,
+            employeeRotationRank: getRank(ym, ownerUnitId, employeeId),
+            existingManualEntriesByDate,
+            preserveManualOverrides: true,
+            requireExplicitAnchor: false,
+          });
+          const hasMissingAnchor = generated.warnings.some(
+            (w) => w.type === "MISSING_HISTORICAL_ANCHOR"
+          );
+          const hasNoValidRest = generated.warnings.some(
+            (w) => w.type === "NO_VALID_REST_DISTRIBUTION"
+          );
+          const ambiguity = hasMissingAnchor
+            ? "MISSING_HISTORICAL_ANCHOR"
+            : hasNoValidRest
+              ? "NO_VALID_REST_DISTRIBUTION"
+              : null;
+          engineCache.set(cacheKey, {
+            byDate: Object.fromEntries(generated.entries.map((en) => [en.workDate, en])),
+            ambiguity,
+            hasNearbyManual: Object.keys(existingManualEntriesByDate).length > 0,
+          });
+        }
+
+        const cached = engineCache.get(cacheKey);
+        const day = cached?.byDate[date];
+        if (!day) continue;
+        row[date] = {
+          ...cell,
+          status: day.status,
+          origin: "AUTO_GENERATED", // Nunca inventa MANUAL_OVERRIDE
+          lunchSlot: day.lunchSlot ?? null,
+          projectedFromOrphanVacation: true,
+          vacationRestoreKind: "ENGINE_RECONSTRUCTED",
+          reconstructionSource: "ENGINE_DETERMINISTIC",
+          reconstructionAmbiguity: cached.ambiguity,
+          reconstructionHasNearbyManual: cached.hasNearbyManual,
+        };
+      }
+    }
+  }
+  return map;
 }
 
 /**
@@ -811,13 +1078,23 @@ export function buildSchedulePrintDocument({
     const emp = employeesById[e.employeeId];
     return Boolean(emp?.isSharedRateio && (emp.authorizedUnitIds || []).includes(unitId));
   });
-  const entriesByEmpDate = {};
-  for (const entry of rawMonthEntries) {
-    if (!entriesByEmpDate[entry.employeeId]) {
-      entriesByEmpDate[entry.employeeId] = {};
-    }
-    entriesByEmpDate[entry.employeeId][entry.workDate] = entry;
-  }
+  const entriesByEmpDate = projectVacationCells({
+    entries: rawMonthEntries,
+    dates: monthDates,
+    events: db?.unavailabilityEvents,
+    schedules: db?.monthlySchedules,
+    unitId,
+    reconstructContext: {
+      employees: db?.employees || [],
+      allocations: db?.allocations || [],
+      ruleAssignments: db?.ruleAssignments || [],
+      rulesById,
+      marketCalendarByDate,
+      dailyEntriesByMonth: db?.dailyEntriesByMonth || {},
+      cycleStates: db?.cycleStates || [],
+      workPositions: db?.workPositions || [],
+    },
+  });
 
   // Geometria horizontal exata (soma rigorosamente igual a 281.0mm em 28, 29, 30 ou 31 dias)
   const collabColWidthMm = includeJourneyDetails ? 50.0 : 58.0;
@@ -895,7 +1172,7 @@ export function buildSchedulePrintDocument({
 
       const shift = shiftsById[alloc.workShiftId || pos.defaultShiftId] || null;
       const rule = rulesById[alloc.scheduleRuleId || pos.defaultRuleId] || null;
-      const empEntries = rawMonthEntries.filter((e) => e.employeeId === emp.id);
+      const empEntries = Object.values(entriesByEmpDate[emp.id] || {});
       const workload = calculateEmployeeMonthlyWorkload({
         employeeEntries: empEntries,
         allocations: db?.allocations || [],

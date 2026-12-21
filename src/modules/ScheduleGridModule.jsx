@@ -1,3 +1,4 @@
+import { projectVacationCells } from "../domain/scheduleOperations.js";
 // =============================================================================
 // MÓDULO DE ESCALAS MENSAIS (v8.0) — REENGENHARIA COMPLETA DE UX, EDIÇÃO E MOTOR
 // Inclui: Colunas Fixas (Sticky), Rolagem Horizontal Fluida, Modo Compacto/Detalhado,
@@ -273,7 +274,15 @@ export default function ScheduleGridModule({
   const [filterStatus, setFilterStatus] = useState("");
   const [searchEmp, setSearchEmp] = useState("");
   const [showVacantPositions, setShowVacantPositions] = useState(true);
-  const [showPrevMonthTail, setShowPrevMonthTail] = useState(true);
+  const [showPrevMonthTail, setShowPrevMonthTail] = useState(() => {
+    try { return localStorage.getItem("schedule.showPrevMonthTail") !== "false"; }
+    catch { return true; }
+  });
+  const changePrevMonthTail = (visible) => {
+    setShowPrevMonthTail(visible);
+    try { localStorage.setItem("schedule.showPrevMonthTail", String(visible)); }
+    catch { /* A preferência continua válida nesta tela. */ }
+  };
   const [viewDensity, setViewDensity] = useState("compact"); // 'compact' | 'detailed'
   const [advancedFiltersOpen, setAdvancedFiltersOpen] = useState(false);
   const [legendOpen, setLegendOpen] = useState(false);
@@ -304,7 +313,9 @@ export default function ScheduleGridModule({
   const [swapSuggestBusy, setSwapSuggestBusy] = useState(false);
   const [swapSuggestErr, setSwapSuggestErr] = useState("");
   const [manualBuildModalOpen, setManualBuildModalOpen] = useState(false);
-  const [manualCopySourceMonth, setManualCopySourceMonth] = useState("2026-10");
+  const [manualCopySourceMonth, setManualCopySourceMonth] = useState(() =>
+    getPreviousYearMonth(selectedYearMonth)
+  );
   const [clearMonthModalOpen, setClearMonthModalOpen] = useState(false);
   // Seletor de abrangência para todas as 7 operações de planejamento (Fase P3)
   const [planningScopeMode, setPlanningScopeMode] = useState("UNIT"); // 'UNIT' | 'SECTOR'
@@ -423,14 +434,58 @@ export default function ScheduleGridModule({
     [db.dailyEntriesByMonth, nextYearMonth, selectedUnitId, sharedRateioEmpIdsForUnit]
   );
 
-  const entriesByEmpDate = useMemo(() => {
-    const map = {};
-    [...prevMonthEntries, ...monthEntries].forEach((e) => {
-      if (!map[e.employeeId]) map[e.employeeId] = {};
-      map[e.employeeId][e.workDate] = e;
-    });
-    return map;
-  }, [prevMonthEntries, monthEntries]);
+  const entriesByEmpDate = useMemo(
+    () =>
+      projectVacationCells({
+        entries: [...prevMonthEntries, ...monthEntries],
+        dates: [...prevTailDates, ...monthDates],
+        events: db.unavailabilityEvents,
+        schedules: db.monthlySchedules,
+        unitId: selectedUnitId,
+        reconstructContext: {
+          employees: db.employees || [],
+          allocations: db.allocations || [],
+          ruleAssignments: db.ruleAssignments || [],
+          rulesById,
+          marketCalendarByDate,
+          dailyEntriesByMonth: db.dailyEntriesByMonth || {},
+          cycleStates: db.cycleStates || [],
+          workPositions: db.workPositions || [],
+        },
+      }),
+    [
+      prevMonthEntries,
+      monthEntries,
+      prevTailDates,
+      monthDates,
+      db.unavailabilityEvents,
+      db.monthlySchedules,
+      selectedUnitId,
+      db.employees,
+      db.allocations,
+      db.ruleAssignments,
+      rulesById,
+      marketCalendarByDate,
+      db.dailyEntriesByMonth,
+      db.cycleStates,
+      db.workPositions,
+    ]
+  );
+
+  const orphanReconstructionSummary = useMemo(() => {
+    let reconstructedCount = 0;
+    let ambiguousCount = 0;
+    for (const empDates of Object.values(entriesByEmpDate)) {
+      for (const dt of monthDates) {
+        const cell = empDates[dt];
+        if (cell?.projectedFromOrphanVacation && cell?.vacationRestoreKind === "ENGINE_RECONSTRUCTED") {
+          reconstructedCount += 1;
+          if (cell.reconstructionAmbiguity) ambiguousCount += 1;
+        }
+      }
+    }
+    return { reconstructedCount, ambiguousCount };
+  }, [entriesByEmpDate, monthDates]);
 
   const currentMonthlySchedule = useMemo(
     () =>
@@ -485,6 +540,16 @@ export default function ScheduleGridModule({
     [db.cycleStates, selectedYearMonth]
   );
 
+  const projectedValidationEntries = useMemo(() => {
+    const out = [];
+    for (const empDates of Object.values(entriesByEmpDate)) {
+      for (const dt of monthDates) {
+        if (empDates[dt]) out.push(empDates[dt]);
+      }
+    }
+    return out;
+  }, [entriesByEmpDate, monthDates]);
+
   const validationChecklist = useMemo(
     () =>
       validateMonthlyScheduleChecklist({
@@ -499,7 +564,7 @@ export default function ScheduleGridModule({
         unitSectors: db.unitSectors,
         unavailabilityEvents: db.unavailabilityEvents,
         marketCalendarByDate,
-        monthEntries,
+        monthEntries: projectedValidationEntries,
         previousMonthEntries: prevMonthEntries,
         existingCycleStates: (db.cycleStates || []).filter((cs) => cs.yearMonth === selectedYearMonth),
       }),
@@ -515,7 +580,7 @@ export default function ScheduleGridModule({
       db.unitSectors,
       db.unavailabilityEvents,
       marketCalendarByDate,
-      monthEntries,
+      projectedValidationEntries,
       prevMonthEntries,
       db.cycleStates,
     ]
@@ -642,6 +707,7 @@ export default function ScheduleGridModule({
     setPlanningScopeMode(filterSectorId ? "SECTOR" : "UNIT");
     setPlanningTargetSectorId(defaultSector);
     if (opKey === "MANUAL_BUILD") {
+      setManualCopySourceMonth(getPreviousYearMonth(selectedYearMonth));
       setManualBuildModalOpen(true);
     } else if (opKey === "CLEAR") {
       setClearMonthModalOpen(true);
@@ -1558,7 +1624,6 @@ export default function ScheduleGridModule({
   const activeAdvancedFilterCount = [
     filterShiftPeriod,
     filterStatus,
-    !showPrevMonthTail ? "no_tail" : "",
     !showVacantPositions ? "no_vacant" : "",
   ].filter(Boolean).length;
 
@@ -1567,7 +1632,6 @@ export default function ScheduleGridModule({
     setSearchEmp("");
     setFilterShiftPeriod("");
     setFilterStatus("");
-    setShowPrevMonthTail(true);
     setShowVacantPositions(true);
   };
 
@@ -2387,6 +2451,14 @@ export default function ScheduleGridModule({
               )}
               items={[
                 {
+                  id: "previous_month",
+                  icon: "eye",
+                  label: showPrevMonthTail
+                    ? "Ocultar dias da competência anterior"
+                    : "Mostrar dias da competência anterior",
+                  onClick: () => changePrevMonthTail(!showPrevMonthTail),
+                },
+                {
                   id: "density",
                   icon: "layers",
                   label:
@@ -2554,9 +2626,9 @@ export default function ScheduleGridModule({
               <input
                 type="checkbox"
                 checked={showPrevMonthTail}
-                onChange={(e) => setShowPrevMonthTail(e.target.checked)}
+                onChange={(e) => changePrevMonthTail(e.target.checked)}
               />
-              Exibir transição ({prevYearMonth})
+              Mostrar últimos 6 dias do mês anterior
             </label>
 
             <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
@@ -2682,6 +2754,44 @@ export default function ScheduleGridModule({
           </Button>
         </div>
       )}
+
+      {orphanReconstructionSummary.reconstructedCount > 0 && (
+        <div
+          className={`erp-alert ${
+            orphanReconstructionSummary.ambiguousCount > 0
+              ? "erp-alert--warning"
+              : "erp-alert--info"
+          } no-print`}
+          style={{ alignItems: "center", flexWrap: "wrap", gap: 8 }}
+        >
+          <div>
+            <div style={{ fontWeight: 700 }}>
+              {orphanReconstructionSummary.reconstructedCount} dia(s) de férias antigas reconstruído(s) deterministicamente na exibição
+            </div>
+            <div style={{ fontSize: 12 }}>
+              Férias removidas ou encurtadas sem registro anterior salvo foram reconstruídas pelo motor (sem alterar o banco e sem criar ajustes manuais).
+              {orphanReconstructionSummary.ambiguousCount > 0
+                ? ` ${orphanReconstructionSummary.ambiguousCount} dia(s) possuem ambiguidade (ex.: ausência de âncora histórica) e estão sinalizados em âmbar para conferência.`
+                : " Todas as células reconstruídas possuem continuidade determinística completa."}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {currentMonthlySchedule.status === "IMPACTED_BY_PAST_CHANGE" &&
+        currentMonthlySchedule.impactWarning && (
+          <div
+            className="erp-alert erp-alert--warning no-print"
+            style={{ alignItems: "center", flexWrap: "wrap", gap: 8 }}
+          >
+            <div>
+              <div style={{ fontWeight: 700 }}>
+                Competência sinalizada por alteração em mês anterior
+              </div>
+              <div style={{ fontSize: 12 }}>{currentMonthlySchedule.impactWarning}</div>
+            </div>
+          </div>
+        )}
 
       {impactReport && (
         <div
@@ -3214,6 +3324,27 @@ export default function ScheduleGridModule({
                               const isManual =
                                 Boolean(brushPreview && !brushPreview.restoreAuto) ||
                                 entry?.origin === "MANUAL_OVERRIDE";
+                              const isEngineReconstructed =
+                                entry?.vacationRestoreKind === "ENGINE_RECONSTRUCTED";
+                              const isAmbiguousReconstruction = Boolean(
+                                entry?.projectedFromOrphanVacation && entry?.reconstructionAmbiguity
+                              );
+                              const restoreNote =
+                                entry?.vacationRestoreKind === "EXACT_PREVIOUS"
+                                  ? " | Restaurado do lançamento anterior"
+                                  : isEngineReconstructed
+                                    ? ` | Reconstruído pelo motor${
+                                        isAmbiguousReconstruction
+                                          ? ` (conferir: ${
+                                              entry.reconstructionAmbiguity === "MISSING_HISTORICAL_ANCHOR"
+                                                ? "sem âncora histórica"
+                                                : entry.reconstructionAmbiguity
+                                            })`
+                                          : entry.reconstructionHasNearbyManual
+                                            ? " (há ajustes manuais vizinhos)"
+                                            : ""
+                                      }`
+                                    : "";
                               const cellConflicts = conflictsByEmpDate[emp.id]?.[d] || [];
                               const hasBlockingErr = cellConflicts.some(
                                 (c) => c.severity === "ERROR" || c.blocking
@@ -3317,9 +3448,13 @@ export default function ScheduleGridModule({
                                         ? `inset 0 0 0 2px ${
                                             hasBlockingErr ? "#DC2626" : "#D97706"
                                           }`
-                                        : isManual
-                                          ? "inset 0 -2px 0 0 #2B5690"
-                                          : "none",
+                                        : isAmbiguousReconstruction
+                                          ? "inset 0 0 0 1px #D97706"
+                                          : isEngineReconstructed
+                                            ? "inset 0 -2px 0 0 #0EA5E9"
+                                            : isManual
+                                              ? "inset 0 -2px 0 0 #2B5690"
+                                              : "none",
                                     userSelect: "none",
                                   }}
                                   title={`${emp.fullName} — ${d.slice(8, 10)}/${d.slice(5, 7)} (${
@@ -3328,7 +3463,7 @@ export default function ScheduleGridModule({
                                     entry?.lunchSlot
                                       ? ` | Almoço ${FAIXAS_ALMOCO_DOMINGO[entry.lunchSlot]?.horario}`
                                       : ""
-                                  }${isManual ? " | Ajuste manual" : ""}${conflictText}`}
+                                  }${isManual ? " | Ajuste manual" : ""}${restoreNote}${conflictText}`}
                                 >
                                   {cellConflicts.length > 0 && (
                                     <span

@@ -1,3 +1,4 @@
+import { currentYearMonth } from "./domain/scheduleEngine.js";
 // =============================================================================
 // WORKFORCE ERP UNIÃO SUPERMERCADOS — APLICAÇÃO PRINCIPAL (v9.0)
 // Arquitetura desacoplada:
@@ -101,7 +102,7 @@ export default function App() {
   // Navegação e contexto global único de unidade
   const [activeNavId, setActiveNavId] = useState("schedules");
   const [selectedUnitId, setSelectedUnitId] = useState("");
-  const [selectedYearMonth, setSelectedYearMonth] = useState("2026-11");
+  const [selectedYearMonth, setSelectedYearMonth] = useState(currentYearMonth);
   const [previewRole, setPreviewRole] = useState(null); // estritamente visual (exclusivo MASTER)
   const [syncStatus, setSyncStatus] = useState("idle");
   const [pendingMutationsCount, setPendingMutationsCount] = useState(0);
@@ -532,6 +533,7 @@ export default function App() {
 
   // Handlers de autenticação
   const handleSignIn = async (credentials) => {
+    setSelectedYearMonth(currentYearMonth());
     setAuthBusy(true);
     setLoginNotice(null);
     try {
@@ -995,7 +997,8 @@ export default function App() {
 
           {(activeModuleKey === "rules_shifts" || activeModuleKey === "calendar") && (
             <RulesShiftsAndCalendarModule
-              key={`rul_${effectiveNavItem?.id || activeModuleKey}`}
+              selectedYearMonth={selectedYearMonth}
+              key={`rul_${effectiveNavItem?.id || activeModuleKey}_${effectiveUnitId}`}
               db={db}
               selectedUnitId={effectiveUnitId}
               availableUnits={availableUnits}
