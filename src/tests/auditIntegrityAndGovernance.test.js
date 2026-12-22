@@ -1581,3 +1581,36 @@ test("Férias em escala VALIDATED rebaixa para DRAFT, respeita isolamento e bloq
   assert.equal(rAssist.ok, false);
   assert.equal(rAssist.error, "FORBIDDEN");
 });
+
+test("POSTO-DESL-01: RH persiste desligamento, libera vaga e arquiva sequência sem alterar escala histórica ou outra loja",async()=>{
+  const {reconcileTerminationAllocations, inheritedCellsForMonth}=await import("../domain/positionContinuity.js");
+  const {db,users,rulesById}=await buildThreeStoreWorld();
+  try {
+    const state=await loadState(db,users.hr);
+    const next=structuredClone(state.memDb);
+    const before=structuredClone(next.dailyEntriesByMonth["2026-11"].filter(e=>e.employeeId==="EMP_L2_1"));
+    const otherBefore=await snapshotRevisions(db);
+    const employee=next.employees.find(e=>e.id==="EMP_L2_1");
+    employee.terminationDate="2026-11-19";employee.terminationSource="ADMIN";
+    reconcileTerminationAllocations(next,employee,{today:"2026-11-22",canEditSchedule:true});
+    const saved=await saveDiff(db,users.hr,state.partitionsMap,next,state.revisionsByKey);
+    assert.equal(saved.ok,true,JSON.stringify(saved));
+    const fresh=await loadState(db,users.hr);
+    const old=fresh.memDb.allocations.find(a=>a.employeeId===employee.id);
+    assert.equal(old.endDate,"2026-11-19");
+    assert.equal(fresh.memDb.workPositions.find(p=>p.id===old.workPositionId).status,"OPEN_AUTHORIZED");
+    assert.deepEqual(fresh.memDb.dailyEntriesByMonth["2026-11"].filter(e=>e.employeeId===employee.id&&e.workDate<="2026-11-19"),before.filter(e=>e.workDate<="2026-11-19"));
+    const next2=structuredClone(fresh.memDb);
+    const successor={id:"EMP_NEW_TEST",fullName:"Novo Teste",registrationCode:"FT999",homeUnitId:"LOJA_02",hireDate:"2026-11-20"};
+    next2.employees.push(successor);next2.allocations.push({...old,id:"ALLOC_NEW_TEST",employeeId:successor.id,startDate:successor.hireDate,endDate:null,positionRotationPlan:undefined,terminationClosure:undefined});
+    next2.workPositions.find(p=>p.id===old.workPositionId).status="FILLED";
+    const plan=inheritedCellsForMonth({draft:next2,employee:successor,yearMonth:"2026-11",rulesById});
+    next2.dailyEntriesByMonth["2026-11"].push(...plan.values());
+    const saved2=await saveDiff(db,users.hr,fresh.partitionsMap,next2,fresh.revisionsByKey);
+    assert.equal(saved2.ok,true,JSON.stringify(saved2));
+    const confirmed=await loadState(db,users.hr);
+    assert.deepEqual(confirmed.memDb.dailyEntriesByMonth["2026-11"].filter(e=>e.employeeId===successor.id).map(e=>[e.workDate,e.status]),before.filter(e=>e.workDate>"2026-11-19").map(e=>[e.workDate,e.status]));
+    const otherAfter=await snapshotRevisions(db);
+    for(const [key,value] of Object.entries(otherBefore))if(key.startsWith("LOJA_01|")||key.startsWith("LOJA_03|"))assert.deepEqual(otherAfter[key],value);
+  } finally {await db.close();}
+});

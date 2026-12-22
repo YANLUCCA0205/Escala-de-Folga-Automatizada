@@ -1,3 +1,4 @@
+import { positionAllocations, positionOccupant } from "./positionContinuity.js";
 // =============================================================================
 // MOTOR DOCUMENTAL DE IMPRESSÃO E PAGINAÇÃO A4 PAISAGEM — WORKFORCE ERP UNIÃO
 //
@@ -871,12 +872,7 @@ export function listPrintableUnitSectors({ db, unitId, yearMonth }) {
         if (pos.sectorId !== sec.id || pos.status === "DEACTIVATED") {
           return false;
         }
-        const alloc = (db.allocations || []).find(
-          (a) =>
-            a.workPositionId === pos.id &&
-            a.startDate <= lastDay &&
-            (!a.endDate || a.endDate >= firstDay)
-        );
+        const alloc = positionAllocations(db,pos.id,firstDay,lastDay)[0];
         if (!alloc) return false;
         const emp = employeesById[alloc.employeeId];
         if (!emp || !String(emp.fullName || "").trim()) return false;
@@ -1145,12 +1141,7 @@ export function buildSchedulePrintDocument({
     const positionsInSector = [...directPositions, ...sharedRateioPositions];
 
     for (const pos of positionsInSector) {
-      const alloc = (db?.allocations || []).find(
-        (a) =>
-          a.workPositionId === pos.id &&
-          a.startDate <= lastDay &&
-          (!a.endDate || a.endDate >= firstDay)
-      );
+      const alloc = positionAllocations(db,pos.id,firstDay,lastDay)[0];
       if (!alloc) continue;
 
       const emp = employeesById[alloc.employeeId];
@@ -1187,11 +1178,13 @@ export function buildSchedulePrintDocument({
         lineCount <= 1 ? 6.6 : lineCount === 2 ? 8.8 : lineCount === 3 ? 11.0 : 13.2;
 
       const cells = days.map((day) => {
-        const entry = entriesByEmpDate[emp.id]?.[day.isoDate] || null;
-        const resolvedStatus = entry?.status
+        const holder = positionOccupant(db,pos.id,day.isoDate);
+        const cellEmp = holder ? employeesById[holder.employeeId] : null;
+        const entry = cellEmp ? entriesByEmpDate[cellEmp.id]?.[day.isoDate] || null : null;
+        const resolvedStatus = !cellEmp ? "DEM" : entry?.status
           ? entry.status
           : resolveFallbackDayStatus({
-              emp,
+              emp: cellEmp,
               isoDate: day.isoDate,
               marketDay: day.marketDay,
               unavailabilityEvents: db?.unavailabilityEvents,
@@ -1205,12 +1198,12 @@ export function buildSchedulePrintDocument({
         });
 
         const sourceMeta = resolveMatchingUnavailabilityForCell({
-          empId: emp.id,
+          empId: cellEmp?.id,
           isoDate: day.isoDate,
           resolvedStatus,
           entry,
           unavailabilityEvents: db?.unavailabilityEvents,
-          empEntriesByDate: entriesByEmpDate[emp.id] || null,
+          empEntriesByDate: entriesByEmpDate[cellEmp?.id] || null,
           monthDates,
           isPublished: isPublishedSchedule,
         });

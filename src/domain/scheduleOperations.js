@@ -13,6 +13,7 @@
 //     são preservados obrigatoriamente em todas as operações (inclusive COPY/EMPTY).
 // =============================================================================
 
+import { reconcileTerminationAllocations, restoreNoticeAllocations, inheritedCellsForMonth } from "./positionContinuity.js";
 import {
   balanceSectorSundayLunchSlots,
   computeDynamicEmploymentStatus,
@@ -173,6 +174,7 @@ function resolveUnitEmployeesForMonth({
   );
 
   return (draft.employees || []).filter((emp) => {
+    if ((emp.terminationDate && emp.terminationDate < monthStartISO) || (emp.noticePeriodEndDate && emp.noticePeriodEndDate < monthStartISO)) return false;
     if (emp.homeUnitId === selectedUnitId) return true;
     if (
       emp.isSharedRateio &&
@@ -400,6 +402,7 @@ export function computeUnitMonthGeneration({
         (cs) => cs.employeeId === emp.id && cs.yearMonth === prevYearMonth
       );
 
+    const inherited = inheritedCellsForMonth({draft, employee:emp, yearMonth:selectedYearMonth, rulesById});
     const res = generateEmployeeScheduleForMonth({
       employee: emp,
       yearMonth: selectedYearMonth,
@@ -413,6 +416,13 @@ export function computeUnitMonthGeneration({
       employeeRotationRank: draftRanks[emp.id] ?? empIdx,
       existingManualEntriesByDate: empCurManualMap,
       preserveManualOverrides: effectivePreserveForEmp,
+    });
+
+    // A sequência prevista para o posto é herdada sem copiar ausências pessoais.
+    res.entries = res.entries.map(e => inherited.has(e.workDate) && !PROTECTED_ABSENCE_STATUSES.has(e.status) && !(shouldPreserve && empCurManualMap[e.workDate]) ? inherited.get(e.workDate) : e);
+    if (inherited.size) res.endCycleState = computeCycleStateFromEntries({
+      employee:emp, entriesUpToDate:[...empPrev,...(inherited.virtualEntries || []).filter(e=>e.workDate<res.entries.find(x=>inherited.has(x.workDate))?.workDate).map(e=>({...e,employeeId:emp.id})),...res.entries.filter(e=>e.status!=="ADM")], lastFlexRotationIndex:inherited.endCycleState?.flexRotationIndex ?? res.endCycleState.flexRotationIndex,
+      unavailabilityEvents:draft.unavailabilityEvents,allocations:draft.allocations,ruleAssignments:draft.ruleAssignments,rulesById,previousCycleState:prevCycle
     });
 
     // Filtra estritamente as entradas que pertencem à unidade e (se definido) ao setor alvo
@@ -1324,13 +1334,19 @@ export function applyUnavailabilitySaveToDraft({
       targetEmp.noticePeriodEndDate = null;
       targetEmp.terminationDate = null;
       targetEmp.terminationSource = null;
+      restoreNoticeAllocations(draft,targetEmp,nowIso.slice(0,10),canEditSchedule);
     }
 
     if (unavType === "NOTICE_PERIOD" && canManageContract) {
+      if (targetEmp.terminationSource === "NOTICE_PERIOD" && targetEmp.terminationDate !== unavEnd) {
+        targetEmp.terminationDate = null; targetEmp.noticePeriodEndDate = null;
+        restoreNoticeAllocations(draft,targetEmp,nowIso.slice(0,10),canEditSchedule);
+      }
       targetEmp.noticePeriodEndDate = unavEnd;
       if (!targetEmp.terminationDate || targetEmp.terminationSource === "NOTICE_PERIOD") {
         targetEmp.terminationDate = unavEnd;
         targetEmp.terminationSource = "NOTICE_PERIOD";
+        reconcileTerminationAllocations(draft,targetEmp,{today:nowIso.slice(0,10),source:"NOTICE_PERIOD",canEditSchedule:canEditSchedule && syncStatus === "APPLIED"});
       }
     }
 
@@ -1367,6 +1383,7 @@ export function applyUnavailabilityRemoveFromDraft({
       if (targetEmp.terminationSource === "NOTICE_PERIOD") {
         targetEmp.terminationDate = null;
         targetEmp.terminationSource = null;
+        restoreNoticeAllocations(draft,targetEmp,new Date().toISOString().slice(0,10),canEditSchedule);
       }
     }
     targetEmp.employmentStatus = computeDynamicEmploymentStatus({

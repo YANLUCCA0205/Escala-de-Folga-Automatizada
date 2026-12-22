@@ -19,6 +19,7 @@ import {
   PopoverMenu,
   Spinner,
 } from "../../ui/index.jsx";
+import { reconcileTerminationAllocations, positionCanAccept } from "../../domain/positionContinuity.js";
 import { ErpRepository } from "../../services/erpRepository.js";
 import {
   BR_STATES,
@@ -152,6 +153,7 @@ export default function EmployeeDetailPage({
   availableUnits = [],
   canManageEmployees = false,
   canManageContract = false,
+  canEditSchedule = false,
   canTransferEmployees = false,
   canAssignRules = false,
   canCreatePositions = false,
@@ -448,19 +450,14 @@ export default function EmployeeDetailPage({
   const effectiveMovUnitId = movPurpose === "PROMOTION" || movPurpose === "POSITION" ? mainUnitId : movTargetUnitId;
 
   const vacantPositionsFiltered = useMemo(() => {
-    const occupiedIds = new Set(
-      (db.allocations || [])
-        .filter((a) => !a.endDate || a.endDate >= movStartDate)
-        .map((a) => a.workPositionId)
-    );
     return (db.workPositions || []).filter((p) => {
-      if (occupiedIds.has(p.id) || p.status === "DEACTIVATED") return false;
+      if (!positionCanAccept(db, p.id, movStartDate) || ["DEACTIVATED", "FROZEN"].includes(p.status)) return false;
       if (effectiveMovUnitId && p.unitId !== effectiveMovUnitId) return false;
       if (movSectorFilterId && p.sectorId !== movSectorFilterId) return false;
       if (movRoleFilterId && p.roleId !== movRoleFilterId) return false;
       return true;
     });
-  }, [db.allocations, db.workPositions, effectiveMovUnitId, movSectorFilterId, movRoleFilterId, movStartDate]);
+  }, [db, effectiveMovUnitId, movSectorFilterId, movRoleFilterId, movStartDate]);
 
   const effectiveMovShiftId = movChangeJourney
     ? movShiftId
@@ -682,9 +679,9 @@ export default function EmployeeDetailPage({
 
   // Desligamento
   const [terminateOpen, setTerminateOpen] = useState(false);
-  const [termDate, setTermDate] = useState(() => new Date().toISOString().slice(0, 10));
-  const [noticeEndDate, setNoticeEndDate] = useState("");
-  const [termReason, setTermReason] = useState("");
+  const [termDate, setTermDate] = useState(() => employee.terminationDate || new Date().toISOString().slice(0, 10));
+  const [noticeEndDate, setNoticeEndDate] = useState(employee.noticePeriodEndDate || "");
+  const [termReason, setTermReason] = useState(employee.terminationReason || "");
 
   const handleConfirmTermination = async () => {
     if (!termDate) return;
@@ -701,6 +698,7 @@ export default function EmployeeDetailPage({
       return;
     }
     const todayISO = new Date().toISOString().slice(0, 10);
+    try {
     await onMutateDb({
       permission: "MANAGE_EMPLOYEES_CONTRACT",
       module: "COLABORADORES",
@@ -715,6 +713,7 @@ export default function EmployeeDetailPage({
           const updated = {
             ...draft.employees[idx],
             terminationDate: termDate,
+            terminationSource: "ADMIN",
             noticePeriodEndDate: noticeEndDate || null,
             terminationReason: termReason.trim() || "Desligamento registrado",
           };
@@ -725,20 +724,14 @@ export default function EmployeeDetailPage({
           });
           draft.employees[idx] = updated;
         }
-        (draft.allocations || []).forEach((a) => {
-          if (a.employeeId === employee.id && (!a.endDate || a.endDate > termDate)) {
-            a.endDate = termDate;
-            if (termDate <= todayISO) {
-              const pos = (draft.workPositions || []).find((p) => p.id === a.workPositionId);
-              if (pos && pos.status === "FILLED") {
-                pos.status = "OPEN_AUTHORIZED";
-              }
-            }
-          }
-        });
+        const target = draft.employees.find(x => x.id === employee.id);
+        reconcileTerminationAllocations(draft, target, { today: todayISO, canEditSchedule });
       },
     });
     setTerminateOpen(false);
+    } catch (err) {
+      onNotify?.(err?.message || "Não foi possível registrar o desligamento.", "err");
+    }
   };
 
   // ---------------------------------------------------------------------------
@@ -990,12 +983,12 @@ export default function EmployeeDetailPage({
           },
         ]
       : []),
-    ...(canManageContract && !employee.terminationDate
+    ...(canManageContract && (!employee.terminationDate || (db.allocations || []).some(a => a.employeeId === employee.id && (!a.endDate || a.endDate > employee.terminationDate)) || Object.values(db.dailyEntriesByMonth || {}).some(entries => entries.some(e => e.employeeId===employee.id && e.workDate>employee.terminationDate && e.status!=="DEM")))
       ? [
           {
             id: "terminate",
             icon: "alert",
-            label: "Registrar desligamento...",
+            label: employee.terminationDate ? "Regularizar desligamento..." : "Registrar desligamento...",
             onClick: () => setTerminateOpen(true),
           },
         ]

@@ -17,6 +17,7 @@ import {
   ConfirmDialog,
   Icon,
 } from "../../ui/index.jsx";
+import { positionCanAccept, inheritedCellsForMonth } from "../../domain/positionContinuity.js";
 import { ErpRepository } from "../../services/erpRepository.js";
 import {
   BR_STATES,
@@ -145,6 +146,7 @@ export default function EmployeeCreatePage({
   canEditPii = true,
   canCreatePositions = true,
   canManageContract = true,
+  canEditSchedule = false,
   supabaseClient = null,
   onMutateDb,
   onCancel,
@@ -256,13 +258,8 @@ export default function EmployeeCreatePage({
 
   const vacantPositions = useMemo(() => {
     const effDate = form.effectiveStartDate || form.hireDate || todayIso;
-    const occupiedIds = new Set(
-      (db.allocations || [])
-        .filter((a) => !a.endDate || a.endDate >= effDate)
-        .map((a) => a.workPositionId)
-    );
     return (db.workPositions || []).filter((p) => {
-      if (occupiedIds.has(p.id) || p.status === "DEACTIVATED") return false;
+      if (!positionCanAccept(db,p.id,effDate) || ["DEACTIVATED","FROZEN"].includes(p.status)) return false;
       const unitMatches =
         !form.unitId ||
         p.unitId === form.unitId ||
@@ -275,7 +272,7 @@ export default function EmployeeCreatePage({
       if (form.roleId && p.roleId !== form.roleId) return false;
       return true;
     });
-  }, [db.allocations, db.workPositions, form.unitId, form.sectorId, form.roleId, form.effectiveStartDate, form.hireDate, todayIso]);
+  }, [db, form.unitId, form.sectorId, form.roleId, form.effectiveStartDate, form.hireDate, todayIso]);
 
   const selectedPos = useMemo(
     () => (db.workPositions || []).find((p) => p.id === form.workPositionId) || null,
@@ -729,6 +726,12 @@ export default function EmployeeCreatePage({
             transferReason: "Admissão / Alocação Inicial",
           };
 
+          if (!positionCanAccept(draft,targetPos.id,effStart) || ["FROZEN","DEACTIVATED"].includes(targetPos.status)) {
+            throw new Error("O posto já está ocupado, reservado ou congelado na vigência informada.");
+          }
+          if ((draft.allocations || []).some(a=>a.workPositionId===targetPos.id && (!a.endDate || a.endDate>=effStart))) {
+            throw new Error("Existe alocação histórica ainda aberta. Na ficha do antigo titular, utilize Regularizar desligamento antes da admissão.");
+          }
           draft.employees.push(newEmp);
           draft.allocations.push(newAlloc);
           if (!draft.ruleAssignments) draft.ruleAssignments = [];
@@ -742,6 +745,17 @@ export default function EmployeeCreatePage({
             reason: "Admissão / Alocação Inicial",
           });
           targetPos.status = "FILLED";
+          if (canEditSchedule) {
+            for (const header of draft.monthlySchedules || []) {
+              if (header.unitId !== targetPos.unitId || header.yearMonth < effStart.slice(0,7)) continue;
+              if (header.status === "PUBLISHED") throw new Error("Reabra a escala publicada para alocar o substituto.");
+              const inherited = inheritedCellsForMonth({draft,employee:newEmp,yearMonth:header.yearMonth,rulesById});
+              if (!inherited.size) continue;
+              const entries = draft.dailyEntriesByMonth[header.yearMonth] || [];
+              draft.dailyEntriesByMonth[header.yearMonth] = [...entries.filter(e=>!(e.employeeId===newEmp.id && inherited.has(e.workDate))), ...inherited.values()];
+              header.status = "DRAFT"; delete header.validatedEntriesHash;
+            }
+          }
         },
       });
 

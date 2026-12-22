@@ -625,6 +625,7 @@ export default function EmployeesAndAvailabilityModule({
         availableUnits={authorizedUnitsList}
         canEditPii={canEditPii}
         canCreatePositions={canCreatePositions}
+        canEditSchedule={canEditSchedule}
         supabaseClient={supabaseClient}
         onMutateDb={onMutateDb}
         onCancel={() => setViewMode("list")}
@@ -645,6 +646,7 @@ export default function EmployeesAndAvailabilityModule({
         availableUnits={authorizedUnitsList}
         canManageEmployees={canManageBasic}
         canManageContract={canManageContract}
+        canEditSchedule={canEditSchedule}
         canTransferEmployees={canTransferEmployees}
         canAssignRules={canAssignRules}
         canCreatePositions={canCreatePositions}

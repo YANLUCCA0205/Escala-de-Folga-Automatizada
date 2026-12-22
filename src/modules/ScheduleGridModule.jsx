@@ -1,3 +1,4 @@
+import { positionAllocations, positionOccupant } from "../domain/positionContinuity.js";
 import { projectVacationCells } from "../domain/scheduleOperations.js";
 // =============================================================================
 // MÓDULO DE ESCALAS MENSAIS (v8.0) — REENGENHARIA COMPLETA DE UX, EDIÇÃO E MOTOR
@@ -1554,12 +1555,7 @@ export default function ScheduleGridModule({
 
         const positionsInSector = [...directUnitPositions, ...sharedRateioPositions]
           .map((pos) => {
-            const alloc = db.allocations.find(
-              (a) =>
-                a.workPositionId === pos.id &&
-                a.startDate <= `${selectedYearMonth}-31` &&
-                (!a.endDate || a.endDate >= `${selectedYearMonth}-01`)
-            );
+            const alloc = positionAllocations(db,pos.id,monthDates[0],monthDates.at(-1))[0];
             const emp = alloc ? db.employees.find((e) => e.id === alloc.employeeId) : null;
             const shift = shiftsById[alloc?.workShiftId || pos.defaultShiftId];
             const rule = rulesById[alloc?.scheduleRuleId || pos.defaultRuleId];
@@ -1602,9 +1598,7 @@ export default function ScheduleGridModule({
       .filter((group) => group.rows.length > 0);
   }, [
     sortedSectors,
-    db.workPositions,
-    db.allocations,
-    db.employees,
+    db, monthDates,
     filterSectorId,
     selectedUnitId,
     selectedYearMonth,
@@ -1646,11 +1640,12 @@ export default function ScheduleGridModule({
     ];
     const csvLines = [headerCols.join(";")];
     for (const { sector, rows } of sectorsToRender) {
-      for (const { emp, shift, rule } of rows) {
+      for (const { emp, pos, shift, rule } of rows) {
         if (!emp) continue;
         const dayVals = monthDates.map((d) => {
-          const en = entriesByEmpDate[emp.id]?.[d];
-          const st = en?.status || "T";
+          const holder = positionOccupant(db,pos.id,d);
+          const en = holder ? entriesByEmpDate[holder.employeeId]?.[d] : null;
+          const st = holder ? (en?.status || "EMPTY") : "DEM";
           return en?.lunchSlot && (st === "T" || st === "MEIO_EXP")
             ? `${st}(N0${en.lunchSlot})`
             : st;
@@ -3306,8 +3301,11 @@ export default function ScheduleGridModule({
                                 return <td key={d} style={{ ...ui.tdGrid, background: "#F1F5F9" }} />;
                               }
 
-                              const entry = entriesByEmpDate[emp.id]?.[d];
-                              const brushPreview = brushPreviewMap[`${emp.id}|${d}`] || null;
+                              const holder = positionOccupant(db,pos.id,d);
+                              if (!holder) return <td key={d} title="Posto sem ocupante na data" style={{ ...ui.tdGrid, background: "#F1F5F9", color:"#94a3b8", textAlign:"center" }}>—</td>;
+                              const cellEmp = db.employees.find(e=>e.id===holder.employeeId) || emp;
+                              const entry = entriesByEmpDate[cellEmp.id]?.[d];
+                              const brushPreview = brushPreviewMap[`${cellEmp.id}|${d}`] || null;
                               const st =
                                 brushPreview?.status ||
                                 entry?.status ||
@@ -3345,7 +3343,7 @@ export default function ScheduleGridModule({
                                             : ""
                                       }`
                                     : "";
-                              const cellConflicts = conflictsByEmpDate[emp.id]?.[d] || [];
+                              const cellConflicts = conflictsByEmpDate[cellEmp.id]?.[d] || [];
                               const hasBlockingErr = cellConflicts.some(
                                 (c) => c.severity === "ERROR" || c.blocking
                               );
@@ -3408,24 +3406,24 @@ export default function ScheduleGridModule({
                                   : "";
 
                               const cellInteractive =
-                                canEditSchedule ||
-                                (canSuggestSwap && (st === "F" || st === "A"));
+                                cellEmp.id === emp.id && (canEditSchedule ||
+                                (canSuggestSwap && (st === "F" || st === "A")));
 
                               return (
                                 <td
                                   key={d}
                                   tabIndex={isLockedPublished || !cellInteractive ? -1 : 0}
-                                  onKeyDown={(ev) => handleGridCellKeyDown(ev, emp, pos, d)}
+                                  onKeyDown={(ev) => cellInteractive && handleGridCellKeyDown(ev, cellEmp, pos, d)}
                                   onMouseDown={(ev) => {
                                     if (ev.button !== 0 || !cellInteractive) return;
                                     if (canEditSchedule && activeBrush !== "NONE") {
                                       setIsMousePainting(true);
                                     }
-                                    handleCellInteraction(emp, pos, d, ev);
+                                    handleCellInteraction(cellEmp, pos, d, ev);
                                   }}
                                   onMouseEnter={(ev) => {
-                                    if (canEditSchedule && isMousePainting && activeBrush !== "NONE") {
-                                      handleCellInteraction(emp, pos, d, ev);
+                                    if (cellInteractive && canEditSchedule && isMousePainting && activeBrush !== "NONE") {
+                                      handleCellInteraction(cellEmp, pos, d, ev);
                                     }
                                   }}
                                   style={{
@@ -3457,7 +3455,7 @@ export default function ScheduleGridModule({
                                               : "none",
                                     userSelect: "none",
                                   }}
-                                  title={`${emp.fullName} — ${d.slice(8, 10)}/${d.slice(5, 7)} (${
+                                  title={`${cellEmp.fullName} — ${d.slice(8, 10)}/${d.slice(5, 7)} (${
                                     DIAS_SEMANA_CURTO[dow]
                                   }): ${st}${
                                     entry?.lunchSlot

@@ -3,6 +3,7 @@
 // GESTÃO COMPLETA DO QUADRO DE POSTOS E VAGAS (v8.0 — Seções 6, 16 e 19)
 // =============================================================================
 
+import { effectivePositionStatus, positionOccupant } from "../domain/positionContinuity.js";
 import { useState, useMemo, useEffect } from "react";
 import {
   createSequentialPositions,
@@ -32,9 +33,9 @@ export default function OrganizationAndPositionsModule({
     effectivePerms === null ? true : hasPermission(effectivePerms, "MANAGE_STRUCTURE");
   const canManagePositions =
     effectivePerms === null ? true : hasPermission(effectivePerms, "CREATE_POSITIONS");
-  const activeReferenceDate = selectedYearMonth
-    ? `${selectedYearMonth}-01`
-    : new Date().toISOString().slice(0, 10);
+  const today = new Date().toISOString().slice(0, 10);
+  const activeReferenceDate = selectedYearMonth && selectedYearMonth !== today.slice(0,7)
+    ? `${selectedYearMonth}-01` : today;
   const [activeSection, setActiveSection] = useState(
     initialSection || (initialTab === "positions" ? "positions" : "companies")
   );
@@ -223,14 +224,12 @@ export default function OrganizationAndPositionsModule({
 
   const occupantByPositionId = useMemo(() => {
     const map = {};
-    db.allocations.forEach((a) => {
-      if (!a.endDate || a.endDate >= activeReferenceDate) {
-        const emp = db.employees.find((e) => e.id === a.employeeId);
-        if (emp) map[a.workPositionId] = emp;
-      }
-    });
+    for (const p of db.workPositions || []) {
+      const alloc = positionOccupant(db, p.id, activeReferenceDate);
+      if (alloc) map[p.id] = db.employees.find(e => e.id === alloc.employeeId);
+    }
     return map;
-  }, [db.allocations, db.employees, activeReferenceDate]);
+  }, [db, activeReferenceDate]);
 
   const isPositionVisibleInUnit = (pos, targetUnitId) => {
     if (!targetUnitId) return true;
@@ -246,7 +245,7 @@ export default function OrganizationAndPositionsModule({
     return db.workPositions
       .filter((p) => isPositionVisibleInUnit(p, selectedUnitId))
       .filter((p) => !filterSectorId || p.sectorId === filterSectorId)
-      .filter((p) => !filterStatus || p.status === filterStatus)
+      .filter((p) => !filterStatus || effectivePositionStatus(db,p,activeReferenceDate) === filterStatus)
       .filter((p) => {
         if (!searchPos.trim()) return true;
         const q = searchPos.toLowerCase();
@@ -259,7 +258,7 @@ export default function OrganizationAndPositionsModule({
         );
       });
   }, [
-    db.workPositions,
+    db, activeReferenceDate,
     selectedUnitId,
     filterSectorId,
     filterStatus,
@@ -2112,7 +2111,7 @@ export default function OrganizationAndPositionsModule({
                     const occupant = occupantByPositionId[pos.id];
                     const shift = shiftsById[pos.defaultShiftId];
                     const rule = rulesById[pos.defaultRuleId];
-                    const effectiveStatus = occupant ? "FILLED" : pos.status;
+                    const effectiveStatus = effectivePositionStatus(db,pos,activeReferenceDate);
                     const meta = STATUS_VAGA_META[effectiveStatus] || STATUS_VAGA_META.OPEN_UNPLANNED;
 
                     return (
