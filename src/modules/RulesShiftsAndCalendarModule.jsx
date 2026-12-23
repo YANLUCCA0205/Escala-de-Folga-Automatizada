@@ -1,3 +1,5 @@
+import { isMainStore } from "../domain/specialSunday.js";
+import { SundayCalendar } from "./SpecialSundays.jsx";
 import { currentYearMonth } from "../domain/scheduleEngine.js";
 import { calendarDescription, calendarDayLabel } from "../domain/calendarVisuals.js";
 // =============================================================================
@@ -431,6 +433,15 @@ export default function RulesShiftsAndCalendarModule({
       ? [selectedUnitId]
       : effectiveSelectedCalUnitIds;
 
+    if (new Date(calDate+"T12:00:00Z").getUTCDay() === 0 && calMode !== "CLOSED" &&
+        db.units.some(u => targetUnits.includes(u.id) && (isMainStore(u) || /^LOJA_0[23]$/.test(u.id)))) {
+      setCalFormError("Para abrir no domingo, use Domingo especial na Loja 01. As demais lojas ficam fechadas.");
+      return;
+    }
+    if (db.marketCalendarDays.some(c=>c.specialSunday && c.calendarDate===calDate && targetUnits.includes(c.unitId))) {
+      setCalFormError("Esta data tem abertura programada. Use a seção Domingo especial.");
+      return;
+    }
     const plan = planMultiUnitCalendarSave({
       db,
       profile: currentUser,
@@ -801,6 +812,9 @@ export default function RulesShiftsAndCalendarModule({
 
       {subTab === "calendar" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          {canManageCalendar && authorizedCalendarUnits.some(u=>u.id===selectedUnitId) &&
+            <SundayCalendar key={selectedUnitId+selectedYearMonth} db={db} unit={selectedUnitId}
+              initialMonth={selectedYearMonth} profile={currentUser} permissions={effectivePerms} onMutateDb={onMutateDb}/>}
           {canManageCalendar && (
           <div style={ui.card}>
             <div style={ui.cardTitle}>
@@ -847,7 +861,7 @@ export default function RulesShiftsAndCalendarModule({
                 >
                   <option value="HOLIDAY">Feriado Nacional / Local</option>
                   <option value="OPTIONAL_HOLIDAY">Ponto Facultativo</option>
-                  <option value="SUNDAY">Domingo Especial</option>
+                  <option value="SUNDAY">Domingo (registro de calendário)</option>
                   <option value="CRITICAL_OFFER">Dia de Oferta / Promoção</option>
                   <option value="PAYDAY">Dia de Pagamento Salarial</option>
                 </select>
@@ -1368,6 +1382,10 @@ export default function RulesShiftsAndCalendarModule({
                             <button
                               type="button"
                               onClick={() => {
+                                if (c.specialSunday) {
+                                  onNotify?.("Use Domingo especial no topo e selecione a data programada.", "ok");
+                                  return;
+                                }
                                 setEditingCalId(c.id);
                                 setCalDate(c.calendarDate);
                                 setCalType(c.dayType);

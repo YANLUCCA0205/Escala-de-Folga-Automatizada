@@ -1,3 +1,4 @@
+import { protectSundays } from "../domain/specialSunday.js";
 // =============================================================================
 // CONTROLADOR DE FILA DE MUTAÇÕES E RECONCILIAÇÃO OTIMISTA (REV-02 / FASE P4)
 // Garante:
@@ -62,6 +63,7 @@ export function applyTombstonesToDraft(draft, { module, action, entityId, target
 function applySpecToBaseDb(baseDb, spec) {
   const nextDb = structuredClone(baseDb);
   spec.updater(nextDb);
+  protectSundays(baseDb,nextDb,spec);
   nextDb.schemaRevision = Number(nextDb.schemaRevision || 1) + 1;
   applyTombstonesToDraft(nextDb, spec);
   return nextDb;
@@ -292,7 +294,15 @@ export function createMutationQueueController({
 
     const wasEmpty = pendingOps.length === 0;
     const baseSeqAtEnqueue = confirmedSeq;
-    const nextOptimistic = applySpecToBaseDb(optimisticDb, spec);
+    let nextOptimistic;
+    try {
+      nextOptimistic = applySpecToBaseDb(optimisticDb, spec);
+    } catch (err) {
+      onMutationError?.(err,spec);
+      const rejected = Promise.reject(err);
+      rejected.catch(() => {});
+      return rejected;
+    }
 
     let resolveMutation;
     let rejectMutation;

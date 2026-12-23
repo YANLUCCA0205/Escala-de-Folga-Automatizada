@@ -1,3 +1,4 @@
+import { planningCalendar } from "../domain/specialSunday.js";
 // =============================================================================
 // CENTRAL DE SUGESTÕES DE TROCA DE FOLGAS (RH e Diretoria de RH)
 // - Configuração administrativa "Permitir sugestões de troca de folgas"
@@ -217,11 +218,7 @@ export default function SwapRequestsCenterModule({
     const nextEntries = (db.dailyEntriesByMonth?.[nextYm] || []).filter(
       (e) => !e.unitId || e.unitId === unitId
     );
-    const marketCalByDate = Object.fromEntries(
-      (db.marketCalendarDays || [])
-        .filter((c) => !c.unitId || c.unitId === unitId)
-        .map((c) => [c.calendarDate, c])
-    );
+    const marketCalByDate = planningCalendar(db.units,unitId,db.marketCalendarDays,ym);
     const rotRanks = computeEmployeeRotationRanks({
       employees: db.employees || [],
       allocations: db.allocations || [],
@@ -265,6 +262,7 @@ export default function SwapRequestsCenterModule({
       unitSectors: db.unitSectors || [],
       unavailabilityEvents: db.unavailabilityEvents || [],
       marketCalendarByDate: marketCalByDate,
+      relatedEntries: db.dailyEntriesByMonth,
       monthEntries: swapEval.updatedMonthEntries || monthEntries,
       prevMonthEntries: [],
       cycleStates: db.cycleStates || [],
@@ -384,11 +382,7 @@ export default function SwapRequestsCenterModule({
       const nextEntries = (fresh.db.dailyEntriesByMonth?.[nextYm] || []).filter(
         (e) => !e.unitId || e.unitId === unitId
       );
-      const marketCalByDate = Object.fromEntries(
-        (fresh.db.marketCalendarDays || [])
-          .filter((c) => !c.unitId || c.unitId === unitId)
-          .map((c) => [c.calendarDate, c])
-      );
+      const marketCalByDate = planningCalendar(fresh.db.units,unitId,fresh.db.marketCalendarDays,ym);
       const rotRanks = computeEmployeeRotationRanks({
         employees: fresh.db.employees || [],
         allocations: fresh.db.allocations || [],
@@ -441,6 +435,7 @@ export default function SwapRequestsCenterModule({
         unitSectors: fresh.db.unitSectors || [],
         unavailabilityEvents: fresh.db.unavailabilityEvents || [],
         marketCalendarByDate: marketCalByDate,
+        relatedEntries: fresh.db.dailyEntriesByMonth,
         monthEntries: evalSwap.updatedMonthEntries,
         prevMonthEntries: [],
         cycleStates: schedPart.cycleStates || [],

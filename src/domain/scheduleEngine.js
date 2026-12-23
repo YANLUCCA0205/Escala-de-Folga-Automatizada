@@ -329,6 +329,7 @@ export function calculateEmployeeMonthlyWorkload({
   let totalExtensionMinutes = 0;
   let totalEffectiveMinutes = 0;
   let totalHalfDayMinutes = 0;
+  let abonoMinutes = 0;
 
   for (const entry of employeeEntries) {
     const st = entry.status;
@@ -355,6 +356,14 @@ export function calculateEmployeeMonthlyWorkload({
       totalEffectiveMinutes += contractMin + extMin;
     } else if (st === "MEIO_EXP") {
       halfDaysCount += 1;
+      if (entry.specialSunday?.date === entry.workDate) {
+        const credit = entry.specialSunday.credit;
+        abonoMinutes += credit;
+        totalHalfDayMinutes += 300;
+        totalContractMinutes += 300 + credit;
+        totalEffectiveMinutes += 300;
+        continue;
+      }
       const marketDay = marketCalendarByDate[entry.workDate];
       const closingTime = marketDay?.halfDayClosingTime || "13:00";
       const entryMin = shift ? parseTimeToMinutes(shift.entryTime) : 420;
@@ -377,6 +386,8 @@ export function calculateEmployeeMonthlyWorkload({
     totalExtensionMinutes,
     totalExtensionFormatted: formatMinutesToTime(totalExtensionMinutes),
     totalHalfDayMinutes,
+    abonoMinutes,
+    abonoFormatted: formatMinutesToTime(abonoMinutes),
     totalHalfDayFormatted: formatMinutesToTime(totalHalfDayMinutes),
     totalEffectiveMinutes,
     totalEffectiveFormatted: formatMinutesToTime(totalEffectiveMinutes),
@@ -1799,7 +1810,9 @@ export function generateEmployeeScheduleForMonth({
     // 2. Verifica Calendário de Abertura do Mercado (Fechamento prevalece sobre lançamentos manuais e folgas)
     const marketDay = marketCalendarByDate[isoDate];
     const manualExisting = existingManualEntriesByDate[isoDate];
-    if (marketDay && marketDay.openingMode === "CLOSED") {
+    // O descanso fixo continua F. A abertura só recebe equipe após a simulação.
+    const fixedSunday = dow === 0 && normRule?.fixedRestDows.includes(0);
+    if (marketDay?.openingMode === "CLOSED" || marketDay?.specialSunday) {
       if (
         preserveManualOverrides &&
         manualExisting &&
@@ -1824,7 +1837,7 @@ export function generateEmployeeScheduleForMonth({
         unitId: alloc.unitId,
         sectorId: alloc.sectorId,
         workDate: isoDate,
-        status: "FECHADO",
+        status: (marketDay.sundayRest || marketDay.specialSunday) && fixedSunday ? "F" : "FECHADO",
         origin: "AUTO_GENERATED",
         lunchSlot: null,
         ruleId: rule?.id || null,
@@ -2198,6 +2211,9 @@ export function validateManualCellEdit({
   }
 
   const marketDay = marketCalendarByDate[isoDate];
+  if (marketDay?.specialSunday && ["T","MEIO_EXP"].includes(targetStatus)) {
+    return {allowed:false,code:"SPECIAL_SUNDAY",message:"Use a simulação para distribuir o domingo especial."};
+  }
   if (
     marketDay?.openingMode === "CLOSED" &&
     ["T", "MEIO_EXP", "F", "A"].includes(targetStatus)
@@ -2257,6 +2273,10 @@ export function evaluateBilateralRestSwap({
   rotationRankByEmpId = {},
   cycleStatesByEmpId = {},
 }) {
+  if (monthEntries.some(e=>e.specialSunday && [targetEmp?.id,candidateEmp?.id].includes(e.employeeId) &&
+      [targetRestDate,candidateRestDate].includes(e.workDate))) {
+    return {allowed:false,blockedReason:"A troca afeta um domingo especial ou sua folga compensatória.", impacts:[],updatedMonthEntries:monthEntries};
+  }
   const checkTargetWork = validateManualCellEdit({
     employee: targetEmp,
     isoDate: targetRestDate,
@@ -2619,7 +2639,7 @@ export function verifyScheduleConflicts({
         const interCheck = checkInterjornadaRest({
           prevShift,
           prevStatus: prevEntry.status,
-          currShift: shift,
+          currShift: entry.specialSunday?.date === entry.workDate ? {entryTime:"07:00"} : shift,
           currStatus: entry.status,
           prevHalfDayClosingTime: prevMarket?.halfDayClosingTime || "13:00",
         });
@@ -2662,7 +2682,7 @@ export function verifyScheduleConflicts({
           (marketDay && ["HOLIDAY", "OPTIONAL_HOLIDAY", "SUNDAY"].includes(marketDay.dayType));
         if (
           inCurrentMonth &&
-          isSundayOrHoliday &&
+          isSundayOrHoliday && !marketDay?.specialSunday &&
           (normRule?.requiresSundayLunchSlot !== false || marketDay?.requiresLunchScale) &&
           !entry.lunchSlot
         ) {
@@ -2756,7 +2776,8 @@ export function verifyScheduleConflicts({
       if (marketDay?.openingMode === "CLOSED") continue;
 
       const dow = getDayOfWeekISO(isoDate);
-      const requiredMin = dow === 0 ? minSunday : minWeekday;
+      const requiredMin = marketDay?.specialSunday ? (marketDay.specialSunday[sectorId] || 0)
+        : dow === 0 ? minSunday : minWeekday;
       if (requiredMin <= 0) continue;
 
       const entriesInSectorDay = monthEntries.filter(
@@ -2841,6 +2862,7 @@ export function validateMonthlyScheduleChecklist({
   monthEntries = [],
   previousMonthEntries = [],
   existingCycleStates = [],
+  relatedEntries = {},
 }) {
   const allConflicts = verifyScheduleConflicts({
     unitId,
@@ -2858,6 +2880,32 @@ export function validateMonthlyScheduleChecklist({
     previousMonthEntries,
   });
 
+  const rows = monthEntries.filter(r => r.unitId === unitId);
+  const fail = (date,message) => allConflicts.push({id:"sunday_"+date+"_"+allConflicts.length,
+    type:"SPECIAL_SUNDAY",severity:"ERROR",blocking:true,workDate:date,message});
+  for (const [date,event] of Object.entries(marketCalendarByDate)) {
+    if (!date.startsWith(yearMonth) || !event.specialSunday || event.unitId !== unitId) continue;
+    const working = rows.filter(r => r.workDate === date && ["T","MEIO_EXP"].includes(r.status));
+    if (working.some(r => !event.specialSunday[r.sectorId] || r.status !== "MEIO_EXP" || r.specialSunday?.date !== date))
+      fail(date,"Domingo especial com jornada ou setor fora do planejamento em "+date);
+    for (const [sector,n] of Object.entries(event.specialSunday)) {
+      const count = new Set(working.filter(r=>r.sectorId===sector).map(r=>r.employeeId)).size;
+      if (count !== n) fail(date,(sectorsById[sector]?.name || sector)+" · "+date+" · "+count+" de "+n+" no domingo especial.");
+    }
+  }
+  for (const r of rows) {
+    const pair = r.specialSunday;
+    if (!pair) continue;
+    const otherDate = r.workDate === pair.date ? pair.rest : pair.date;
+    const list = otherDate.startsWith(yearMonth) ? rows : relatedEntries[otherDate.slice(0,7)];
+    if (r.workDate === pair.date && (!marketCalendarByDate[pair.date]?.specialSunday ||
+        rows.filter(e=>e.employeeId===r.employeeId && getDayOfWeekISO(e.workDate)===0 && ["T","MEIO_EXP"].includes(e.status)).length !== 1))
+      fail(r.workDate,"Revise a programação e o limite de um domingo por colaborador.");
+    if (r.status !== (r.workDate===pair.date?"MEIO_EXP":"F") || !list?.some(e=>e.unitId===unitId && e.employeeId===r.employeeId &&
+        e.workDate===otherDate && e.specialSunday?.date===pair.date && e.specialSunday.rest===pair.rest &&
+        e.status===(otherDate===pair.date?"MEIO_EXP":"F")))
+      fail(r.workDate,"Domingo especial e folga incompatíveis. Revise a distribuição de "+pair.date);
+  }
   const blockingErrors = allConflicts.filter((c) => c.blocking === true);
   const operationalWarnings = allConflicts.filter((c) => !c.blocking);
 

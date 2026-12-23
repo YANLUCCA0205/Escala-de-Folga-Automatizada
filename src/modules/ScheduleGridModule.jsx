@@ -1,3 +1,5 @@
+import { SundayPlanning } from "./SpecialSundays.jsx";
+import { sundayLabel, planningCalendar } from "../domain/specialSunday.js";
 import { positionAllocations, positionOccupant } from "../domain/positionContinuity.js";
 import CompetencePicker from "../ui/CompetencePicker.jsx";
 import { projectVacationCells } from "../domain/scheduleOperations.js";
@@ -365,13 +367,8 @@ export default function ScheduleGridModule({
     [db.scheduleRules]
   );
   const marketCalendarByDate = useMemo(
-    () =>
-      Object.fromEntries(
-        db.marketCalendarDays
-          .filter((c) => c.unitId === selectedUnitId)
-          .map((c) => [c.calendarDate, c])
-      ),
-    [db.marketCalendarDays, selectedUnitId]
+    () => planningCalendar(db.units,selectedUnitId,db.marketCalendarDays,selectedYearMonth),
+    [db.units,db.marketCalendarDays,selectedUnitId,selectedYearMonth]
   );
 
   const allMonthEntries = useMemo(
@@ -572,6 +569,7 @@ export default function ScheduleGridModule({
         unavailabilityEvents: db.unavailabilityEvents,
         marketCalendarByDate,
         monthEntries: projectedValidationEntries,
+        relatedEntries: db.dailyEntriesByMonth,
         previousMonthEntries: prevMonthEntries,
         existingCycleStates: (db.cycleStates || []).filter((cs) => cs.yearMonth === selectedYearMonth),
       }),
@@ -588,6 +586,7 @@ export default function ScheduleGridModule({
       db.unavailabilityEvents,
       marketCalendarByDate,
       projectedValidationEntries,
+      db.dailyEntriesByMonth,
       prevMonthEntries,
       db.cycleStates,
     ]
@@ -1652,6 +1651,7 @@ export default function ScheduleGridModule({
           const holder = positionOccupant(db,pos.id,d);
           const en = holder ? entriesByEmpDate[holder.employeeId]?.[d] : null;
           const st = holder ? (en?.status || "EMPTY") : "DEM";
+          if (sundayLabel(en)) return sundayLabel(en);
           return en?.lunchSlot && (st === "T" || st === "MEIO_EXP")
             ? `${st}(N0${en.lunchSlot})`
             : st;
@@ -1884,7 +1884,7 @@ export default function ScheduleGridModule({
             d.split("-").reverse().join("/"),
             DIAS_SEMANA_CURTO[dow],
             st,
-            selfShift ? formatShiftScheduleDisplay(selfShift).fullText : "",
+            sundayLabel(en) || (selfShift ? formatShiftScheduleDisplay(selfShift).fullText : ""),
             en?.lunchSlot ? FAIXAS_ALMOCO_DOMINGO[en.lunchSlot]?.horario || en.lunchSlot : "",
           ].join(";")
         );
@@ -1999,7 +1999,7 @@ export default function ScheduleGridModule({
                         <td>{DIAS_SEMANA_CURTO[dow]}</td>
                         <td>
                           <Badge tone={st === "F" || st === "A" ? "info" : st === "T" ? "success" : "neutral"}>
-                            {STATUS_CELULA_META[st]?.label || st}
+                            {sundayLabel(en) || STATUS_CELULA_META[st]?.label || st}
                           </Badge>
                         </td>
                         <td>{en?.lunchSlot ? FAIXAS_ALMOCO_DOMINGO[en.lunchSlot]?.horario || en.lunchSlot : "—"}</td>
@@ -2261,6 +2261,10 @@ export default function ScheduleGridModule({
           })}
         </div>
       )}
+
+      <SundayPlanning key={selectedUnitId+selectedYearMonth} db={db} unit={selectedUnitId} month={selectedYearMonth}
+        allowed={!isLockedPublished && (isMasterUnrestricted || hasPermission(effectivePerms, "RECALCULATE_PROJECTIONS"))}
+        onMutateDb={onMutateDb}/>
 
       {/* 2. BARRA DE FILTROS + FERRAMENTAS ORGANIZADAS POR FINALIDADE */}
       <div
@@ -3235,6 +3239,7 @@ export default function ScheduleGridModule({
                                       <div style={{ fontSize: 10, color: "#64748B", marginTop: 1 }}>
                                         {workloadSummary.workedDaysCount}d ·{" "}
                                         <strong>{workloadSummary.totalEffectiveFormatted}h</strong>
+                                        {workloadSummary.abonoMinutes > 0 && <div>Abono RH {workloadSummary.abonoFormatted}</div>}
                                       </div>
                                     )}
                                   </>
@@ -3389,6 +3394,7 @@ export default function ScheduleGridModule({
                                 cellColor = "#166534";
                               }
 
+                              if (sundayLabel(entry)) mainBadge = st === "F" ? "FC" : "DE";
                               const showLunchTag =
                                 (st === "T" || st === "MEIO_EXP") &&
                                 isSunOrHoliday &&
@@ -3402,7 +3408,7 @@ export default function ScheduleGridModule({
                                   : "";
 
                               const cellInteractive =
-                                cellEmp.id === emp.id && (canEditSchedule ||
+                                !entry?.specialSunday && cellEmp.id === emp.id && (canEditSchedule ||
                                 (canSuggestSwap && (st === "F" || st === "A")));
 
                               return (
@@ -3457,7 +3463,7 @@ export default function ScheduleGridModule({
                                     entry?.lunchSlot
                                       ? ` | Almoço ${FAIXAS_ALMOCO_DOMINGO[entry.lunchSlot]?.horario}`
                                       : ""
-                                  }${isManual ? " | Ajuste manual" : ""}${restoreNote}${conflictText}`}
+                                  }${isManual ? " | Ajuste manual" : ""}${restoreNote}${conflictText} ${sundayLabel(entry)}`}
                                 >
                                   {cellConflicts.length > 0 && (
                                     <span

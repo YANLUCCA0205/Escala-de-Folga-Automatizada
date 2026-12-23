@@ -1208,6 +1208,10 @@ export function buildSchedulePrintDocument({
           isPublished: isPublishedSchedule,
         });
 
+        if (entry?.specialSunday && !sourceMeta) {
+          if (resolvedStatus === "MEIO_EXP") return {...cellPresentation,displayText:"DE"};
+          if (resolvedStatus === "F") return {...cellPresentation,displayText:"FC",isBlackRest:false,bgHex:"#142B4D",textHex:"#FFFFFF"};
+        }
         return sourceMeta ? { ...cellPresentation, ...sourceMeta } : cellPresentation;
       });
 
@@ -1433,7 +1437,11 @@ export function buildSchedulePrintDocument({
     emittedAtFormatted,
     fileName,
     configuredLunchIntervals,
-    headerLegendItems: buildHeaderLegendItems(days),
+    headerLegendItems: [
+      ...(rawMonthEntries.some(e => e.specialSunday && e.unitId === unitId) ?
+        [{key:"sunday_event",label:"DE 07h-12h / FC Folga compensatória",bgHex:"#FDE68A",borderHex:"#B45309"}] : []),
+      ...buildHeaderLegendItems(days),
+    ],
     days,
     totalSectors,
     totalEmployees,
