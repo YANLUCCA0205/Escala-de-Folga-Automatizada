@@ -88,6 +88,7 @@ function fmtDateBR(iso) {
 }
 
 export default function SwapRequestsCenterModule({
+  initialScope,
   db,
   currentUser,
   effectiveRole = null,
@@ -100,10 +101,13 @@ export default function SwapRequestsCenterModule({
   onSelectUnitAndMonth = null,
   onNotify = null,
 }) {
-  const [requests, setRequests] = useState([]);
+  const [allRequests, setRequests] = useState([]);
+  const [scope, setScope] = useState(initialScope);
+  const requests = useMemo(() => scope ? allRequests.filter(r =>
+    r.unit_id === scope.unit && r.year_month === scope.month) : allRequests, [scope, allRequests]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
-  const [statusTab, setStatusTab] = useState("PENDING");
+  const [statusTab, setStatusTab] = useState(initialScope?.status || "PENDING");
   const [selectedReqId, setSelectedReqId] = useState(null);
 
   const [togglingSetting, setTogglingSetting] = useState(false);
@@ -191,10 +195,10 @@ export default function SwapRequestsCenterModule({
   const selectedReq = useMemo(
     () =>
       filteredRequests.find((r) => r.id === selectedReqId) ||
-      requests.find((r) => r.id === selectedReqId) ||
+      (!scope && requests.find((r) => r.id === selectedReqId)) ||
       filteredRequests[0] ||
       null,
-    [filteredRequests, requests, selectedReqId]
+    [filteredRequests, requests, selectedReqId, scope]
   );
 
   // Avaliação comparativa ao vivo contra a grade atual em memória
@@ -545,6 +549,8 @@ export default function SwapRequestsCenterModule({
 
       {loadError && <Alert tone="danger">{loadError}</Alert>}
 
+      {scope && <div>Filtro do painel · {db.units.find(u => u.id === scope.unit)?.name} · {scope.month}{" "}
+        <button className="erp-btn" onClick={() => setScope(null)}>Limpar filtro</button></div>}
       <Tabs
         items={tabItems}
         activeId={statusTab}

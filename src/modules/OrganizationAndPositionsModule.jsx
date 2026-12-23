@@ -19,6 +19,7 @@ export default function OrganizationAndPositionsModule({
   selectedUnitId,
   setSelectedUnitId,
   selectedYearMonth,
+  initialStatus = "",
   initialTab = "positions",
   initialSection = null,
   currentUser = null,
@@ -40,7 +41,7 @@ export default function OrganizationAndPositionsModule({
     initialSection || (initialTab === "positions" ? "positions" : "companies")
   );
   const [filterSectorId, setFilterSectorId] = useState("");
-  const [filterStatus, setFilterStatus] = useState("");
+  const [filterStatus, setFilterStatus] = useState(initialStatus);
   const [searchPos, setSearchPos] = useState("");
 
   // Modal de Edição Completa de Posto (Seção 16)

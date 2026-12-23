@@ -100,7 +100,9 @@ export default function App() {
   const mutationCallbacksRef = useRef({});
 
   // Navegação e contexto global único de unidade
-  const [activeNavId, setActiveNavId] = useState("schedules");
+  const [navigation, setNavigation] = useState({ id: "schedules" });
+  const activeNavId = navigation.id;
+  const setActiveNavId = (id) => setNavigation({ id });
   const [selectedUnitId, setSelectedUnitId] = useState("");
   const [selectedYearMonth, setSelectedYearMonth] = useState(currentYearMonth);
   const [previewRole, setPreviewRole] = useState(null); // estritamente visual (exclusivo MASTER)
@@ -110,7 +112,7 @@ export default function App() {
   const [serverNotifications, setServerNotifications] = useState([]);
   const [unreadNotifCount, setUnreadNotifCount] = useState(0);
   const [pendingSwapCount, setPendingSwapCount] = useState(0);
-  const [pendingSwapsList, setPendingSwapsList] = useState([]);
+  const [swapSnapshot, setSwapSnapshot] = useState(null);
 
   useEffect(() => {
     applyUniaoThemeVariables(themeId);
@@ -338,6 +340,7 @@ export default function App() {
 
   const activeProfile = authState.profile;
 
+  const pendingSwapsList = swapSnapshot?.owner === activeProfile?.email ? swapSnapshot?.rows : null;
   const refreshServerNotifications = useCallback(async () => {
     if (!supabaseClient || authState.gate !== "authenticated" || !activeProfile) return;
     try {
@@ -347,14 +350,14 @@ export default function App() {
       setPendingSwapCount(Number(notifRes.pendingSwapCount || 0));
       if (hasPermission(activeProfile.permissions || [], "REVIEW_SCHEDULE_SWAPS")) {
         const reqs = await ErpRepository.listSwapRequests(supabaseClient, {});
-        setPendingSwapsList(
-          (reqs || []).filter((r) => r.status === "PENDING" || r.status === "IN_REVIEW")
-        );
+        setSwapSnapshot({ owner: activeProfile.email,
+          rows: (reqs || []).filter((r) => r.status === "PENDING" || r.status === "IN_REVIEW")
+        });
       } else {
-        setPendingSwapsList([]);
+        setSwapSnapshot(null);
       }
     } catch {
-      // Silencia erro de telemetria secundária
+      setSwapSnapshot(null);
     }
   }, [supabaseClient, authState.gate, activeProfile]);
 
@@ -886,16 +889,27 @@ export default function App() {
         >
           {activeModuleKey === "dashboard" && (
             <DashboardAndBiModule
+              key={effectiveUnitId}
+              units={availableUnits}
+              destinations={authorizedNavGroups.flatMap(group => group.items.map(item => item.id))}
+              canSchedule={visualPermissions.includes("VIEW_SCHEDULE")}
+              swaps={pendingSwapsList}
               db={db}
               selectedUnitId={effectiveUnitId}
               selectedYearMonth={selectedYearMonth}
               setSelectedYearMonth={setSelectedYearMonth}
-              onNavigate={setActiveNavId}
+              onNavigate={(id, context = {}) => {
+                if (!findNavItem(id, authorizedNavGroups)) return;
+                if (context.month) setSelectedYearMonth(context.month);
+                setNavigation({ id, context, unit: effectiveUnitId });
+              }}
             />
           )}
 
           {activeModuleKey === "schedules" && (
             <ScheduleGridModule
+              initialDay={navigation.unit === effectiveUnitId ? navigation.context?.day : undefined}
+              initialSectorId={navigation.id === "schedules" && navigation.unit === effectiveUnitId ? navigation.context?.sector : ""}
               db={db}
               selectedUnitId={effectiveUnitId}
               selectedYearMonth={selectedYearMonth}
@@ -906,7 +920,7 @@ export default function App() {
               permissions={visualPermissions}
               isPreviewingRole={Boolean(previewRole)}
               swapSuggestionsEnabled={swapSuggestionsEnabled}
-              pendingSwapRequests={pendingSwapsList}
+              pendingSwapRequests={pendingSwapsList || []}
               supabaseClient={supabaseClient}
               syncStatus={syncStatus}
               pendingMutationsCount={pendingMutationsCount}
@@ -921,6 +935,7 @@ export default function App() {
 
           {activeModuleKey === "swap_center" && (
             <SwapRequestsCenterModule
+              initialScope={navigation.id === "swap_center" ? navigation.context : undefined}
               db={db}
               currentUser={activeProfile}
               effectiveRole={previewRole || activeProfile.role}
@@ -964,6 +979,7 @@ export default function App() {
 
           {(activeModuleKey === "organization" || activeModuleKey === "positions") && (
             <OrganizationAndPositionsModule
+              initialStatus={navigation.id === "positions" && navigation.unit === effectiveUnitId ? navigation.context?.status : ""}
               key={`org_${effectiveNavItem?.id || activeModuleKey}`}
               db={db}
               selectedUnitId={effectiveUnitId}

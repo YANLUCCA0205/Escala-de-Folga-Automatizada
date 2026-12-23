@@ -1,4 +1,5 @@
 import { positionAllocations, positionOccupant } from "../domain/positionContinuity.js";
+import CompetencePicker from "../ui/CompetencePicker.jsx";
 import { projectVacationCells } from "../domain/scheduleOperations.js";
 // =============================================================================
 // MÓDULO DE ESCALAS MENSAIS (v8.0) — REENGENHARIA COMPLETA DE UX, EDIÇÃO E MOTOR
@@ -75,6 +76,8 @@ const BRUSH_TOOLS = [
 ];
 
 export default function ScheduleGridModule({
+  initialSectorId = "",
+  initialDay,
   db,
   selectedUnitId,
   selectedYearMonth,
@@ -270,7 +273,10 @@ export default function ScheduleGridModule({
     hasPermission(effectivePerms, "SUGGEST_SCHEDULE_SWAP");
 
   // Filtros e modos visuais (Seção 10)
-  const [filterSectorId, setFilterSectorId] = useState("");
+  const revealDay = useCallback(node => {
+    node?.scrollIntoView({block:"nearest",inline:"center"});
+  }, []);
+  const [filterSectorId, setFilterSectorId] = useState(initialSectorId);
   const [filterShiftPeriod, setFilterShiftPeriod] = useState("");
   const [filterStatus, setFilterStatus] = useState("");
   const [searchEmp, setSearchEmp] = useState("");
@@ -1916,14 +1922,8 @@ export default function ScheduleGridModule({
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <input
-              type="month"
-              aria-label="Competência"
-              value={selectedYearMonth}
-              onChange={(e) => e.target.value && setSelectedYearMonth(e.target.value)}
-              className="erp-input erp-input--sm"
-              style={{ width: 145 }}
-            />
+            <CompetencePicker value={selectedYearMonth} onChange={setSelectedYearMonth}
+              db={db} unitId={selectedUnitId} own={isSelfEmployeeView} />
             {canExport && isPublishedForEmployee && (
               <>
                 <Button variant="secondary" size="sm" icon="download" onClick={handleExportOwnCsv}>
@@ -2277,14 +2277,8 @@ export default function ScheduleGridModule({
           }}
         >
           <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-            <input
-              type="month"
-              aria-label="Competência"
-              value={selectedYearMonth}
-              onChange={(e) => e.target.value && setSelectedYearMonth(e.target.value)}
-              className="erp-input erp-input--sm"
-              style={{ width: 142 }}
-            />
+            <CompetencePicker value={selectedYearMonth} onChange={setSelectedYearMonth}
+              db={db} unitId={selectedUnitId} own={isSelfEmployeeView} />
             <select
               aria-label="Filtrar por setor"
               value={filterSectorId}
@@ -2997,10 +2991,12 @@ export default function ScheduleGridModule({
                   return (
                     <th
                       key={d}
+                      ref={d === initialDay ? revealDay : undefined}
                       data-header-tone={visual.headerTone}
                       data-header-color={visual.colorKey}
                       style={{
                         ...ui.thGrid,
+                        boxShadow: d === initialDay ? "inset 0 -3px var(--erp-brand-blue)" : undefined,
                         position: "sticky",
                         top: 0,
                         zIndex: 20,

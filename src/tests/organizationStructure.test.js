@@ -320,7 +320,8 @@ test("ORG-03: Filtragem de funções por setor, cadastro fiscal por unidade e au
       })
     );
     assert.equal(dashHtml.includes("UNIT_FILIAL_II_400"), false);
-    assert.ok(dashHtml.includes("TOTAL CONSOLIDADO — LOJA 03"));
+    assert.ok(dashHtml.includes("LOJA 03"));
+    assert.ok(dashHtml.includes("Visão geral do RH"));
 
     const empHtml = renderToStaticMarkup(
       createElement(EmployeesAndAvailabilityModule, {

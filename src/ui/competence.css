@@ -1,0 +1,18 @@
+.competence,.competence-row,.competence button{display:flex;align-items:center;gap:5px}
+.competence button,.competence dialog{background:var(--erp-surface);color:var(--erp-ink);border:1px solid var(--erp-border);border-radius:7px;font:inherit;font-size:13px}
+.competence button{justify-content:center;cursor:pointer;padding:7px 9px;white-space:nowrap;min-height:34px;font-weight:600}
+.competence button:hover{background:var(--erp-surface-hover)}
+.competence button[aria-pressed=true]{border-color:var(--erp-brand-blue);box-shadow:inset 0 0 0 1px var(--erp-brand-blue)}
+.competence button:focus-visible{outline:2px solid var(--erp-focus-ring);outline-offset:2px}
+.competence dialog{margin:auto;padding:18px;width:min(370px,96vw);text-align:left}
+.competence dialog::backdrop{background:#142b4d55}
+.competence-row{justify-content:space-between}
+.competence-row select{width:auto}
+.competence-grid,.competence-key{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:16px 0}
+.competence-grid button{padding:12px 4px}
+.competence-key{grid-template-columns:1fr 1fr;font-size:12px}
+.competence [data-state=PUBLISHED]{color:var(--erp-success)}
+.competence [data-state=VALIDATED]{color:var(--erp-info)}
+.competence [data-state=DRAFT]{color:var(--erp-warning)}
+.competence [data-state=IMPACTED_BY_PAST_CHANGE]{color:var(--erp-danger)}
+[data-erp-density=compact] .competence>button{padding:4px 6px;min-height:29px}
