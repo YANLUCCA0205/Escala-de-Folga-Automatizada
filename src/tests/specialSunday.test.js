@@ -13,7 +13,7 @@ function fixture() {
   const sectors=[{id:"cx",name:"Caixa",minDailyCoverage:1},{id:"adm",name:"Administração",minDailyCoverage:1}];
   return {units:[{id:unit},{id:"LOJA_02"}],employees,sectors,unitSectors:[],scheduleRules:[structuredClone(rule)],
     workShifts:[{id:"j",entryTime:"07:00",breakStart:"12:00",breakEnd:"13:00",exitBaseTime:"16:48",contractWorkload:"08:48"}],
-    allocations:employees.map(e=>({employeeId:e.id,unitId:unit,workPositionId:e.id,startDate:e.hireDate,workShiftId:"j",scheduleRuleId:rule.id})),
+    allocations:employees.map(e=>({id:"al_"+e.id,employeeId:e.id,unitId:unit,workPositionId:e.id,startDate:e.hireDate,workShiftId:"j",scheduleRuleId:rule.id})),
     workPositions:employees.map(e=>({id:e.id,unitId:unit,sectorId:e.id==="c"?"adm":"cx"})),
     unavailabilityEvents:[],ruleAssignments:[],cycleStates:[],
     monthlySchedules:months.map(yearMonth=>({unitId:unit,yearMonth,status:"DRAFT"})),
@@ -126,4 +126,90 @@ test("Domingos · calendário, compensação e abono sobrevivem à persistência
   const {db:restored}=assembleDatabaseFromPartitions(rows);
   assert.equal(restored.marketCalendarDays.find(e=>e.calendarDate===sunday)?.specialSunday.cx,1);
   assert.equal(restored.dailyEntriesByMonth[month].find(e=>e.specialSunday)?.specialSunday.credit,228);
+});
+
+function leadershipDb() {
+  const db=fixture();
+  db.sectors[0].name="Caixa";
+  db.sectors[1].name="Administrativo Operacional";
+  db.roles=[{id:"f",name:"Fiscal de caixa"},{id:"g",name:"Gerente"},{id:"op",name:"Operador"}];
+  const leader={...STANDARD_5X2_SCHEDULE_RULES[1],code:"LÍDER"};
+  db.scheduleRules.push(leader);
+  db.workPositions.forEach(p=>{p.roleId=({a:"f",b:"op",c:"g"})[p.id];});
+  db.allocations.forEach(a=>{if(a.employeeId!=="b") a.scheduleRuleId=leader.id;});
+  db.unitSectors=[{unitId:unit,sectorId:"adm",minDailyCoverage:0}];
+  for(const d of db.marketCalendarDays) d.specialSunday={adm:1};
+  return db;
+}
+
+test("Liderança · fiscal e gerente revezam sem duplicar a cobertura de Caixa",()=>{
+  const db=leadershipDb();
+  db.marketCalendarDays[0].specialSunday.cx=1;
+  const plan=simulate(db);
+  assert.equal(plan.complete,true);
+  assert.equal(new Set(plan.assignments.map(a=>a.id)).size,3);
+  assert.deepEqual(plan.assignments.filter(a=>a.role).map(a=>a.id).sort(),["a","c"]);
+  assert.equal(plan.assignments.find(a=>a.sector==="cx").id,"b");
+  applySundays(db,unit,month,plan);
+  assert.deepEqual(validate(db),[]);
+  for(const a of plan.assignments.filter(a=>a.role)) {
+    const rows=db.dailyEntriesByMonth[a.rest.slice(0,7)].filter(r=>r.employeeId===a.id);
+    assert.equal(rows.find(e=>e.workDate===a.rest).status,"F");
+    assert.ok([1,2,3,4,5].includes(getDayOfWeekISO(a.rest)));
+    assert.ok(rows.filter(r=>getDayOfWeekISO(r.workDate)===6).every(r=>r.status==="F"));
+  }
+  const first=plan.assignments.find(a=>a.role && a.date===sunday);
+  db.dailyEntriesByMonth[month].find(e=>e.employeeId===first.id && e.workDate==="2027-01-09").status="T";
+  assert.ok(validate(db).some(e=>e.type==="SPECIAL_SUNDAY"));
+});
+
+test("Liderança · supervisor entra, assistente e operador com sábado fixo não recebem exceção",()=>{
+  const db=leadershipDb();
+  db.roles[0].name="Supervisor operacional";
+  db.roles[1].name="Assistente administrativo";
+  db.allocations[1].scheduleRuleId=db.scheduleRules[1].id;
+  db.marketCalendarDays[0].specialSunday.cx=1;
+  const plan=simulate(db);
+  assert.equal(plan.complete,false);
+  assert.deepEqual(plan.assignments.map(a=>a.id),["a"]);
+});
+
+test("Domingos · reserva de fevereiro sem abrir o mês e materialização após salvar",()=>{
+  const db=leadershipDb();
+  db.monthlySchedules.pop();
+  delete db.dailyEntriesByMonth["2027-02"];
+  for(const a of db.allocations) a.sectorId=db.workPositions.find(p=>p.id===a.workPositionId).sectorId;
+  const preview=simulate(db);
+  assert.ok(preview.complete);
+  const reservation=preview.assignments.find(a=>a.projected);
+  assert.equal(reservation.date,last);
+  applySundays(db,unit,month,preview);
+  assert.equal(db.dailyEntriesByMonth["2027-02"],undefined);
+  assert.deepEqual(validate(db),[]);
+  const {db:restored}=assembleDatabaseFromPartitions([...splitDatabaseIntoPartitions(db).values()]);
+  const result=computeUnitMonthGeneration({draft:restored,selectedUnitId:unit,selectedYearMonth:"2027-02",
+    prevYearMonth:month,rulesById:table(restored.scheduleRules),shiftsById:table(restored.workShifts),
+    marketCalendarByDate:planningCalendar(restored.units,unit,restored.marketCalendarDays,"2027-02")});
+  const week=result.balancedAll.filter(e=>e.employeeId===reservation.id && e.workDate<="2027-02-06");
+  assert.equal(week.filter(e=>e.status==="F").length,2);
+  assert.equal(week.find(e=>e.workDate===reservation.rest).specialSunday.date,last);
+});
+
+test("Domingos · remanejar o sábado anterior só com folga automática e dentro da regra",()=>{
+  const db=fixture();
+  db.marketCalendarDays.shift();
+  Object.assign(db.workShifts[0],{entryTime:"10:00",exitBaseTime:"19:48",effectiveExitTime:"22:00"});
+  for(const e of db.dailyEntriesByMonth[month]){
+    if(e.workDate==="2027-01-30") e.status="T";
+    if(e.workDate==="2027-01-26") e.status="F";
+  }
+  const before=structuredClone(db.dailyEntriesByMonth);
+  const plan=simulate(db);
+  assert.equal(plan.complete,true);
+  assert.deepEqual(plan.assignments[0].move,{from:"2027-01-26",to:"2027-01-30"});
+  applySundays(db,unit,month,plan);
+  undoSundays(db,unit,month);
+  assert.deepEqual(db.dailyEntriesByMonth,before);
+  for(const e of db.dailyEntriesByMonth[month]) if(e.workDate==="2027-01-26") e.origin="MANUAL_OVERRIDE";
+  assert.equal(simulate(db).complete,false);
 });

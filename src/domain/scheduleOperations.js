@@ -389,7 +389,24 @@ export function computeUnitMonthGeneration({
       }
     }
 
-    const effectivePreserveForEmp = shouldPreserve || outAnchors.length > 0;
+    // A simulação reservou a compensação enquanto a competência ainda não existia.
+    // Reproduzir a primeira semana prevista evita que o motor conceda uma terceira folga.
+    const reservation = empPrev.find(e => e.unitId === selectedUnitId && e.status === "MEIO_EXP" &&
+      e.specialSunday?.projected && e.specialSunday.rest.startsWith(selectedYearMonth))?.specialSunday;
+    const reservedDays = new Set();
+    for (const seed of reservation?.week || []) {
+      const d = seed.workDate;
+      if (empCurManualMap[d] || (targetSectorId && !inDatesSet?.has(d))) continue;
+      const alloc = getActiveAllocationOnDate(draft.allocations,emp.id,d);
+      if (!alloc || alloc.workPositionId !== seed.workPositionId ||
+          (marketCalendarByDate[d] && marketCalendarByDate[d].openingMode !== "FULL_DAY")) continue;
+      const compensating = d === reservation.rest;
+      empCurManualMap[d] = {employeeId:emp.id,workDate:d,status:compensating ? "F" : seed.status,
+        origin:"MANUAL_OVERRIDE",lunchSlot:null,
+        ...(compensating ? {specialSunday:{...reservation,original:{status:"T",origin:"AUTO_GENERATED",lunchSlot:null}}} : {})};
+      reservedDays.add(d);
+    }
+    const effectivePreserveForEmp = shouldPreserve || outAnchors.length > 0 || reservedDays.size > 0;
 
     const prevCycle =
       (draft.cycleStates || []).find(
@@ -418,8 +435,11 @@ export function computeUnitMonthGeneration({
       preserveManualOverrides: effectivePreserveForEmp,
     });
 
+    for (const e of res.entries) {
+      if (reservedDays.has(e.workDate) && e.origin === "MANUAL_OVERRIDE") e.origin = "AUTO_GENERATED";
+    }
     // A sequência prevista para o posto é herdada sem copiar ausências pessoais.
-    res.entries = res.entries.map(e => inherited.has(e.workDate) && !PROTECTED_ABSENCE_STATUSES.has(e.status) && !(shouldPreserve && empCurManualMap[e.workDate]) ? inherited.get(e.workDate) : e);
+    res.entries = res.entries.map(e => inherited.has(e.workDate) && !reservedDays.has(e.workDate) && !PROTECTED_ABSENCE_STATUSES.has(e.status) && !(shouldPreserve && empCurManualMap[e.workDate]) ? inherited.get(e.workDate) : e);
     if (inherited.size) res.endCycleState = computeCycleStateFromEntries({
       employee:emp, entriesUpToDate:[...empPrev,...(inherited.virtualEntries || []).filter(e=>e.workDate<res.entries.find(x=>inherited.has(x.workDate))?.workDate).map(e=>({...e,employeeId:emp.id})),...res.entries.filter(e=>e.status!=="ADM")], lastFlexRotationIndex:inherited.endCycleState?.flexRotationIndex ?? res.endCycleState.flexRotationIndex,
       unavailabilityEvents:draft.unavailabilityEvents,allocations:draft.allocations,ruleAssignments:draft.ruleAssignments,rulesById,previousCycleState:prevCycle

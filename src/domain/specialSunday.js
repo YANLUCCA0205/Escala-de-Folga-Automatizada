@@ -1,3 +1,4 @@
+import { computeUnitMonthGeneration } from "./scheduleOperations.js";
 import {
   addDaysISO, calculateShiftMetrics, checkInterjornadaRest, computeCycleStateFromEntries,
   getDayOfWeekISO, getEffectiveRuleForDate, getUnavailabilityOnDate, normalizeScheduleRule,
@@ -9,7 +10,7 @@ const entries = (db,date) => db.dailyEntriesByMonth?.[ym(date)] || [];
 const header = (db,unit,month) => db.monthlySchedules?.find(h => h.unitId === unit && h.yearMonth === month);
 const editable = (db,unit,date) => header(db,unit,ym(date))?.status === "DRAFT";
 const index = rows => Object.fromEntries((rows || []).map(r => [r.id,r]));
-const automatic = row => row && !row.specialSunday && !row.manualOverride &&
+const automatic = row => row && !row.specialSunday && !row.sundayMove && !row.manualOverride &&
   !/MANUAL|SWAP|TROCA/.test(row.origin || "");
 const employed = (e,d) => e?.hireDate && e.hireDate <= d && (!e.terminationDate || d <= e.terminationDate)
   && (!e.noticePeriodEndDate || d <= e.noticePeriodEndDate);
@@ -35,7 +36,22 @@ export function checkDemand(db,unit,date,demand) {
   }
 }
 
-function candidate(db,unit,date,row,person,rules,shifts,refuse) {
+const normalized = text => (text || "").normalize("NFD").replace(/[\u0300-\u036f]/g,"").trim().toUpperCase();
+export const leadershipSlot = sector => normalized(sector?.name) === "ADMINISTRATIVO OPERACIONAL";
+
+function leaderRole(db,row,sectors) {
+  const sector = sectors[row.sectorId];
+  if (!leadershipSlot(sector) && normalized(sector?.name) !== "CAIXA") return null;
+  const allocation = db.allocations.find(a => a.employeeId === row.employeeId &&
+    a.startDate <= row.workDate && (!a.endDate || a.endDate >= row.workDate));
+  const position = db.workPositions.find(p => p.id === allocation?.workPositionId);
+  const role = db.roles?.find(r => r.id === (allocation?.roleId || position?.roleId) && r.active !== false);
+  const name = normalized(role?.name).replace(/\s+/g," ");
+  return /^(FISCAL (DE )?CAIXA(?:\/DELIVERY)?|(?:SUB[ -]?)?GERENTE(?: (?:DE |DA )?LOJA)?|SUPERVISOR(?:A)?(?: |$).*)$/.test(name)
+    ? role.name : null;
+}
+
+function candidate(db,unit,date,row,person,rules,shifts,leader,refuse,retry=true) {
   const id = row.employeeId;
   const at = d => entries(db,d).filter(e => e.employeeId === id && e.workDate === d);
   const allocation = d => {
@@ -63,9 +79,11 @@ function candidate(db,unit,date,row,person,rules,shifts,refuse) {
   const day = d => at(d).find(r => r.unitId === unit);
   if (week.some(d => !day(d) || day(d).status === "EMPTY")) return refuse("Semana incompleta. Confira também o mês seguinte");
   if (!week.some(d => ["F","FECHADO"].includes(day(d).status))) return refuse("Semana sem a segunda folga");
-  if (!week.some(d => rule.allowedRestDows.includes(getDayOfWeekISO(d)) && day(d).status === "T"))
+  const allowed = leader ? [1,2,3,4,5] : rule.allowedRestDows;
+  if (leader && !["F","FECHADO"].includes(day(week[5]).status)) return refuse("Sábado sem descanso");
+  if (!week.some(d => allowed.includes(getDayOfWeekISO(d)) && day(d).status === "T"))
     return refuse("Nenhum dia permitido para compensar");
-  if (!week.some(d => rule.allowedRestDows.includes(getDayOfWeekISO(d)) && day(d).status === "T" && editable(db,unit,d)))
+  if (!week.some(d => allowed.includes(getDayOfWeekISO(d)) && day(d).status === "T" && editable(db,unit,d)))
     return refuse("Compensação em competência protegida");
   const max = Math.min(5,rule.maxConsecutiveWorkDays || 5);
   const options = [];
@@ -73,7 +91,7 @@ function candidate(db,unit,date,row,person,rules,shifts,refuse) {
     const target = day(rest);
     const dow = getDayOfWeekISO(rest);
     if (!editable(db,unit,rest) || !free(rest) || !automatic(target) || target.status !== "T" ||
-        at(rest).length !== 1 || target.sectorId !== row.sectorId || !rule.allowedRestDows.includes(dow) ||
+        at(rest).length !== 1 || target.sectorId !== row.sectorId || !allowed.includes(dow) ||
         !allocation(rest) || ruleAt(rest).id !== rule.id || allocation(rest)?.workPositionId !== allocation(date).workPositionId) continue;
     const shift = shifts[allocation(rest)?.workShiftId];
     if (!shift?.entryTime || !shift.exitBaseTime) continue;
@@ -100,6 +118,33 @@ function candidate(db,unit,date,row,person,rules,shifts,refuse) {
       }
     }
     if (valid && streak <= max) options.push({rest,credit:minutes-300});
+  }
+  // Só deslocar a folga anterior se o sábado trabalhado impedir a convocação.
+  if (!options.length && retry && !leader && max === 5 && rule.allowedRestDows.includes(6)) {
+    const previous = Array.from({length:7},(_,i)=>addDaysISO(date,i-7));
+    const saturday = previous[6];
+    const days = previous.slice(1);
+    const off = days.filter(d=>day(d)?.status === "F");
+    if (off.length === 1 && off[0] !== saturday && ym(off[0]) === ym(date) &&
+        !rule.fixedRestDows.includes(getDayOfWeekISO(off[0])) &&
+        ["F","FECHADO"].includes(day(previous[0])?.status) &&
+        days.every(d=>free(d) && at(d).length === 1 && automatic(day(d)) &&
+          day(d).sectorId === row.sectorId && ["F","T"].includes(day(d).status) &&
+          !day(d).lunchSlot && allocation(d)?.workPositionId === alloc.workPositionId &&
+          allocation(d)?.workShiftId === alloc.workShiftId && ruleAt(d).id === rule.id &&
+          !db.marketCalendarDays.some(c=>c.unitId===unit && c.calendarDate===d))) {
+      const shift = shifts[alloc.workShiftId];
+      if (shift?.entryTime && shift.exitBaseTime && !checkInterjornadaRest({
+        prevShift:shift,currShift:shift,prevStatus:"T",currStatus:"T"
+      }).violated) {
+        const month=ym(date);
+        const changed = entries(db,date).map(e => e.employeeId!==id || e.unitId!==unit ? e :
+          e.workDate===off[0] ? {...e,status:"T"} : e.workDate===saturday ? {...e,status:"F"} : e);
+        const projected = {...db,dailyEntriesByMonth:{...db.dailyEntriesByMonth,[month]:changed}};
+        return candidate(projected,unit,date,row,person,rules,shifts,leader,refuse,false)
+          .map(o=>({...o,move:{from:off[0],to:saturday}}));
+      }
+    }
   }
   return options.length ? options : refuse("Revise jornada, descanso, escala anterior ou ajustes manuais");
 }
@@ -136,12 +181,26 @@ function network() {
   return {connect,fill};
 }
 
+// Sem lançamentos da loja, simular em memória sem criar o mês seguinte.
+function projectNeighbor(db,unit,month,dates,rulesById,shiftsById) {
+  const next = ym(addDaysISO(dates.at(-1).calendarDate,6));
+  if (next===month || entries(db,next).some(e=>e.unitId===unit) ||
+      (header(db,unit,next) && !editable(db,unit,next))) return db;
+  const result = computeUnitMonthGeneration({draft:db,selectedUnitId:unit,selectedYearMonth:next,
+    prevYearMonth:month,rulesById,shiftsById,marketCalendarByDate:planningCalendar(db.units,unit,db.marketCalendarDays,next)});
+  return {...db,monthlySchedules:header(db,unit,next) ? db.monthlySchedules :
+    [...db.monthlySchedules,{unitId:unit,yearMonth:next,status:"DRAFT"}],
+    dailyEntriesByMonth:{...db.dailyEntriesByMonth,[next]:result.balancedAll}};
+}
+
 export function simulateSundays(db,unit,month) {
   const dates = eventDays(db,unit,month);
   if (!dates.length || !editable(db,unit,month)) throw Error("Construa primeiro a escala mensal em rascunho.");
   const rows = entries(db,month).filter(e => e.unitId === unit);
   if (rows.some(e => e.specialSunday?.date?.startsWith(month))) throw Error("Desfaça a distribuição anterior antes de simular novamente.");
   const rules = index(db.scheduleRules), shifts = index(db.workShifts), people = index(db.employees);
+  const original = db;
+  db = projectNeighbor(db,unit,month,dates,rules,shifts);
   const sectors = index(db.sectors);
   const history = new Map();
   for (const [key,list] of Object.entries(db.dailyEntriesByMonth)) {
@@ -153,50 +212,95 @@ export function simulateSundays(db,unit,month) {
     }
   }
   const score = id => [...(history.get(id) || [])].sort();
-  const {connect,fill} = network();
-  const summary = [], choices = [], problems = [];
-  const restNodes = new Set();
+  const summary = [], problems = [], assignments = [];
   const ids = [...new Set(rows.map(e=>e.employeeId))].sort((a,b) =>
     score(a).length-score(b).length || (score(a).at(-1)||"").localeCompare(score(b).at(-1)||"") || a.localeCompare(b));
-  for (const id of ids) connect("start","p:"+id,1);
-  for (const event of dates) {
-    const date = event.calendarDate, demand = event.specialSunday;
-    checkDemand(db,unit,date,demand);
-    const sunday = rows.filter(e => e.workDate === date);
-    if (sunday.some(works)) problems.push(date+" · Já há trabalho lançado. Revise o domingo antes de distribuir.");
-    for (const [sector,needed] of Object.entries(demand)) {
-      const sink = JSON.stringify(["event",sector,date]);
-      const item = {date,sector,name:sectors[sector].name,needed,assigned:0,eligible:0,reasons:{}};
-      summary.push(item);
-      connect(sink,"end",needed);
-      const min = db.unitSectors?.find(s => s.unitId === unit && s.sectorId === sector)?.minDailyCoverage ??
-        sectors[sector].minDailyCoverage ?? 1;
-      for (const row of sunday.filter(e => e.sectorId === sector).sort((a,b)=>a.employeeId.localeCompare(b.employeeId))) {
-        const id = row.employeeId;
-        const options = candidate(db,unit,date,row,people[id],rules,shifts,reason=>{
-          item.reasons[reason]=(item.reasons[reason] || 0)+1;
-          return [];
-        });
-        if (options.length) item.eligible++;
-        for (const {rest,credit} of options) {
-          const node = JSON.stringify(["rest",sector,rest]);
-          if (!restNodes.has(node)) {
-            const count = new Set(entries(db,rest).filter(e => e.unitId === unit && e.workDate === rest &&
-              e.sectorId === sector && works(e) && employed(people[e.employeeId],rest) &&
-              !getUnavailabilityOnDate(db.unavailabilityEvents,e.employeeId,rest)).map(e => e.employeeId)).size;
-            connect(node,sink,Math.max(0,count-min));
-            restNodes.add(node);
+  // Primeiro reserva as folgas dos líderes na origem. A equipe de caixa usa a capacidade restante.
+  for (const leaders of [true,false]) {
+    const {connect,fill} = network();
+    const restNodes = new Map(), choices = [];
+    for (const id of ids) if (!assignments.some(a=>a.id===id)) connect("start","p:"+id,1);
+    for (const event of dates) {
+      const date = event.calendarDate, demand = event.specialSunday;
+      checkDemand(db,unit,date,demand);
+      const sunday = rows.filter(e => e.workDate === date);
+      if (leaders && sunday.some(works)) problems.push(date+" · Já há trabalho lançado. Revise o domingo antes de distribuir.");
+      for (const [sector,needed] of Object.entries(demand)) {
+        if (leadershipSlot(sectors[sector]) !== leaders) continue;
+        const sink = JSON.stringify(["event",sector,date]);
+        const item = {date,sector,name:leaders ? "Liderança" : sectors[sector].name,needed,assigned:0,eligible:0,reasons:{}};
+        summary.push(item);
+        connect(sink,"end",needed);
+        for (const row of sunday) {
+          const role = leaderRole(db,row,sectors);
+          if (leaders ? !role : (role || row.sectorId !== sector)) continue;
+          const source = row.sectorId;
+          const min = db.unitSectors?.find(s => s.unitId === unit && s.sectorId === source)?.minDailyCoverage ??
+            sectors[source].minDailyCoverage ?? 1;
+          const id = row.employeeId;
+          const options = candidate(db,unit,date,row,people[id],rules,shifts,leaders,reason=>{
+            item.reasons[reason]=(item.reasons[reason] || 0)+1;
+            return [];
+          });
+          if (options.length) item.eligible++;
+          for (const {rest,credit,move} of options) {
+            const node = JSON.stringify(["rest",source,rest]);
+            if (!restNodes.has(node)) {
+              const count = new Set(entries(db,rest).filter(e => e.unitId === unit && e.workDate === rest &&
+                e.sectorId === source && works(e) && employed(people[e.employeeId],rest) &&
+                !getUnavailabilityOnDate(db.unavailabilityEvents,e.employeeId,rest)).map(e => e.employeeId)).size;
+              const reserved = assignments.filter(a=>a.source===source && a.rest===rest).length;
+              restNodes.set(node,connect(node,sink,Math.max(0,count-min-reserved)));
+            }
+            const edge = connect("p:"+id,node,move ? 0 : 1);
+            choices.push({edge,item,capacity:restNodes.get(node),assignment:{id,name:people[id].fullName,date,sector,source,role,rest,credit,move,projected:db!==original && ym(rest)!==month}});
           }
-          const edge = connect("p:"+id,node,1);
-          choices.push({edge,item,assignment:{id,name:people[id].fullName,date,sector,rest,credit}});
         }
       }
     }
+    // Tentar primeiro sem trocar nenhuma folga do sábado anterior.
+    fill();
+    for (const c of choices) if (c.assignment.move) c.edge.cap = 1;
+    fill();
+    // Redistribuir as compensações para não concentrá-las na segunda-feira.
+    const loads = new Map();
+    const selected = choices.filter(c=>c.edge.reverse.cap);
+    for (const c of selected) loads.set(c.capacity,(loads.get(c.capacity)||0)+1);
+    for (const c of selected) {
+      const options = choices.filter(o=>o.item===c.item && o.assignment.id===c.assignment.id &&
+        o.capacity.cap>0 && (loads.get(o.capacity)||0)+1<loads.get(c.capacity));
+      options.sort((a,b)=>(loads.get(a.capacity)||0)-(loads.get(b.capacity)||0) || b.capacity.cap-a.capacity.cap);
+      const best = options[0] || c;
+      if (best !== c) {
+        c.capacity.cap++; best.capacity.cap--;
+        loads.set(c.capacity,loads.get(c.capacity)-1);
+        loads.set(best.capacity,(loads.get(best.capacity)||0)+1);
+      }
+      const {item,assignment}=best;
+      if (assignment.projected) {
+        assignment.week = entries(db,assignment.rest).filter(r=>r.unitId===unit &&
+          r.employeeId===assignment.id && r.workDate<=addDaysISO(assignment.date,6) &&
+          ["T","F"].includes(r.status) && automatic(r))
+          .map(r=>({workDate:r.workDate,status:r.status,workPositionId:r.workPositionId}));
+      }
+      item.assigned++; assignments.push(assignment);
+    }
   }
-  fill();
-  const assignments = [];
-  for (const {edge,item,assignment} of choices) if (edge.reverse.cap) {
-    item.assigned++; assignments.push(assignment);
+  // Conferir em conjunto a cobertura do sábado e das compensações.
+  const removed = new Map();
+  for (const a of assignments) {
+    for (const d of [a.rest,a.move?.to].filter(Boolean)) {
+      const key = a.source+"|"+d;
+      if (!removed.has(key)) removed.set(key,new Set());
+      const ids = removed.get(key);
+      ids.add(a.id);
+      const min = db.unitSectors?.find(s=>s.unitId===unit && s.sectorId===a.source)?.minDailyCoverage ??
+        sectors[a.source].minDailyCoverage ?? 1;
+      const working = new Set(entries(db,d).filter(e=>e.unitId===unit && e.sectorId===a.source &&
+        e.workDate===d && works(e) && !ids.has(e.employeeId) && employed(people[e.employeeId],d) &&
+        !getUnavailabilityOnDate(db.unavailabilityEvents,e.employeeId,d)).map(e=>e.employeeId));
+      if (working.size < min) problems.push(d+" · "+sectors[a.source].name+" ficaria abaixo do mínimo.");
+    }
   }
   for (const s of summary) {
     if (!s.eligible && !Object.keys(s.reasons).length) s.reasons["Nenhum lançamento no setor"] = 1;
@@ -236,11 +340,13 @@ export function applySundays(db,unit,month,preview) {
   if (!plan.complete || JSON.stringify(plan) !== JSON.stringify(preview))
     throw Error("Distribuição incompleta ou alterada. Simule novamente.");
   const affected = new Map();
-  for (const {id,date,rest,credit} of plan.assignments) {
-    for (const d of [date,rest]) {
+  for (const {id,date,rest,credit,sector,role,move,projected,week} of plan.assignments) {
+    for (const d of [date,projected ? null : rest,move?.from,move?.to].filter(Boolean)) {
       const row = entries(db,d).find(e => e.employeeId === id && e.unitId === unit && e.workDate === d);
-      row.specialSunday = {date,rest,credit,original:{status:row.status,origin:row.origin,lunchSlot:row.lunchSlot}};
-      row.status = d === date ? "MEIO_EXP" : "F";
+      const prior = {status:row.status,origin:row.origin,lunchSlot:row.lunchSlot};
+      if (d === move?.from || d === move?.to) row.sundayMove = {date,original:prior};
+      else row.specialSunday = {date,rest,credit,sector,role,move,projected,week,original:prior};
+      row.status = d === date ? "MEIO_EXP" : d === move?.from ? "T" : "F";
       row.origin = "AUTO_GENERATED";
       row.lunchSlot = null;
       if (!affected.has(ym(d))) affected.set(ym(d),new Set());
@@ -253,11 +359,13 @@ export function applySundays(db,unit,month,preview) {
 export function undoSundays(db,unit,month) {
   const affected = new Map();
   const rows = Object.values(db.dailyEntriesByMonth).flat().filter(r =>
-    r.unitId === unit && r.specialSunday?.date?.startsWith(month));
+    r.unitId === unit && (r.specialSunday || r.sundayMove)?.date?.startsWith(month));
   if (!editable(db,unit,month) || rows.some(r => !editable(db,unit,r.workDate))) throw Error("A distribuição envolve uma competência protegida.");
   for (const row of rows) {
-    const {date,original} = row.specialSunday;
-    if (row.status === (date === row.workDate ? "MEIO_EXP" : "F")) Object.assign(row,original);
+    const {date,original} = row.specialSunday || row.sundayMove;
+    const expected = row.sundayMove ? (original.status === "F" ? "T" : "F") : date === row.workDate ? "MEIO_EXP" : "F";
+    if (row.status === expected) Object.assign(row,original);
+    delete row.sundayMove;
     delete row.specialSunday;
     const key = ym(row.workDate);
     if (!affected.has(key)) affected.set(key,new Set());
@@ -267,10 +375,11 @@ export function undoSundays(db,unit,month) {
 }
 
 export function sundayLabel(row) {
+  if (row?.sundayMove) return "Rodízio para o domingo de "+row.sundayMove.date;
   const s = row?.specialSunday;
   if (!s) return "";
   if (row.workDate === s.date && row.status === "MEIO_EXP")
-    return "Domingo especial 07:00–12:00 · Folga "+s.rest+" · Abono RH "+Math.floor(s.credit/60)+"h"+String(s.credit%60).padStart(2,"0");
+    return (s.role ? "Liderança · " : "")+"Domingo especial 07:00–12:00 · Folga "+s.rest+" · Abono RH "+Math.floor(s.credit/60)+"h"+String(s.credit%60).padStart(2,"0");
   return row.status === "F" ? "Folga compensatória de "+s.date : "";
 }
 
@@ -280,8 +389,8 @@ export function protectSundays(before,after,spec) {
       spec.action === "DESFAZER_DOMINGOS_ESPECIAIS") return;
   for (const list of Object.values(before.dailyEntriesByMonth || {})) {
     for (const r of list) {
-      if (!r.specialSunday) continue;
-      const date = r.specialSunday.date;
+      if (!r.specialSunday && !r.sundayMove) continue;
+      const date = (r.specialSunday || r.sundayMove).date;
       if (spec.module === "CALENDARIO_MERCADO") {
         const find = db => db.marketCalendarDays.find(c => c.unitId === r.unitId && c.calendarDate === date);
         if (JSON.stringify(find(before)) !== JSON.stringify(find(after)))
@@ -290,7 +399,7 @@ export function protectSundays(before,after,spec) {
         const next = entries(after,r.workDate).find(e => e.employeeId === r.employeeId &&
           e.unitId === r.unitId && e.workDate === r.workDate);
         if (next?.status !== r.status || next?.lunchSlot !== r.lunchSlot ||
-            JSON.stringify(next?.specialSunday) !== JSON.stringify(r.specialSunday))
+            JSON.stringify(next?.specialSunday || next?.sundayMove) !== JSON.stringify(r.specialSunday || r.sundayMove))
           throw Error("Desfaça a distribuição dos domingos antes de modificar jornadas ou folgas vinculadas.");
       }
     }

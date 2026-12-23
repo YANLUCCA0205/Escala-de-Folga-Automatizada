@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { getDayOfWeekISO, listDatesInYearMonth } from "../domain/scheduleEngine.js";
 import { planMultiUnitCalendarSave, applyMultiUnitCalendarSaveToDraft } from "../domain/calendarVisuals.js";
-import { eventDays, isMainStore, checkDemand, simulateSundays, applySundays, undoSundays } from "../domain/specialSunday.js";
+import { leadershipSlot, eventDays, isMainStore, checkDemand, simulateSundays, applySundays, undoSundays } from "../domain/specialSunday.js";
 import CompetencePicker from "../ui/CompetencePicker.jsx";
 import "./specialSundays.css";
 
@@ -61,7 +61,7 @@ export function SundayCalendar({db,unit,initialMonth,profile,permissions,onMutat
       })}</div>
     <p>Informe a quantidade por setor para cada domingo marcado. Em branco, o setor permanece fechado.
       Para editar uma data programada, selecione apenas ela. Salvar substitui as quantidades das datas marcadas.</p>
-    <div className="sun-fields">{sectors.map(s=><label key={s.id}>{s.name}
+    <div className="sun-fields">{sectors.map(s=><label key={s.id}>{leadershipSlot(s) ? "Liderança · Caixa e Administrativo" : s.name}
       <input type="number" min="1" step="1" placeholder="—" value={targets[s.id] ?? ""}
         onChange={e=>setTargets({...targets,[s.id]:e.target.value})}/></label>)}</div>
     <div className="sun-row"><button disabled={busy || !dates.length} onClick={save}>Salvar programação</button>
@@ -88,7 +88,7 @@ export function SundayPlanning({db,unit,month,onMutateDb,allowed}) {
       await onMutateDb({permission:"RECALCULATE_PROJECTIONS",module:"ESCALA_MENSAL",
         action:undo?"DESFAZER_DOMINGOS_ESPECIAIS":"APLICAR_DOMINGOS_ESPECIAIS",entityType:"MONTHLY_SCHEDULE",
         entityId:unit+"_"+month,unitId:unit,yearMonth:month,summary:(undo?"Desfeita":"Aplicada")+" distribuição de domingos · "+month,
-        afterState:{dates:events.map(e=>e.calendarDate),distribution:undo?[]:preview.assignments.map(a=>({id:a.id,date:a.date,rest:a.rest,credit:a.credit}))},
+        afterState:{dates:events.map(e=>e.calendarDate),distribution:undo?[]:preview.assignments.map(a=>({id:a.id,date:a.date,rest:a.rest,credit:a.credit,sector:a.sector,role:a.role,move:a.move,projected:a.projected}))},
         updater:draft=>undo?undoSundays(draft,unit,month):applySundays(draft,unit,month,preview)});
       setPreview(null);setMessage(undo?"Distribuição desfeita.":"Distribuição aplicada ao rascunho.");
     } catch(e){setMessage(e.message);} finally {setBusy(false);}
@@ -98,6 +98,8 @@ export function SundayPlanning({db,unit,month,onMutateDb,allowed}) {
       {canApply && (rows.length ? <button disabled={busy} onClick={()=>commit(true)}>Desfazer distribuição</button> :
         <button onClick={simulate}>Simular distribuição</button>)}</div>
     {!canApply && !rows.length && <p>A distribuição exige um rascunho construído e permissão de recálculo.</p>}
+    {preview?.assignments.some(a=>a.projected) && !rows.length &&
+      <p>As folgas do mês seguinte serão reservadas e incluídas quando a escala for construída.</p>}
     {preview && !rows.length && <>
       {preview.summary.map(s=><div key={s.date+s.sector}>
         <p>{short(s.date)} · {s.name} · <b>{s.assigned} de {s.needed}</b> · {s.eligible} elegíveis</p>
@@ -110,7 +112,8 @@ export function SundayPlanning({db,unit,month,onMutateDb,allowed}) {
     {(preview || rows.length>0) && <p>DE · Domingo especial de 07h às 12h. FC · Folga compensatória. Abono calculado sobre a jornada contratual substituída.</p>}
     {(preview || rows.length>0) && <div className="sun-table"><table><thead><tr><th>Colaborador</th><th>Domingo</th><th>Folga</th><th>Abono RH</th></tr></thead>
       <tbody>{(rows.length ? rows.map(r=>({...r.specialSunday,id:r.employeeId,name:db.employees.find(e=>e.id===r.employeeId)?.fullName})) : preview.assignments)
-        .map(a=><tr key={a.id+a.date}><td>{a.name}</td><td>{short(a.date)}</td><td>{short(a.rest)}</td><td>{hours(a.credit)}</td></tr>)}</tbody>
+        .map(a=><tr key={a.id+a.date}><td>{a.name}{a.role && <strong> · Liderança ({a.role})</strong>}</td><td>{short(a.date)}</td>
+          <td>{short(a.rest)}{a.move && <small> · Folga de {short(a.move.from)} para {short(a.move.to)}</small>}</td><td>{hours(a.credit)}</td></tr>)}</tbody>
     </table></div>}
     {preview && !rows.length && <div className="sun-row"><button disabled={busy || !canApply || !preview.complete} onClick={()=>commit(false)}>Aplicar ao rascunho</button>
       <button onClick={()=>setPreview(null)}>Cancelar</button></div>}
