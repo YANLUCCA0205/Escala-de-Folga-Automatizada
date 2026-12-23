@@ -83,3 +83,33 @@ test("Rateio duplicado não infla postos próprios nem ativa pessoa em outra loj
   assert.equal(data.total.planned,0);
   assert.equal(staffing(db,"c",date).total.shared,0);
 });
+
+test("Domingo fechado não gera falta. Fiscal convocado cobre apenas a liderança", () => {
+  const db=fixture();
+  db.units=[{id:"a",name:"LOJA 01"}];
+  db.sectors.push({id:"l",name:"ADMINISTRATIVO OPERACIONAL"});
+  db.unitSectors.push({sectorId:"l",unitId:"a"});
+  const day=()=>coverage(db,"a",[date]).days[0];
+  assert.equal(day().closed,true);
+  assert.equal(day().critical,null);
+  db.marketCalendarDays=[{unitId:"a",calendarDate:date,specialSunday:{l:1},openingMode:"HALF_DAY"}];
+  db.dailyEntriesByMonth[month][0].specialSunday={sector:"l"};
+  assert.equal(day().scheduled,1);
+  assert.deepEqual(day().cells,[{closed:true},{working:1,min:1,deficit:0,leader:true}]);
+  db.marketCalendarDays[0].specialSunday.s=2;
+  assert.equal(day().deficit,2);
+});
+
+test("Rateio legado respeita empresa, acesso e lista explícita",()=>{
+  const db=fixture();
+  db.units=["a","b"].map(id=>({id,companyId:"c"}));
+  const post={id:"t",unitId:"b",isSharedRateio:true};
+  db.workPositions.push(post);
+  assert.equal(staffing(db,"a",date).total.shared,1);
+  assert.equal(staffing(db,"a",date,[db.units[0]]).total.shared,0);
+  post.authorizedUnitIds=["b"];
+  assert.equal(staffing(db,"a",date).total.shared,0);
+  delete post.authorizedUnitIds;
+  db.units[1].companyId="d";
+  assert.equal(staffing(db,"a",date).total.shared,0);
+});
