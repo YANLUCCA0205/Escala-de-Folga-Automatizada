@@ -493,9 +493,17 @@ export default function RulesShiftsAndCalendarModule({
       ? [selectedUnitId]
       : effectiveSelectedCalUnitIds;
 
-    if (new Date(calDate+"T12:00:00Z").getUTCDay() === 0 && calMode !== "CLOSED" &&
-        db.units.some(u => targetUnits.includes(u.id) && (isMainStore(u) || /^LOJA_0[23]$/.test(u.id)))) {
-      setCalFormError("Para abrir no domingo, use Domingo especial na Loja 01. As demais lojas ficam fechadas.");
+    if (
+      new Date(calDate + "T12:00:00Z").getUTCDay() === 0 &&
+      calMode !== "CLOSED" &&
+      db.units.some(
+        (u) =>
+          targetUnits.includes(u.id) &&
+          !isMainStore(u) &&
+          (/^LOJA_0[23]$/.test(u.id) || /^(?:LOJA|LJ)[ _-]*0?[23](?:\s|$)/i.test(u.name || u.code || ""))
+      )
+    ) {
+      setCalFormError("Aos domingos, apenas a Loja 01 abre. As demais lojas permanecem fechadas.");
       return;
     }
     if (db.marketCalendarDays.some(c=>c.specialSunday && c.calendarDate===calDate && targetUnits.includes(c.unitId))) {

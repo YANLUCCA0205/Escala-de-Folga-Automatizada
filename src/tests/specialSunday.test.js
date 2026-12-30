@@ -101,14 +101,14 @@ import { planningCalendar } from "../domain/specialSunday.js";
 import { computeUnitMonthGeneration } from "../domain/scheduleOperations.js";
 import { splitDatabaseIntoPartitions, assembleDatabaseFromPartitions } from "../services/partitionCodec.js";
 
-test("Domingos · geração 5x2 e calendário sem recorrência nas três lojas",()=>{
+test("Domingos · geração 5x2 e calendário sem recorrência (Loja 01 aberta, Loja 02 e 03 fechadas)",()=>{
   const db=fixture();
   db.units.push({id:"LOJA_03"});
   for (const a of db.allocations) a.sectorId=db.workPositions.find(p=>p.id===a.workPositionId).sectorId;
   const calendar = id=>planningCalendar(db.units,id,db.marketCalendarDays,month);
   assert.equal(calendar("LOJA_02")[sunday].openingMode,"CLOSED");
   assert.equal(calendar("LOJA_03")[last].openingMode,"CLOSED");
-  assert.equal(calendar(unit)["2027-01-10"].openingMode,"CLOSED");
+  assert.equal(calendar(unit)["2027-01-10"],undefined);
   assert.equal(calendar(unit)[sunday].openingMode,"HALF_DAY");
   const result=computeUnitMonthGeneration({draft:db,selectedUnitId:unit,selectedYearMonth:month,
     prevYearMonth:"2026-12",rulesById:table(db.scheduleRules),shiftsById:table(db.workShifts),

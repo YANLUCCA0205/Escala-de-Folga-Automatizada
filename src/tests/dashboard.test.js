@@ -84,14 +84,16 @@ test("Rateio duplicado não infla postos próprios nem ativa pessoa em outra loj
   assert.equal(staffing(db,"c",date).total.shared,0);
 });
 
-test("Domingo fechado não gera falta. Fiscal convocado cobre apenas a liderança", () => {
+test("Domingo fechado (Loja 02) não gera falta. Loja 01 abre e fiscal convocado cobre apenas a liderança", () => {
   const db=fixture();
-  db.units=[{id:"a",name:"LOJA 01"}];
+  db.units=[{id:"a",name:"LOJA 01"},{id:"b",name:"LOJA 02"}];
   db.sectors.push({id:"l",name:"ADMINISTRATIVO OPERACIONAL"});
   db.unitSectors.push({sectorId:"l",unitId:"a"});
+  const closedDay=coverage(db,"b",[date]).days[0];
+  assert.equal(closedDay.closed,true);
+  assert.equal(closedDay.critical,null);
   const day=()=>coverage(db,"a",[date]).days[0];
-  assert.equal(day().closed,true);
-  assert.equal(day().critical,null);
+  assert.equal(day().closed,false);
   db.marketCalendarDays=[{unitId:"a",calendarDate:date,specialSunday:{l:1},openingMode:"HALF_DAY"}];
   db.dailyEntriesByMonth[month][0].specialSunday={sector:"l"};
   assert.equal(day().scheduled,1);

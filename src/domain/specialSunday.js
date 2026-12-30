@@ -407,14 +407,16 @@ export function protectSundays(before,after,spec) {
 }
 
 // Calendário derivado para o planejamento. Não cria eventos recorrentes no banco.
+// Por decisão da diretoria, somente a Loja 01 abre aos domingos; Loja 02 e Loja 03 permanecem fechadas.
 export function planningCalendar(units,unit,calendar,month) {
   const store = units?.find(u => u.id === unit);
   const byDate = Object.fromEntries((calendar || []).filter(c => c.unitId === unit)
     .map(c => [c.calendarDate,c]));
-  if (!store || !(isMainStore(store) || /^LOJA_0[23]$/.test(unit) ||
+  if (!store || isMainStore(store)) return byDate;
+  if (!(/^LOJA_0[23]$/.test(unit) ||
       /^(?:LOJA|LJ)[ _-]*0?[23](?:\s|$)/i.test(store.name || store.code || ""))) return byDate;
   for (let d=month+"-01";d.startsWith(month);d=addDaysISO(d,1)) {
-    if (getDayOfWeekISO(d) !== 0 || (byDate[d]?.specialSunday && isMainStore(store))) continue;
+    if (getDayOfWeekISO(d) !== 0) continue;
     byDate[d] = {...byDate[d],unitId:unit,calendarDate:d,dayType:"SUNDAY",
       openingMode:"CLOSED",sundayRest:true,requiresLunchScale:false};
   }
