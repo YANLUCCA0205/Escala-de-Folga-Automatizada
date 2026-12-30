@@ -11,6 +11,7 @@ import {
   validateCalendarMutation,
   validateRuleAssignmentMutation,
   planBulkSectorRuleAssignment,
+  applyRuleAssignmentsWithSplit,
 } from "../domain/businessRulesValidator.js";
 import { sortSectorsPtBr } from "../domain/sectorSort.js";
 import {
@@ -191,7 +192,7 @@ export default function RulesShiftsAndCalendarModule({
 
   const bulkRulePreview = useMemo(() => {
     if (!ovBulkMode) {
-      return { eligible: [], blocked: [], affectedUnitIds: [], totalMatched: 0 };
+      return { eligible: [], blocked: [], affectedUnitIds: [], totalMatched: 0, overlappingCount: 0 };
     }
     return planBulkSectorRuleAssignment({
       employees: db.employees || [],
@@ -203,6 +204,7 @@ export default function RulesShiftsAndCalendarModule({
       sectorId: ovBulkSectorId,
       effectiveFrom: ovFromDate,
       effectiveTo: ovToDate || null,
+      allowOverlapReplace: true,
     });
   }, [
     ovBulkMode,
@@ -816,14 +818,8 @@ export default function RulesShiftsAndCalendarModule({
       }
 
       const stamp = nowTimestamp();
-      const newAssignments = bulkRulePreview.eligible.map((item, idx) => ({
-        id: `RA_${item.employee.id}_${stamp}_${idx}`,
-        employeeId: item.employee.id,
-        unitId: item.unitId,
-        ruleId: ovRuleId,
-        effectiveFrom: ovFromDate,
-        effectiveTo: ovToDate || null,
-      }));
+      const eligibleCount = bulkRulePreview.eligible.length;
+      const adjustedCount = bulkRulePreview.overlappingCount || 0;
       const sectorObj = (db.sectors || []).find((s) => s.id === ovBulkSectorId);
       const sectorLabel = sectorObj?.name || ovBulkSectorId;
       const affectedUnitIds = bulkRulePreview.affectedUnitIds;
@@ -841,14 +837,23 @@ export default function RulesShiftsAndCalendarModule({
           entityId: `BULK_${ovBulkSectorId}_${ovFromDate}_${stamp}`,
           unitId: affectedUnitIds[0],
           unitIds: affectedUnitIds,
-          summary: `Vigência em massa da regra ${rule?.code} aplicada a ${newAssignments.length} colaborador(es) do setor ${sectorLabel} (${unitNames}) a partir de ${ovFromDate}${ovToDate ? ` até ${ovToDate}` : ""}${skippedCount > 0 ? ` (${skippedCount} ignorado(s) por conflito)` : ""}.`,
+          summary: `Vigência em massa da regra ${rule?.code} aplicada a ${eligibleCount} colaborador(es) do setor ${sectorLabel} (${unitNames}) a partir de ${ovFromDate}${ovToDate ? ` até ${ovToDate}` : ""}${adjustedCount > 0 ? ` (${adjustedCount} vigência(s) anterior(es) ajustada(s))` : ""}${skippedCount > 0 ? ` (${skippedCount} ignorado(s) por bloqueio)` : ""}.`,
           updater: (draft) => {
-            draft.ruleAssignments = draft.ruleAssignments || [];
-            draft.ruleAssignments.push(...newAssignments);
+            const { ruleAssignments: nextAssignments } = applyRuleAssignmentsWithSplit(
+              draft.ruleAssignments || [],
+              bulkRulePreview.eligible,
+              {
+                ruleId: ovRuleId,
+                effectiveFrom: ovFromDate,
+                effectiveTo: ovToDate || null,
+                stamp,
+              }
+            );
+            draft.ruleAssignments = nextAssignments;
           },
         });
         onNotify?.(
-          `Regra ${rule?.code || ""} aplicada a ${newAssignments.length} colaborador(es) do setor ${sectorLabel}${skippedCount > 0 ? ` (${skippedCount} ignorado(s) por conflito ou escala publicada)` : ""}.`,
+          `Regra ${rule?.code || ""} aplicada a ${eligibleCount} colaborador(es) do setor ${sectorLabel}${adjustedCount > 0 ? ` (${adjustedCount} vigência(s) anterior(es) ajustada(s) automaticamente)` : ""}${skippedCount > 0 ? ` · ${skippedCount} ignorado(s) por escala publicada/bloqueio` : ""}.`,
           "ok"
         );
       } catch (err) {
@@ -2099,13 +2104,24 @@ export default function RulesShiftsAndCalendarModule({
                         <strong>
                           {db.scheduleRules.find((r) => r.id === ovRuleId)?.code || ""}
                         </strong>
+                        {bulkRulePreview.overlappingCount > 0 && (
+                          <>
+                            {" "}
+                            (<strong>{bulkRulePreview.overlappingCount}</strong> com vigência
+                            anterior ajustada automaticamente
+                            {ovToDate
+                              ? `, retornando à regra anterior após ${ovToDate.split("-").reverse().join("/")}`
+                              : ""}
+                            )
+                          </>
+                        )}
                         {bulkRulePreview.blocked.length > 0 && (
                           <>
                             {" · "}
                             <strong style={{ color: "#B45309" }}>
                               {bulkRulePreview.blocked.length}
                             </strong>{" "}
-                            ignorado(s) por conflito ou escala publicada
+                            ignorado(s) por bloqueio ou escala publicada
                           </>
                         )}
                         .

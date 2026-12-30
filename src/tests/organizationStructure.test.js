@@ -22,7 +22,10 @@ import {
 } from "../domain/scheduleEngine.js";
 import { buildSchedulePrintDocument } from "../domain/schedulePrintDocument.js";
 import { generateSchedulePdfBytes } from "../domain/schedulePdfExporter.js";
-import { planBulkSectorRuleAssignment } from "../domain/businessRulesValidator.js";
+import {
+  planBulkSectorRuleAssignment,
+  applyRuleAssignmentsWithSplit,
+} from "../domain/businessRulesValidator.js";
 import {
   splitDatabaseIntoPartitions,
   assembleDatabaseFromPartitions,
@@ -579,7 +582,7 @@ test("ORG-05: Aplicação em massa de regra filtra por lojas e setor, deduplica 
     { id: "RA2", employeeId: "E2", unitId: "U1", ruleId: "R1", effectiveFrom: "2026-12-01", effectiveTo: null },
   ];
 
-  // Sem escala publicada em U1/U2
+  // Modo em massa (allowOverlapReplace: true por padrão) ajusta automaticamente vigências anteriores
   const plan = planBulkSectorRuleAssignment({
     employees,
     allocations,
@@ -593,14 +596,49 @@ test("ORG-05: Aplicação em massa de regra filtra por lojas e setor, deduplica 
   });
   assert.deepEqual(
     plan.eligible.map((item) => item.employee.id),
-    ["E1", "E3", "E7"]
+    ["E1", "E2", "E3", "E7"]
   );
+  assert.equal(plan.overlappingCount, 1);
+  assert.equal(plan.blocked.length, 0);
+  assert.equal(plan.totalMatched, 4);
+
+  // Split automático: encerra E2 na véspera (2026-12-31), aplica R_DOM em jan/2027 e restaura R1 em 2027-02-01
+  const split = applyRuleAssignmentsWithSplit(ruleAssignments, plan.eligible, {
+    ruleId: "R_DOM",
+    effectiveFrom: "2027-01-01",
+    effectiveTo: "2027-01-31",
+    stamp: 1000,
+  });
+  const e2Timeline = split.ruleAssignments
+    .filter((ra) => ra.employeeId === "E2")
+    .sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
   assert.deepEqual(
-    plan.blocked.map((item) => item.employee.id),
+    e2Timeline.map((ra) => [ra.ruleId, ra.effectiveFrom, ra.effectiveTo]),
+    [
+      ["R1", "2026-12-01", "2026-12-31"],
+      ["R_DOM", "2027-01-01", "2027-01-31"],
+      ["R1", "2027-02-01", null],
+    ]
+  );
+
+  // Modo estrito opcional continua bloqueando sobreposição
+  const strictPlan = planBulkSectorRuleAssignment({
+    employees,
+    allocations,
+    workPositions: [],
+    ruleAssignments,
+    monthlySchedules: [],
+    unitIds: ["U1", "U2"],
+    sectorId: "CAIXA",
+    effectiveFrom: "2027-01-01",
+    effectiveTo: "2027-01-31",
+    allowOverlapReplace: false,
+  });
+  assert.deepEqual(
+    strictPlan.blocked.map((item) => item.employee.id),
     ["E2"]
   );
-  assert.equal(plan.blocked[0].code, "OVERLAPPING_RULE_ASSIGNMENT");
-  assert.equal(plan.totalMatched, 4);
+  assert.equal(strictPlan.blocked[0].code, "OVERLAPPING_RULE_ASSIGNMENT");
 
   // Com escala publicada em U2
   const planWithPub = planBulkSectorRuleAssignment({

@@ -419,6 +419,7 @@ export function validateRuleAssignmentMutation({
   existingAssignments = [],
   allocations = [],
   monthlySchedules = [],
+  allowOverlapReplace = false,
 }) {
   const errors = [];
   const warnings = [];
@@ -434,15 +435,24 @@ export function validateRuleAssignmentMutation({
       message: `A vigência da regra (${effectiveFrom}) não pode ser anterior à admissão (${employee.hireDate}).`,
     });
   }
+  let hasOverlap = false;
   const endCheck = effectiveTo || "9999-12-31";
   for (const ra of existingAssignments || []) {
     if (ra.employeeId !== employee?.id) continue;
     const raEnd = ra.effectiveTo || "9999-12-31";
     if (ra.effectiveFrom <= endCheck && effectiveFrom <= raEnd) {
-      errors.push({
-        code: "OVERLAPPING_RULE_ASSIGNMENT",
-        message: `A vigência informada sobrepõe outra atribuição de regra (${ra.effectiveFrom}${ra.effectiveTo ? ` até ${ra.effectiveTo}` : " em diante"}).`,
-      });
+      hasOverlap = true;
+      if (allowOverlapReplace) {
+        warnings.push({
+          code: "OVERLAPPING_WILL_ADJUST",
+          message: `A vigência anterior (${ra.effectiveFrom}${ra.effectiveTo ? ` até ${ra.effectiveTo}` : " em diante"}) será ajustada automaticamente.`,
+        });
+      } else {
+        errors.push({
+          code: "OVERLAPPING_RULE_ASSIGNMENT",
+          message: `A vigência informada sobrepõe outra atribuição de regra (${ra.effectiveFrom}${ra.effectiveTo ? ` até ${ra.effectiveTo}` : " em diante"}).`,
+        });
+      }
       break;
     }
   }
@@ -465,7 +475,71 @@ export function validateRuleAssignmentMutation({
       });
     }
   }
-  return { ok: errors.length === 0, errors, warnings };
+  return { ok: errors.length === 0, errors, warnings, hasOverlap };
+}
+
+/**
+ * Aplica uma lista de atribuições de regra em lote preservando continuidade
+ * histórica sem sobreposição: encerra trechos anteriores na véspera e, quando
+ * `effectiveTo` é informado, reabre automaticamente a regra anterior no dia seguinte.
+ */
+export function applyRuleAssignmentsWithSplit(
+  existingAssignments = [],
+  eligibleItems = [],
+  { ruleId, effectiveFrom, effectiveTo = null, stamp = 0 }
+) {
+  const targetByEmpId = new Map(eligibleItems.map((item, idx) => [item.employee.id, { item, idx }]));
+  const endCheck = effectiveTo || "9999-12-31";
+  const prevDay = addDaysISO(effectiveFrom, -1);
+  const nextDay = effectiveTo ? addDaysISO(effectiveTo, 1) : null;
+  const nextList = [];
+
+  for (const ra of existingAssignments || []) {
+    const hit = targetByEmpId.get(ra.employeeId);
+    if (!hit) {
+      nextList.push(ra);
+      continue;
+    }
+
+    const raEnd = ra.effectiveTo || "9999-12-31";
+    const overlaps = ra.effectiveFrom <= endCheck && effectiveFrom <= raEnd;
+    if (!overlaps) {
+      nextList.push(ra);
+      continue;
+    }
+
+    if (ra.effectiveFrom < effectiveFrom) {
+      nextList.push({ ...ra, effectiveTo: prevDay });
+      if (effectiveTo && (!ra.effectiveTo || ra.effectiveTo > effectiveTo)) {
+        nextList.push({
+          ...ra,
+          id: `RA_${ra.employeeId}_${stamp}_${hit.idx}_RET`,
+          effectiveFrom: nextDay,
+          effectiveTo: ra.effectiveTo,
+        });
+      }
+    } else if (effectiveTo && (!ra.effectiveTo || ra.effectiveTo > effectiveTo)) {
+      nextList.push({ ...ra, effectiveFrom: nextDay });
+    }
+    // Caso contrário, o registro anterior fica totalmente contido no novo período e é substituído.
+  }
+
+  const created = [];
+  for (let idx = 0; idx < eligibleItems.length; idx += 1) {
+    const item = eligibleItems[idx];
+    const newRa = {
+      id: `RA_${item.employee.id}_${stamp}_${idx}`,
+      employeeId: item.employee.id,
+      unitId: item.unitId,
+      ruleId,
+      effectiveFrom,
+      effectiveTo: effectiveTo || null,
+    };
+    created.push(newRa);
+    nextList.push(newRa);
+  }
+
+  return { ruleAssignments: nextList, created };
 }
 
 /**
@@ -482,9 +556,10 @@ export function planBulkSectorRuleAssignment({
   sectorId,
   effectiveFrom,
   effectiveTo = null,
+  allowOverlapReplace = true,
 }) {
   if (!sectorId || !isValidISODate(effectiveFrom) || !Array.isArray(unitIds) || unitIds.length === 0) {
-    return { eligible: [], blocked: [], affectedUnitIds: [], totalMatched: 0 };
+    return { eligible: [], blocked: [], affectedUnitIds: [], totalMatched: 0, overlappingCount: 0 };
   }
 
   const unitSet = new Set(unitIds.filter(Boolean));
@@ -518,6 +593,7 @@ export function planBulkSectorRuleAssignment({
 
   const eligible = [];
   const blocked = [];
+  let overlappingCount = 0;
 
   for (const item of matchedByEmp.values()) {
     const check = validateRuleAssignmentMutation({
@@ -528,9 +604,11 @@ export function planBulkSectorRuleAssignment({
       existingAssignments: ruleAssignments,
       allocations,
       monthlySchedules,
+      allowOverlapReplace,
     });
     if (check.ok) {
-      eligible.push(item);
+      if (check.hasOverlap) overlappingCount += 1;
+      eligible.push({ ...item, willAdjustExisting: Boolean(check.hasOverlap) });
     } else {
       blocked.push({
         ...item,
@@ -553,6 +631,7 @@ export function planBulkSectorRuleAssignment({
     blocked,
     affectedUnitIds,
     totalMatched: eligible.length + blocked.length,
+    overlappingCount,
   };
 }
 
