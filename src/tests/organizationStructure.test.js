@@ -22,6 +22,7 @@ import {
 } from "../domain/scheduleEngine.js";
 import { buildSchedulePrintDocument } from "../domain/schedulePrintDocument.js";
 import { generateSchedulePdfBytes } from "../domain/schedulePdfExporter.js";
+import { planBulkSectorRuleAssignment } from "../domain/businessRulesValidator.js";
 import {
   splitDatabaseIntoPartitions,
   assembleDatabaseFromPartitions,
@@ -552,4 +553,71 @@ test("ORG-04: Posto RATEIO único é compartilhado entre 3 unidades sem duplica�
   assert.equal(docLj03.unitCnpj, "");
   assert.ok(docLj03.unitFiscalLabel.includes("CNPJ não informado"));
   assert.equal(docLj03.unitFiscalLabel.includes("11.111.111/0001-11"), false);
+});
+
+test("ORG-05: Aplicação em massa de regra filtra por lojas e setor, deduplica e separa conflitos/publicadas", () => {
+  const employees = [
+    { id: "E1", fullName: "Ana Caixa", hireDate: "2025-01-01", homeUnitId: "U1" },
+    { id: "E2", fullName: "Bia Caixa Conflito", hireDate: "2025-01-01", homeUnitId: "U1" },
+    { id: "E3", fullName: "Clara Caixa Loja2", hireDate: "2025-01-01", homeUnitId: "U2" },
+    { id: "E4", fullName: "Dani Acougue", hireDate: "2025-01-01", homeUnitId: "U1" },
+    { id: "E5", fullName: "Eva Caixa Loja3", hireDate: "2025-01-01", homeUnitId: "U3" },
+    { id: "E6", fullName: "Fabi Desligada", hireDate: "2025-01-01", terminationDate: "2026-12-15", homeUnitId: "U1" },
+    { id: "E7", fullName: "Gabi Loja2 Publicada", hireDate: "2025-01-01", homeUnitId: "U2" },
+  ];
+  const allocations = [
+    { id: "A1", employeeId: "E1", unitId: "U1", sectorId: "CAIXA", startDate: "2025-01-01", endDate: null },
+    { id: "A1_DUP", employeeId: "E1", unitId: "U2", sectorId: "CAIXA", startDate: "2025-01-01", endDate: null },
+    { id: "A2", employeeId: "E2", unitId: "U1", sectorId: "CAIXA", startDate: "2025-01-01", endDate: null },
+    { id: "A3", employeeId: "E3", unitId: "U2", sectorId: "CAIXA", startDate: "2025-01-01", endDate: null },
+    { id: "A4", employeeId: "E4", unitId: "U1", sectorId: "ACOUGUE", startDate: "2025-01-01", endDate: null },
+    { id: "A5", employeeId: "E5", unitId: "U3", sectorId: "CAIXA", startDate: "2025-01-01", endDate: null },
+    { id: "A6", employeeId: "E6", unitId: "U1", sectorId: "CAIXA", startDate: "2025-01-01", endDate: null },
+    { id: "A7", employeeId: "E7", unitId: "U2", sectorId: "CAIXA", startDate: "2025-01-01", endDate: null },
+  ];
+  const ruleAssignments = [
+    { id: "RA2", employeeId: "E2", unitId: "U1", ruleId: "R1", effectiveFrom: "2026-12-01", effectiveTo: null },
+  ];
+
+  // Sem escala publicada em U1/U2
+  const plan = planBulkSectorRuleAssignment({
+    employees,
+    allocations,
+    workPositions: [],
+    ruleAssignments,
+    monthlySchedules: [],
+    unitIds: ["U1", "U2"],
+    sectorId: "CAIXA",
+    effectiveFrom: "2027-01-01",
+    effectiveTo: "2027-01-31",
+  });
+  assert.deepEqual(
+    plan.eligible.map((item) => item.employee.id),
+    ["E1", "E3", "E7"]
+  );
+  assert.deepEqual(
+    plan.blocked.map((item) => item.employee.id),
+    ["E2"]
+  );
+  assert.equal(plan.blocked[0].code, "OVERLAPPING_RULE_ASSIGNMENT");
+  assert.equal(plan.totalMatched, 4);
+
+  // Com escala publicada em U2
+  const planWithPub = planBulkSectorRuleAssignment({
+    employees,
+    allocations,
+    workPositions: [],
+    ruleAssignments: [],
+    monthlySchedules: [{ unitId: "U2", yearMonth: "2027-01", status: "PUBLISHED" }],
+    unitIds: ["U1", "U2"],
+    sectorId: "CAIXA",
+    effectiveFrom: "2027-01-01",
+    effectiveTo: "2027-01-31",
+  });
+  assert.deepEqual(
+    planWithPub.eligible.map((item) => item.employee.id),
+    ["E2"]
+  );
+  assert.ok(planWithPub.blocked.some((b) => b.employee.id === "E3" && b.code === "SCHEDULE_PUBLISHED_BLOCKED"));
+  assert.ok(planWithPub.blocked.some((b) => b.employee.id === "E7" && b.code === "SCHEDULE_PUBLISHED_BLOCKED"));
 });

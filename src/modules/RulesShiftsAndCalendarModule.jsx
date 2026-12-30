@@ -7,7 +7,12 @@ import { calendarDescription, calendarDayLabel } from "../domain/calendarVisuals
 // =============================================================================
 
 import { useState, useMemo } from "react";
-import { validateCalendarMutation, validateRuleAssignmentMutation } from "../domain/businessRulesValidator.js";
+import {
+  validateCalendarMutation,
+  validateRuleAssignmentMutation,
+  planBulkSectorRuleAssignment,
+} from "../domain/businessRulesValidator.js";
+import { sortSectorsPtBr } from "../domain/sectorSort.js";
 import {
   ABERTURA_MERCADO_META,
   DIAS_SEMANA_CURTO,
@@ -29,6 +34,10 @@ import {
   planMultiUnitCalendarSave,
   applyMultiUnitCalendarSaveToDraft,
 } from "../domain/calendarVisuals.js";
+
+function nowTimestamp() {
+  return Date.now();
+}
 
 const SHIFT_COLUMNS = [
   { key: "shiftPeriod", num: null, label: "Turno", kind: "text", align: "center" },
@@ -153,11 +162,60 @@ export default function RulesShiftsAndCalendarModule({
   const [ruleClosedCountsRest, setRuleClosedCountsRest] = useState(true);
   const [ruleFormErrors, setRuleFormErrors] = useState([]);
 
-  // Alteração de regra por colaborador e vigência
+  // Alteração de regra por colaborador e vigência (individual ou em massa por loja e setor)
   const [ovEmpId, setOvEmpId] = useState(db.employees[0]?.id || "");
   const [ovRuleId, setOvRuleId] = useState(db.scheduleRules[0]?.id || "RULE_5X2");
   const [ovFromDate, setOvFromDate] = useState(`${selectedYearMonth}-01`);
   const [ovToDate, setOvToDate] = useState("");
+  const [ovBulkMode, setOvBulkMode] = useState(false);
+  const [ovBulkUnitIds, setOvBulkUnitIds] = useState(() =>
+    selectedUnitId ? [selectedUnitId] : []
+  );
+  const [ovBulkSectorId, setOvBulkSectorId] = useState("");
+
+  const sortedActiveSectors = useMemo(
+    () => sortSectorsPtBr((db.sectors || []).filter((s) => s.active !== false)),
+    [db.sectors]
+  );
+
+  const authorizedBulkUnitIds = useMemo(() => {
+    const allowedSet = new Set(authorizedCalendarUnits.map((u) => u.id));
+    return ovBulkUnitIds.filter((id) => allowedSet.has(id));
+  }, [ovBulkUnitIds, authorizedCalendarUnits]);
+
+  const toggleOvBulkUnit = (uId) => {
+    setOvBulkUnitIds((prev) =>
+      prev.includes(uId) ? prev.filter((id) => id !== uId) : [...prev, uId]
+    );
+  };
+
+  const bulkRulePreview = useMemo(() => {
+    if (!ovBulkMode) {
+      return { eligible: [], blocked: [], affectedUnitIds: [], totalMatched: 0 };
+    }
+    return planBulkSectorRuleAssignment({
+      employees: db.employees || [],
+      allocations: db.allocations || [],
+      workPositions: db.workPositions || [],
+      ruleAssignments: db.ruleAssignments || [],
+      monthlySchedules: db.monthlySchedules || [],
+      unitIds: authorizedBulkUnitIds,
+      sectorId: ovBulkSectorId,
+      effectiveFrom: ovFromDate,
+      effectiveTo: ovToDate || null,
+    });
+  }, [
+    ovBulkMode,
+    db.employees,
+    db.allocations,
+    db.workPositions,
+    db.ruleAssignments,
+    db.monthlySchedules,
+    authorizedBulkUnitIds,
+    ovBulkSectorId,
+    ovFromDate,
+    ovToDate,
+  ]);
 
   // ───────────────────────────────────────────────────────────────────────────
   // 3. ESTADO DE JORNADAS CONTRATUAIS (7 COLUNAS + ORDENAÇÃO)
@@ -729,12 +787,78 @@ export default function RulesShiftsAndCalendarModule({
     setRuleFormErrors([]);
   };
 
-  // Atribuir alteração de regra com data de vigência a um colaborador
+  // Atribuir alteração de regra com data de vigência (individual ou em massa por loja e setor)
   const handleAddRuleAssignment = async (e) => {
     e.preventDefault();
-    if (!canAssignRules || !ovEmpId || !ovRuleId || !ovFromDate) return;
-    const emp = db.employees.find((x) => x.id === ovEmpId);
+    if (!canAssignRules || !ovRuleId || !ovFromDate) return;
     const rule = db.scheduleRules.find((r) => r.id === ovRuleId);
+
+    if (ovBulkMode) {
+      if (authorizedBulkUnitIds.length === 0) {
+        onNotify?.("Selecione ao menos uma loja participante.", "err");
+        return;
+      }
+      if (!ovBulkSectorId) {
+        onNotify?.("Selecione o setor alvo para a alteração em massa.", "err");
+        return;
+      }
+      if (ovToDate && ovToDate < ovFromDate) {
+        onNotify?.("A data final de vigência não pode ser anterior à data inicial.", "err");
+        return;
+      }
+      if (bulkRulePreview.eligible.length === 0) {
+        const msg =
+          bulkRulePreview.blocked.length > 0
+            ? `Nenhum colaborador elegível: ${bulkRulePreview.blocked[0].reason}`
+            : "Nenhum colaborador ativo encontrado no setor e loja(s) selecionados na data informada.";
+        onNotify?.(msg, "err");
+        return;
+      }
+
+      const stamp = nowTimestamp();
+      const newAssignments = bulkRulePreview.eligible.map((item, idx) => ({
+        id: `RA_${item.employee.id}_${stamp}_${idx}`,
+        employeeId: item.employee.id,
+        unitId: item.unitId,
+        ruleId: ovRuleId,
+        effectiveFrom: ovFromDate,
+        effectiveTo: ovToDate || null,
+      }));
+      const sectorObj = (db.sectors || []).find((s) => s.id === ovBulkSectorId);
+      const sectorLabel = sectorObj?.name || ovBulkSectorId;
+      const affectedUnitIds = bulkRulePreview.affectedUnitIds;
+      const unitNames = affectedUnitIds
+        .map((id) => unitsById[id]?.name || unitsById[id]?.code || id)
+        .join(", ");
+      const skippedCount = bulkRulePreview.blocked.length;
+
+      try {
+        await onMutateDb({
+          permission: "ASSIGN_EMPLOYEE_RULES",
+          module: "COLABORADORES",
+          action: "VIGENCIA_REGRA_LOTE_SETOR",
+          entityType: "RULE_ASSIGNMENT",
+          entityId: `BULK_${ovBulkSectorId}_${ovFromDate}_${stamp}`,
+          unitId: affectedUnitIds[0],
+          unitIds: affectedUnitIds,
+          summary: `Vigência em massa da regra ${rule?.code} aplicada a ${newAssignments.length} colaborador(es) do setor ${sectorLabel} (${unitNames}) a partir de ${ovFromDate}${ovToDate ? ` até ${ovToDate}` : ""}${skippedCount > 0 ? ` (${skippedCount} ignorado(s) por conflito)` : ""}.`,
+          updater: (draft) => {
+            draft.ruleAssignments = draft.ruleAssignments || [];
+            draft.ruleAssignments.push(...newAssignments);
+          },
+        });
+        onNotify?.(
+          `Regra ${rule?.code || ""} aplicada a ${newAssignments.length} colaborador(es) do setor ${sectorLabel}${skippedCount > 0 ? ` (${skippedCount} ignorado(s) por conflito ou escala publicada)` : ""}.`,
+          "ok"
+        );
+      } catch (err) {
+        onNotify?.(err?.message || "Erro ao aplicar vigência em massa.", "err");
+      }
+      return;
+    }
+
+    if (!ovEmpId) return;
+    const emp = db.employees.find((x) => x.id === ovEmpId);
     const assignUnitId = emp?.homeUnitId || selectedUnitId;
 
     const raVal = validateRuleAssignmentMutation({
@@ -752,7 +876,7 @@ export default function RulesShiftsAndCalendarModule({
     }
 
     const newAssign = {
-      id: `RA_${ovEmpId}_${Date.now()}`,
+      id: `RA_${ovEmpId}_${nowTimestamp()}`,
       employeeId: ovEmpId,
       unitId: assignUnitId,
       ruleId: ovRuleId,
@@ -1713,7 +1837,7 @@ export default function RulesShiftsAndCalendarModule({
             </div>
           </div>
 
-          {/* 3. Alteração de Regra de Escala por Colaborador e Vigências */}
+          {/* 3. Alteração de Regra de Escala por Colaborador (ou em massa por Loja e Setor) */}
           <div style={ui.card}>
             <div style={ui.cardTitle}>
               Alteração de regra de escala
@@ -1722,63 +1846,298 @@ export default function RulesShiftsAndCalendarModule({
             <form
               onSubmit={handleAddRuleAssignment}
               style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                display: "flex",
+                flexDirection: "column",
                 gap: 10,
-                alignItems: "end",
                 marginTop: 8,
               }}
             >
-              <div style={{ minWidth: 0 }}>
-                <label style={ui.label}>Colaborador</label>
-                <select
-                  value={ovEmpId}
-                  onChange={(e) => setOvEmpId(e.target.value)}
-                  style={ui.select}
-                >
-                  {db.employees.map((e) => (
-                    <option key={e.id} value={e.id}>
-                      {e.fullName}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div style={{ minWidth: 0 }}>
-                <label style={ui.label}>Nova regra de escala</label>
-                <select
-                  value={ovRuleId}
-                  onChange={(e) => setOvRuleId(e.target.value)}
-                  style={ui.select}
-                >
-                  {db.scheduleRules.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {r.code} — {r.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div style={{ minWidth: 0 }}>
-                <label style={ui.label}>Início da vigência</label>
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 13,
+                  fontWeight: 600,
+                  color: "#1e293b",
+                  cursor: "pointer",
+                  width: "fit-content",
+                }}
+              >
                 <input
-                  type="date"
-                  required
-                  value={ovFromDate}
-                  onChange={(e) => setOvFromDate(e.target.value)}
-                  style={ui.input}
+                  type="checkbox"
+                  checked={ovBulkMode}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setOvBulkMode(checked);
+                    if (checked && authorizedBulkUnitIds.length === 0 && selectedUnitId) {
+                      setOvBulkUnitIds([selectedUnitId]);
+                    }
+                  }}
                 />
+                Aplicar em massa por loja e setor
+              </label>
+
+              {ovBulkMode && (
+                <div
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    background: "#F8FAFC",
+                    border: "1px solid #CBD5E1",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 8,
+                    }}
+                  >
+                    <span style={{ fontSize: 12, fontWeight: 700, color: "#0F172A" }}>
+                      Lojas participantes ({authorizedBulkUnitIds.length} de {authorizedCalendarUnits.length} selecionada(s)):
+                    </span>
+                    {authorizedCalendarUnits.length > 1 && (
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="button"
+                          onClick={() => setOvBulkUnitIds(authorizedCalendarUnits.map((u) => u.id))}
+                          style={ui.btnSmall}
+                        >
+                          Selecionar todas
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setOvBulkUnitIds(selectedUnitId ? [selectedUnitId] : [])}
+                          style={ui.btnSmall}
+                        >
+                          Somente unidade ativa
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setOvBulkUnitIds([])}
+                          style={ui.btnSmall}
+                        >
+                          Limpar
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    {authorizedCalendarUnits.map((u) => {
+                      const checked = authorizedBulkUnitIds.includes(u.id);
+                      const ms = (db.monthlySchedules || []).find(
+                        (m) => m.unitId === u.id && m.yearMonth === (ovFromDate || "").slice(0, 7)
+                      );
+                      const isPub = ms?.status === "PUBLISHED";
+                      return (
+                        <label
+                          key={u.id}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            padding: "5px 10px",
+                            borderRadius: 6,
+                            fontSize: 12,
+                            fontWeight: 600,
+                            cursor: "pointer",
+                            border: checked ? "1px solid #0E2363" : "1px solid #CBD5E1",
+                            background: checked ? "#EEF2FF" : "#FFFFFF",
+                            color: checked ? "#0E2363" : "#334155",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleOvBulkUnit(u.id)}
+                          />
+                          <span>{u.name || u.code || u.id}</span>
+                          {isPub && (
+                            <span style={{ fontSize: 10, color: "#B91C1C", fontWeight: 700 }}>
+                              (Publicada)
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                  gap: 10,
+                  alignItems: "end",
+                }}
+              >
+                {ovBulkMode ? (
+                  <div style={{ minWidth: 0 }}>
+                    <label style={ui.label}>Setor</label>
+                    <select
+                      value={ovBulkSectorId}
+                      onChange={(e) => setOvBulkSectorId(e.target.value)}
+                      style={ui.select}
+                      required
+                    >
+                      <option value="">Selecione o setor...</option>
+                      {sortedActiveSectors.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : (
+                  <div style={{ minWidth: 0 }}>
+                    <label style={ui.label}>Colaborador</label>
+                    <select
+                      value={ovEmpId}
+                      onChange={(e) => setOvEmpId(e.target.value)}
+                      style={ui.select}
+                    >
+                      {db.employees.map((e) => (
+                        <option key={e.id} value={e.id}>
+                          {e.fullName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+                <div style={{ minWidth: 0 }}>
+                  <label style={ui.label}>Nova regra de escala</label>
+                  <select
+                    value={ovRuleId}
+                    onChange={(e) => setOvRuleId(e.target.value)}
+                    style={ui.select}
+                  >
+                    {db.scheduleRules.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.code} — {r.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div style={{ minWidth: 0 }}>
+                  <label style={ui.label}>Início da vigência</label>
+                  <input
+                    type="date"
+                    required
+                    value={ovFromDate}
+                    onChange={(e) => setOvFromDate(e.target.value)}
+                    style={ui.input}
+                  />
+                </div>
+                <div style={{ minWidth: 0 }}>
+                  <label style={ui.label}>Fim da vigência (opcional)</label>
+                  <input
+                    type="date"
+                    value={ovToDate}
+                    onChange={(e) => setOvToDate(e.target.value)}
+                    style={ui.input}
+                  />
+                </div>
+                <button
+                  type="submit"
+                  style={{
+                    ...ui.btnPrimary,
+                    opacity:
+                      ovBulkMode && bulkRulePreview.eligible.length === 0 ? 0.6 : 1,
+                    cursor:
+                      ovBulkMode && bulkRulePreview.eligible.length === 0
+                        ? "not-allowed"
+                        : "pointer",
+                  }}
+                  disabled={ovBulkMode && bulkRulePreview.eligible.length === 0}
+                >
+                  {ovBulkMode
+                    ? `Aplicar em massa (${bulkRulePreview.eligible.length})`
+                    : "Aplicar vigência"}
+                </button>
               </div>
-              <div style={{ minWidth: 0 }}>
-                <label style={ui.label}>Fim da vigência (opcional)</label>
-                <input
-                  type="date"
-                  value={ovToDate}
-                  onChange={(e) => setOvToDate(e.target.value)}
-                  style={ui.input}
-                />
-              </div>
-              <button type="submit" style={ui.btnPrimary}>
-                Aplicar vigência
-              </button>
+
+              {ovBulkMode && (
+                <div
+                  style={{
+                    padding: "9px 12px",
+                    borderRadius: 8,
+                    fontSize: 12,
+                    border:
+                      bulkRulePreview.blocked.length > 0
+                        ? "1px solid #FDE68A"
+                        : "1px solid #CBD5E1",
+                    background:
+                      bulkRulePreview.blocked.length > 0 ? "#FFFBEB" : "#F8FAFC",
+                    color: "#334155",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                  }}
+                >
+                  {authorizedBulkUnitIds.length === 0 || !ovBulkSectorId ? (
+                    <span>
+                      Selecione ao menos uma <strong>loja participante</strong> e o{" "}
+                      <strong>setor</strong> para visualizar os colaboradores que receberão a regra.
+                    </span>
+                  ) : bulkRulePreview.totalMatched === 0 ? (
+                    <span>
+                      Nenhum colaborador ativo alocado no setor selecionado na data{" "}
+                      <strong>{ovFromDate ? ovFromDate.split("-").reverse().join("/") : "—"}</strong>.
+                    </span>
+                  ) : (
+                    <>
+                      <span>
+                        <strong>{bulkRulePreview.eligible.length}</strong> colaborador(es) receberão
+                        a regra{" "}
+                        <strong>
+                          {db.scheduleRules.find((r) => r.id === ovRuleId)?.code || ""}
+                        </strong>
+                        {bulkRulePreview.blocked.length > 0 && (
+                          <>
+                            {" · "}
+                            <strong style={{ color: "#B45309" }}>
+                              {bulkRulePreview.blocked.length}
+                            </strong>{" "}
+                            ignorado(s) por conflito ou escala publicada
+                          </>
+                        )}
+                        .
+                      </span>
+                      {bulkRulePreview.eligible.length > 0 && (
+                        <span style={{ fontSize: 11, color: "#475569" }}>
+                          Elegíveis:{" "}
+                          {bulkRulePreview.eligible
+                            .slice(0, 8)
+                            .map((item) => item.employee.fullName)
+                            .join(", ")}
+                          {bulkRulePreview.eligible.length > 8
+                            ? ` e mais ${bulkRulePreview.eligible.length - 8}...`
+                            : ""}
+                        </span>
+                      )}
+                      {bulkRulePreview.blocked.length > 0 && (
+                        <span style={{ fontSize: 11, color: "#92400E" }}>
+                          Ignorados:{" "}
+                          {bulkRulePreview.blocked
+                            .slice(0, 5)
+                            .map((item) => `${item.employee.fullName} (${item.reason})`)
+                            .join(" · ")}
+                          {bulkRulePreview.blocked.length > 5
+                            ? ` e mais ${bulkRulePreview.blocked.length - 5}...`
+                            : ""}
+                        </span>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
             </form>
             )}
 

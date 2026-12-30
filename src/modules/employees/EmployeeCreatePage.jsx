@@ -54,13 +54,11 @@ const STEPS = [
 
 const ERROR_STEP_MAP = {
   fullName: 0,
-  socialName: 0,
   cpf: 0,
   rg: 0,
   birthDate: 0,
   hireDate: 1,
   contractType: 1,
-  externalRegistrationCode: 1,
   initialStatus: 1,
   companyId: 2,
   unitId: 2,
@@ -203,10 +201,8 @@ export default function EmployeeCreatePage({
 
   const [form, setForm] = useState(() => ({
     fullName: "",
-    socialName: "",
     hireDate: todayIso,
     contractType: "CLT",
-    externalRegistrationCode: "",
     initialStatus: "ACTIVE",
     companyId: initialUnitObj?.companyId || db.companies?.[0]?.id || "",
     unitId: initialUnitId,
@@ -331,8 +327,6 @@ export default function EmployeeCreatePage({
 
   const isDirty = Boolean(
     form.fullName.trim() ||
-      form.socialName.trim() ||
-      form.externalRegistrationCode.trim() ||
       form.sectorId ||
       form.roleId ||
       form.workPositionId ||
@@ -474,9 +468,6 @@ export default function EmployeeCreatePage({
     if (targetStep === 1) {
       const fullRes = validateFullWizard();
       if (fullRes.hireDate) stepErrors.hireDate = fullRes.hireDate;
-      if (fullRes.externalRegistrationCode) {
-        stepErrors.externalRegistrationCode = fullRes.externalRegistrationCode;
-      }
       return stepErrors;
     }
 
@@ -620,7 +611,6 @@ export default function EmployeeCreatePage({
           : null;
 
       // 2. Persiste atômicamente (PII LGPD + colaborador + alocação + regra) via erp_admit_employee_atomic
-      const cleanExternal = String(form.externalRegistrationCode || "").trim();
       const effStart = form.effectiveStartDate || form.hireDate;
       const pickedPos =
         form.allocationMode === "EXISTING_POSITION"
@@ -681,9 +671,9 @@ export default function EmployeeCreatePage({
           const newEmp = {
             id: empId,
             registrationCode: regCode,
-            externalRegistrationCode: cleanExternal || null,
+            externalRegistrationCode: null,
             fullName: form.fullName.trim().toUpperCase(),
-            socialName: String(form.socialName || "").trim() || null,
+            socialName: null,
             contractType: form.contractType || "CLT",
             companyId: form.companyId || unitsById[form.unitId]?.companyId || null,
             homeUnitId: form.unitId,
@@ -705,7 +695,6 @@ export default function EmployeeCreatePage({
                 title: `Cadastro e admissão como ${formatPositionDisplay(targetPos, rolesById)}`,
                 locationLabel: `${resolveUnitName(targetPos.unitId, unitsById)} · ${resolveSectorName(targetPos.sectorId, sectorsById)}`,
                 details: [
-                  cleanExternal ? `Matrícula externa: ${cleanExternal}` : null,
                   isRateio ? `Rateio configurado: ${formatRateioUnitsDisplay(authUnits, unitsById)}` : null,
                 ].filter(Boolean),
               },
@@ -897,7 +886,7 @@ export default function EmployeeCreatePage({
 
             <div className="erp-surface-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
               <div className="emp-wizard-grid">
-                <div style={{ gridColumn: "span 7" }}>
+                <div style={{ gridColumn: "span 12" }}>
                   <Field label="Nome completo" htmlFor="emp-fullname" required error={errors.fullName}>
                     {({ id, invalid }) => (
                       <TextInput
@@ -906,18 +895,6 @@ export default function EmployeeCreatePage({
                         placeholder="Nome civil completo sem abreviações"
                         value={form.fullName}
                         onChange={(e) => setField("fullName", e.target.value)}
-                      />
-                    )}
-                  </Field>
-                </div>
-                <div style={{ gridColumn: "span 5" }}>
-                  <Field label="Nome social" htmlFor="emp-socialname" error={errors.socialName}>
-                    {({ id }) => (
-                      <TextInput
-                        id={id}
-                        placeholder="Como o colaborador prefere ser chamado"
-                        value={form.socialName}
-                        onChange={(e) => setField("socialName", e.target.value)}
                       />
                     )}
                   </Field>
@@ -1003,7 +980,7 @@ export default function EmployeeCreatePage({
                 2. Dados contratuais
               </h2>
               <p style={{ margin: "2px 0 0", fontSize: "var(--erp-text-xs)", color: "var(--erp-ink-muted)" }}>
-                Data de admissão, regime de contratação e referência opcional de folha/ERP.
+                Data de admissão, regime de contratação e situação inicial.
               </p>
             </div>
 
@@ -1023,7 +1000,7 @@ export default function EmployeeCreatePage({
                   </Field>
                 </div>
 
-                <div style={{ gridColumn: "span 8" }}>
+                <div style={{ gridColumn: "span 4" }}>
                   <Field label="Tipo de contrato" htmlFor="emp-contract" required error={errors.contractType}>
                     {({ id }) => (
                       <Select
@@ -1041,7 +1018,7 @@ export default function EmployeeCreatePage({
                   </Field>
                 </div>
 
-                <div style={{ gridColumn: "span 6" }}>
+                <div style={{ gridColumn: "span 4" }}>
                   <Field label="Situação funcional inicial" htmlFor="emp-status" required>
                     {({ id }) => (
                       <Select
@@ -1052,25 +1029,6 @@ export default function EmployeeCreatePage({
                         <option value="ACTIVE">Ativo</option>
                         <option value="ON_LEAVE">Afastado</option>
                       </Select>
-                    )}
-                  </Field>
-                </div>
-
-                <div style={{ gridColumn: "span 6" }}>
-                  <Field
-                    label="Matrícula externa (ERP / DP)"
-                    htmlFor="emp-extreg"
-                    error={errors.externalRegistrationCode}
-                    hint="Código usado em sistemas externos de folha ou ponto."
-                  >
-                    {({ id, invalid }) => (
-                      <TextInput
-                        id={id}
-                        invalid={invalid}
-                        placeholder="Ex.: DP-40219"
-                        value={form.externalRegistrationCode}
-                        onChange={(e) => setField("externalRegistrationCode", e.target.value)}
-                      />
                     )}
                   </Field>
                 </div>
@@ -1109,7 +1067,7 @@ export default function EmployeeCreatePage({
                       >
                         {(db.companies || []).map((c) => (
                           <option key={c.id} value={c.id}>
-                            {c.name}
+                            {c.tradeName || c.legalName || c.name || "Empresa cadastrada"}
                           </option>
                         ))}
                       </Select>
@@ -1786,7 +1744,6 @@ export default function EmployeeCreatePage({
             <div className="erp-surface-body" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
               <ReviewSection title="1. Identificação" stepIndex={0} onEdit={setStep}>
                 <ReviewItem label="Nome completo" value={form.fullName.trim().toUpperCase()} />
-                <ReviewItem label="Nome social" value={form.socialName} />
                 <ReviewItem label="CPF" value={personalData.cpf} />
                 <ReviewItem label="RG" value={personalData.rg} />
                 <ReviewItem label="Nascimento" value={formatDateBR(personalData.birthDate)} />
@@ -1797,7 +1754,6 @@ export default function EmployeeCreatePage({
                 <ReviewItem label="Admissão" value={formatDateBR(form.hireDate)} />
                 <ReviewItem label="Contrato" value={resolveContractTypeLabel(form.contractType)} />
                 <ReviewItem label="Situação inicial" value={statusLabel} />
-                <ReviewItem label="Matrícula externa" value={form.externalRegistrationCode} />
               </ReviewSection>
 
               <ReviewSection title="3. Alocação e jornada" stepIndex={2} onEdit={setStep}>

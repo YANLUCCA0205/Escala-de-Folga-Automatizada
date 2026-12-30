@@ -177,6 +177,7 @@ test("UI-01..03: Telas de autenticação corporativa e AppShell renderizam via V
     assert.ok(rulesHtml.includes("Cadastrar / Editar regra de escala"));
     assert.ok(rulesHtml.includes("Regras de escala cadastradas"));
     assert.ok(rulesHtml.includes("Alteração de regra de escala"));
+    assert.ok(rulesHtml.includes("Aplicar em massa por loja e setor"));
     assert.ok(rulesHtml.includes("Dias de folga fixa na geração automática"));
 
     const shiftsHtml = renderToStaticMarkup(

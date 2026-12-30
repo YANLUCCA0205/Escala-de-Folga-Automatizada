@@ -469,6 +469,94 @@ export function validateRuleAssignmentMutation({
 }
 
 /**
+ * Planeja a aplicação em massa de uma vigência de regra de escala para todos os
+ * colaboradores ativos de um setor nas lojas selecionadas.
+ */
+export function planBulkSectorRuleAssignment({
+  employees = [],
+  allocations = [],
+  workPositions = [],
+  ruleAssignments = [],
+  monthlySchedules = [],
+  unitIds = [],
+  sectorId,
+  effectiveFrom,
+  effectiveTo = null,
+}) {
+  if (!sectorId || !isValidISODate(effectiveFrom) || !Array.isArray(unitIds) || unitIds.length === 0) {
+    return { eligible: [], blocked: [], affectedUnitIds: [], totalMatched: 0 };
+  }
+
+  const unitSet = new Set(unitIds.filter(Boolean));
+  const positionsById = new Map((workPositions || []).map((p) => [p.id, p]));
+  const employeesById = new Map((employees || []).map((e) => [e.id, e]));
+
+  // Seleciona a alocação ativa mais recente por colaborador nas lojas e setor alvo
+  const matchedByEmp = new Map();
+  const sortedAllocs = [...(allocations || [])].sort(
+    (a, b) =>
+      String(b.startDate || "").localeCompare(String(a.startDate || "")) ||
+      String(b.id || "").localeCompare(String(a.id || ""))
+  );
+
+  for (const alloc of sortedAllocs) {
+    if (!alloc?.employeeId || !unitSet.has(alloc.unitId)) continue;
+    if (alloc.startDate > effectiveFrom) continue;
+    if (alloc.endDate && alloc.endDate < effectiveFrom) continue;
+
+    const allocSectorId = alloc.sectorId || positionsById.get(alloc.workPositionId)?.sectorId;
+    if (allocSectorId !== sectorId) continue;
+
+    const emp = employeesById.get(alloc.employeeId);
+    if (!emp) continue;
+    if (emp.terminationDate && emp.terminationDate < effectiveFrom) continue;
+
+    if (!matchedByEmp.has(emp.id)) {
+      matchedByEmp.set(emp.id, { employee: emp, unitId: alloc.unitId, allocation: alloc });
+    }
+  }
+
+  const eligible = [];
+  const blocked = [];
+
+  for (const item of matchedByEmp.values()) {
+    const check = validateRuleAssignmentMutation({
+      employee: item.employee,
+      unitId: item.unitId,
+      effectiveFrom,
+      effectiveTo: effectiveTo || null,
+      existingAssignments: ruleAssignments,
+      allocations,
+      monthlySchedules,
+    });
+    if (check.ok) {
+      eligible.push(item);
+    } else {
+      blocked.push({
+        ...item,
+        code: check.errors[0]?.code || "BLOCKED",
+        reason: check.errors[0]?.message || "Vigência bloqueada.",
+      });
+    }
+  }
+
+  const byName = (a, b) =>
+    String(a.employee?.fullName || "").localeCompare(String(b.employee?.fullName || ""), "pt-BR", {
+      sensitivity: "base",
+    });
+  eligible.sort(byName);
+  blocked.sort(byName);
+
+  const affectedUnitIds = Array.from(new Set(eligible.map((item) => item.unitId).filter(Boolean)));
+  return {
+    eligible,
+    blocked,
+    affectedUnitIds,
+    totalMatched: eligible.length + blocked.length,
+  };
+}
+
+/**
  * Valida desligamento ou transferência quanto a datas contratuais e escalas publicadas.
  */
 export function validateContractDateChange({
