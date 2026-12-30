@@ -840,3 +840,56 @@ test("P4-06: expiração de sessão (UNAUTHENTICATED) durante fila pendente acio
   assert.equal(controller.getState().syncState.status, "error");
   assert.equal(controller.getState().pendingCount, 0);
 });
+
+// -----------------------------------------------------------------------------
+// P4-07: Agrupamento automático (coalescing) de cliques rápidos com coalesceKey
+// -----------------------------------------------------------------------------
+test("P4-07: edições rápidas com coalesceKey agrupam pendentes em 1 único RPC sem perda", async () => {
+  const initialDb = buildTestDb();
+  const server = createMockBatchServer(initialDb, { latencyMs: 25 });
+  const initialLoaded = server.getServerDb();
+
+  let currentUiDb = null;
+  const controller = createMutationQueueController({
+    persistMutation: ({ prevPartitionsMap, nextDb, revisionsByKey, spec }) =>
+      ErpRepository.saveMutation({
+        client: server.client,
+        prevPartitionsMap,
+        nextDb,
+        revisionsByKey,
+        auditPayload: spec,
+      }),
+    onDbChange: (d) => {
+      currentUiDb = d;
+    },
+  });
+
+  controller.hydrate({
+    db: initialLoaded.db,
+    partitionsMap: splitDatabaseIntoPartitions(initialLoaded.db),
+    revisionsByKey: initialLoaded.revisionsByKey,
+  });
+
+  const days = ["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06", "2026-11-07"];
+  const promises = days.map((d) =>
+    controller.enqueue({
+      module: "ESCALA_MENSAL",
+      action: "EDICAO_DIRETA_CELULA",
+      targetUnit: "LOJA_01",
+      coalesceKey: "ESCALA_EDIT:LOJA_01:2026-11",
+      summary: `Edição em ${d}`,
+      updater: (draft) => setCellStatus(draft, "EMP_1", d, "F"),
+    })
+  );
+
+  await Promise.all(promises);
+
+  assert.equal(server.callLog.length, 2, "6 edições rápidas com mesma coalesceKey devem agrupar em 2 RPCs (1ª imediata + lote das 5 restantes)");
+  const finalServerDb = server.getServerDb().db;
+  for (const d of days) {
+    assert.equal(getCellStatus(currentUiDb, "EMP_1", d), "F");
+    assert.equal(getCellStatus(finalServerDb, "EMP_1", d), "F");
+  }
+  assert.equal(controller.getState().pendingCount, 0);
+  assert.equal(controller.getState().syncState.status, "saved");
+});

@@ -23,6 +23,7 @@ import {
   validateManualCellEdit,
   validateMonthlyScheduleChecklist,
   getActiveAllocationOnDate,
+  getEffectiveRuleForDate,
   calculateEmployeeMonthlyWorkload,
   computeEmployeeRotationRanks,
   formatShiftScheduleDisplay,
@@ -968,6 +969,7 @@ export default function ScheduleGridModule({
         unitId: primaryUnitId,
         unitIds: affectedUnitIds,
         yearMonth: selectedYearMonth,
+        coalesceKey: `ESCALA_EDIT:${selectedUnitId}:${selectedYearMonth}`,
         beforeState: single ? single.curEntry || null : null,
         afterState: single
           ? { status: single.nextStatus, lunchSlot: single.nextLunchSlot, unitId: single.owningUnitId }
@@ -1563,7 +1565,23 @@ export default function ScheduleGridModule({
             const alloc = positionAllocations(db,pos.id,monthDates[0],monthDates.at(-1))[0];
             const emp = alloc ? db.employees.find((e) => e.id === alloc.employeeId) : null;
             const shift = shiftsById[alloc?.workShiftId || pos.defaultShiftId];
-            const rule = rulesById[alloc?.scheduleRuleId || pos.defaultRuleId];
+            const monthEndIso = monthDates.at(-1);
+            const effectiveRuleRefDate =
+              alloc?.endDate && alloc.endDate < monthEndIso
+                ? alloc.endDate
+                : emp?.terminationDate && emp.terminationDate < monthEndIso
+                  ? emp.terminationDate
+                  : monthEndIso;
+            const rule =
+              (emp &&
+                getEffectiveRuleForDate({
+                  employeeId: emp.id,
+                  isoDate: effectiveRuleRefDate,
+                  allocations: db.allocations,
+                  ruleAssignments: db.ruleAssignments || [],
+                  rulesById,
+                })) ||
+              rulesById[alloc?.scheduleRuleId || pos.defaultRuleId];
             const empEntries = emp
               ? monthEntries.filter((e) => e.employeeId === emp.id)
               : [];

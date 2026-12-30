@@ -490,6 +490,7 @@ export default function App() {
       afterState = null,
       atomicMode = null,
       personalData = null,
+      coalesceKey = null,
       updater,
     }) => {
       if (!activeProfile) {
@@ -528,6 +529,7 @@ export default function App() {
         afterState,
         atomicMode,
         personalData,
+        coalesceKey,
         updater,
       });
     },

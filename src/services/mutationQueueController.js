@@ -63,10 +63,60 @@ export function applyTombstonesToDraft(draft, { module, action, entityId, target
 function applySpecToBaseDb(baseDb, spec) {
   const nextDb = structuredClone(baseDb);
   spec.updater(nextDb);
-  protectSundays(baseDb,nextDb,spec);
+  protectSundays(baseDb, nextDb, spec);
   nextDb.schemaRevision = Number(nextDb.schemaRevision || 1) + 1;
   applyTombstonesToDraft(nextDb, spec);
   return nextDb;
+}
+
+function applySpecsBatchToBaseDb(baseDb, specs) {
+  if (specs.length === 1) return applySpecToBaseDb(baseDb, specs[0]);
+  const nextDb = structuredClone(baseDb);
+  for (const spec of specs) {
+    spec.updater(nextDb);
+    nextDb.schemaRevision = Number(nextDb.schemaRevision || 1) + 1;
+    applyTombstonesToDraft(nextDb, spec);
+  }
+  const guardSpec = specs.find(
+    (s) =>
+      ["ESCALA_MENSAL", "CALENDARIO_MERCADO"].includes(s.module) &&
+      s.action !== "DESFAZER_DOMINGOS_ESPECIAIS"
+  );
+  if (guardSpec) {
+    protectSundays(baseDb, nextDb, guardSpec);
+  }
+  return nextDb;
+}
+
+function mergeCoalescedSpec(batchOps) {
+  if (batchOps.length === 1) return batchOps[0].spec;
+  const first = batchOps[0].spec;
+  const last = batchOps[batchOps.length - 1].spec;
+  const mergedUnitIds = Array.from(
+    new Set(
+      batchOps.flatMap((o) =>
+        Array.isArray(o.spec.unitIds) && o.spec.unitIds.length > 0
+          ? o.spec.unitIds
+          : o.spec.targetUnit
+            ? [o.spec.targetUnit]
+            : []
+      )
+    )
+  );
+  return {
+    ...last,
+    module: first.module,
+    action: "EDICAO_EM_LOTE_SINCRONIZADA",
+    entityType: "MONTHLY_SCHEDULE",
+    targetUnit: first.targetUnit || last.targetUnit,
+    unitIds: mergedUnitIds.length > 0 ? mergedUnitIds : last.unitIds,
+    summary: `Sincronização em lote: ${batchOps.length} edição(ões) agrupada(s) na escala (${first.summary || ""}).`,
+    beforeState: null,
+    afterState: {
+      coalescedOperations: batchOps.length,
+      unitIds: mergedUnitIds,
+    },
+  };
 }
 
 /**
@@ -144,29 +194,44 @@ export function createMutationQueueController({
     draining = true;
     try {
       while (pendingOps.length > 0) {
-        const op = pendingOps[0];
-        if (op.epoch !== epoch) {
+        const head = pendingOps[0];
+        if (head.epoch !== epoch) {
           pendingOps.shift();
           const abortErr = new Error(
             "Operação cancelada automaticamente porque uma gravação anterior falhou. Recarregando estado atualizado."
           );
           abortErr.code = "QUEUE_ABORTED_AFTER_ERROR";
-          op.reject(abortErr);
+          head.reject(abortErr);
           continue;
         }
 
-        op.status = "in_flight";
-        const opEpoch = op.epoch;
+        // Agrupa operações contíguas com a mesma `coalesceKey` em 1 único RPC
+        const batchOps = [head];
+        const key = head.spec.coalesceKey;
+        if (key) {
+          for (let i = 1; i < pendingOps.length; i += 1) {
+            const candidate = pendingOps[i];
+            if (candidate.epoch !== head.epoch || candidate.spec.coalesceKey !== key) break;
+            batchOps.push(candidate);
+          }
+        }
+
+        for (const item of batchOps) item.status = "in_flight";
+        const opEpoch = head.epoch;
+        const mergedSpec = mergeCoalescedSpec(batchOps);
 
         let sentDb;
         try {
-          if (op.baseConfirmedSeq === confirmedSeq && op.initialCandidateDb) {
-            sentDb = op.initialCandidateDb;
+          if (batchOps.length === 1 && head.baseConfirmedSeq === confirmedSeq && head.initialCandidateDb) {
+            sentDb = head.initialCandidateDb;
           } else {
-            sentDb = applySpecToBaseDb(confirmedDb, op.spec);
+            sentDb = applySpecsBatchToBaseDb(
+              confirmedDb,
+              batchOps.map((item) => item.spec)
+            );
           }
         } catch (applyErr) {
-          pendingOps.shift();
+          pendingOps.splice(0, batchOps.length);
           epoch += 1;
           abortQueuedOps(
             "QUEUE_ABORTED_AFTER_ERROR",
@@ -178,8 +243,8 @@ export function createMutationQueueController({
             pendingCount: 0,
             lastError: applyErr?.message || "Falha ao preparar alteração local.",
           });
-          onMutationError?.(applyErr, op.spec);
-          op.reject(applyErr);
+          onMutationError?.(applyErr, mergedSpec);
+          for (const item of batchOps) item.reject(applyErr);
           break;
         }
 
@@ -188,7 +253,7 @@ export function createMutationQueueController({
             prevPartitionsMap: confirmedPartitionsMap,
             nextDb: sentDb,
             revisionsByKey: confirmedRevisionsByKey,
-            spec: op.spec,
+            spec: mergedSpec,
           });
 
           // Se houve reload ou clear durante a RPC em voo, descarta resposta obsoleta
@@ -197,14 +262,12 @@ export function createMutationQueueController({
               "Resposta descartada porque a base local foi recarregada durante a gravação."
             );
             staleErr.code = "QUEUE_RESET_ON_RELOAD";
-            op.reject(staleErr);
+            for (const item of batchOps) item.reject(staleErr);
             break;
           }
 
-          // Remove a operação concluída da cabeça da fila
-          if (pendingOps[0] === op) {
-            pendingOps.shift();
-          }
+          // Remove o lote concluído da cabeça da fila
+          pendingOps.splice(0, batchOps.length);
 
           confirmedPartitionsMap = saved.partitionsMap || confirmedPartitionsMap;
           confirmedRevisionsByKey = saved.revisionsByKey || confirmedRevisionsByKey;
@@ -219,11 +282,11 @@ export function createMutationQueueController({
             emitSyncState({ status: "saved", pendingCount: 0, lastError: null });
           } else {
             // Ainda existem alterações otimistas pendentes:
-            // faz rebase ordenado sobre o novo confirmedDb sem JAMAIS reverter edições pendentes.
-            let rebasedDb = confirmedDb;
-            for (const queued of pendingOps) {
-              rebasedDb = applySpecToBaseDb(rebasedDb, queued.spec);
-            }
+            // faz rebase único (1 structuredClone em vez de N) preservando edições pendentes.
+            const rebasedDb = applySpecsBatchToBaseDb(
+              confirmedDb,
+              pendingOps.map((queued) => queued.spec)
+            );
             emitDb(rebasedDb);
             emitSyncState({
               status: "saving",
@@ -232,17 +295,15 @@ export function createMutationQueueController({
             });
           }
 
-          onMutationSuccess?.(saved, op.spec);
-          op.resolve(saved);
+          onMutationSuccess?.(saved, mergedSpec);
+          for (const item of batchOps) item.resolve(saved);
         } catch (saveErr) {
           if (epoch !== opEpoch) {
-            op.reject(saveErr);
+            for (const item of batchOps) item.reject(saveErr);
             break;
           }
 
-          if (pendingOps[0] === op) {
-            pendingOps.shift();
-          }
+          pendingOps.splice(0, batchOps.length);
 
           if (saveErr?.code !== "QUEUE_ABORTED_AFTER_ERROR") {
             epoch += 1;
@@ -263,7 +324,7 @@ export function createMutationQueueController({
             abortedCount,
           });
 
-          onMutationError?.(saveErr, op.spec, { abortedCount });
+          onMutationError?.(saveErr, mergedSpec, { abortedCount });
 
           if (saveErr?.code === "UNAUTHENTICATED") {
             onSessionExpired?.(saveErr);
@@ -271,7 +332,7 @@ export function createMutationQueueController({
             onReloadRequired?.(saveErr);
           }
 
-          op.reject(saveErr);
+          for (const item of batchOps) item.reject(saveErr);
           break;
         }
       }
