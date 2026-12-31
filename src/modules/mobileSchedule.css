@@ -23,3 +23,8 @@
 .unionMobile nav{position:fixed;inset:auto 0 0;margin:auto;max-width:760px;background:white;padding:7px 12px calc(7px + env(safe-area-inset-bottom));border-top:1px solid #dbe4ef}
 .unionMobile nav button{flex:1;color:#55657a}
 .unionMobile nav button[aria-current]{background:#e8f1ff;color:#204e8a}
+
+.unionMobile .umSimulation{margin-top:10px;background:#fff4d8;border:1px solid #e4c47e;border-radius:14px;padding:12px;color:#593c08;font-size:13px}
+.unionMobile .umSimulation p{margin:6px 0}
+.unionMobile .umSimulation button{background:#17365f;color:white;padding:8px;min-height:38px;font-size:12px}
+.unionMobile .umSimulation input,.unionMobile .umSimulation select{width:100%;min-width:0;flex:1;padding:8px;font-size:13px;min-height:40px}

@@ -3,7 +3,7 @@ import {evaluateRequest,weekOf} from "../domain/mobileSwap.js";
 import {Calendar} from "./TeamMonth.jsx";
 
 const day=d=>d.slice(5).split("-").reverse().join("/");
-export default function MobileSwap({db,unit,user,scope,month,entries,submitSwap,status,back,lab}){
+export default function MobileSwap({db,unit,user,scope,month,entries,submitSwap,status,back,lab,simulation}){
   const [a,first]=useState(""),[b,second]=useState(""),[x,from]=useState(""),[y,to]=useState("");
   const [reason,edit]=useState(""),[error,fail]=useState(""),[busy,wait]=useState(false),[done,finish]=useState(false);
   const [type,setType]=useState("pair"),[which,setWhich]=useState("");
@@ -46,10 +46,10 @@ export default function MobileSwap({db,unit,user,scope,month,entries,submitSwap,
     e.preventDefault();
     if(!check?.allowed || busy || reason.trim().length<10)return;
     wait(true);
-    try{await submitSwap(payload);finish(true);}catch(err){fail(err.message);}finally{wait(false);}
+    try{if(!simulation)await submitSwap(payload);finish(true);}catch(err){fail(err.message);}finally{wait(false);}
   }
   return <div className="tmSwap"><button onClick={back} disabled={busy}>‹ Menu</button><h1>Troca de folgas</h1>
-    {done ? <section role="status">Solicitação enviada ao RH. A escala permanece igual até a aprovação.</section> :
+    {done ? <section role="status">{simulation?"Simulação concluída. Nenhum pedido foi enviado.":"Solicitação enviada ao RH. A escala permanece igual até a aprovação."}</section> :
       !["DRAFT","VALIDATED"].includes(status) ? <p>Escolha uma escala em elaboração ou validada. Escalas publicadas não aceitam trocas.</p> :
       <form onSubmit={send}>
         <label>Tipo de lançamento<select disabled={busy} value={type} onChange={e=>{setType(e.target.value);second("");to("");fail("");}}>
@@ -64,7 +64,7 @@ export default function MobileSwap({db,unit,user,scope,month,entries,submitSwap,
         {check && !check.allowed && <p role="alert">{check.blockedReason}</p>}
         <label>Motivo da troca (mínimo de 10 caracteres)<textarea required value={reason} disabled={busy} onChange={e=>edit(e.target.value)}/></label>
         {error && <p role="alert">{error}</p>}
-        <button disabled={!check?.allowed || busy || reason.trim().length<10}>{busy?"Enviando…":"Enviar para aprovação"}</button>
+        <button disabled={!check?.allowed || busy || reason.trim().length<10}>{simulation?"Simular envio":busy?"Enviando…":"Enviar para aprovação"}</button>
       </form>}
     <dialog ref={dialog} className="twDialog" aria-labelledby="twName" onClose={()=>setWhich("")}>
       {which && <Calendar {...{db,unit,user,scope}} person={{id:person,name:names.get(person)}} initial={(which==="from"?x:y)||month+"-01"}

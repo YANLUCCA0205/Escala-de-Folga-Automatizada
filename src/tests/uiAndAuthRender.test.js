@@ -181,6 +181,20 @@ test("UI-01..03: Telas de autenticação corporativa e AppShell renderizam via V
     ];
     assert.doesNotMatch(renderMobile(lead,"SECTOR"),/<button data-shift="A"/);
     assert.doesNotMatch(renderMobile(lead,"SECTOR"),/Outra pessoa/);
+    const {default: Preview}=await vite.ssrLoadModule("/src/modules/MobilePreview.jsx");
+    const {default: Roles}=await vite.ssrLoadModule("/src/modules/admin/RolesPermissionsModule.jsx");
+    const renderRoles=role=>renderToStaticMarkup(createElement(Roles,{currentUser:{role},previewApp:()=>{}}));
+    assert.match(renderRoles("MASTER"),/Ver app como Líder/);
+    assert.doesNotMatch(renderRoles("HR"),/Ver app como Líder/);
+    const simulate=initialRole=>renderToStaticMarkup(createElement(Preview,{
+      db:mobileDb,initialMonth:month,initialUnit:unit,units:[{id:unit,name:"Loja"}],initialRole,
+      permissions:{SECTOR_LEADER:["VIEW_SCHEDULE","SUGGEST_SCHEDULE_SWAP"],EMPLOYEE:["VIEW_OWN_SCHEDULE"]},
+      enabled:false,close:()=>{}
+    }));
+    assert.match(simulate("SECTOR_LEADER"),/Solicitar troca de folgas/);
+    assert.match(simulate("SECTOR_LEADER"),/Sugerir escala/);
+    assert.match(simulate("SECTOR_LEADER"),/Trocas desativadas pelo RH/);
+    assert.doesNotMatch(simulate("EMPLOYEE"),/Solicitar troca|Sugerir escala|Outra pessoa/);
     const fictDb = buildFictitiousErpDatabase();
     const rulesHtml = renderToStaticMarkup(
       createElement(RulesShiftsAndCalendarModule, {

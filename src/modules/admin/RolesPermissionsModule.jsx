@@ -27,6 +27,7 @@ export default function RolesPermissionsModule({
   currentUser,
   previewRole,
   onChangePreviewRole,
+  previewApp,
 }) {
   const [showTechnicalCodes, setShowTechnicalCodes] = useState(false);
   const canPreview = canSimulateRbacRole(currentUser);
@@ -115,13 +116,17 @@ export default function RolesPermissionsModule({
           >
             <div>
               <div style={{ fontWeight: 700, fontSize: "var(--erp-text-md)" }}>
-                Pré-visualização visual de interface por perfil
+                Pré-visualização por perfil
               </div>
               <div style={{ fontSize: "var(--erp-text-xs)", color: "var(--erp-ink-muted)" }}>
                 Permite inspecionar como os menus e barras de ferramentas aparecem para cada papel,
                 sem alterar tokens, privilégios reais ou políticas de banco de dados.
               </div>
             </div>
+            {previewApp && <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+              <Button onClick={()=>previewApp("SECTOR_LEADER")}>Ver app como Líder</Button>
+              <Button variant="secondary" onClick={()=>previewApp("EMPLOYEE")}>Ver app como Colaborador</Button>
+            </div>}
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Select
                 aria-label="Selecionar perfil para pré-visualização visual"
@@ -129,7 +134,7 @@ export default function RolesPermissionsModule({
                 onChange={(e) => onChangePreviewRole(e.target.value || null)}
                 style={{ width: 260 }}
               >
-                <option value="">Sem pré-visualização (Operação normal MASTER)</option>
+                <option value="">ERP completo · Master</option>
                 {ROLE_HIERARCHY.filter((r) => r !== "MASTER").map((r) => (
                   <option key={r} value={r}>
                     Pré-visualizar como: {ROLE_METADATA[r].label} ({r})

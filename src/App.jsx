@@ -54,6 +54,7 @@ import {
   filterNavGroupsByPermissions,
   findNavItem,
 } from "./layout/navigation.js";
+const MobilePreview = lazy(()=>import("./modules/MobilePreview.jsx"));
 const MobileSchedule = lazy(() => import("./modules/MobileSchedule.jsx"));
 const DashboardAndBiModule = lazy(() => import("./modules/DashboardAndBiModule.jsx"));
 const ScheduleGridModule = lazy(() => import("./modules/ScheduleGridModule.jsx"));
@@ -117,6 +118,7 @@ export default function App() {
   const setActiveNavId = (id) => setNavigation({ id });
   const [selectedUnitId, setSelectedUnitId] = useState("");
   const [selectedYearMonth, setSelectedYearMonth] = useState(currentYearMonth);
+  const [mobilePreview,previewApp]=useState(null);
   const [previewRole, setPreviewRole] = useState(null); // estritamente visual (exclusivo MASTER)
   const [syncStatus, setSyncStatus] = useState("idle");
   const [pendingMutationsCount, setPendingMutationsCount] = useState(0);
@@ -184,7 +186,7 @@ export default function App() {
       } else if (event === "SIGNED_OUT") {
         mutationControllerRef.current?.clear();
         setDb(null);
-        setPreviewRole(null);
+        setPreviewRole(null);previewApp(null);
         setAuthState({ gate: "unauthenticated", profile: null, blockVariant: null });
       }
     });
@@ -633,7 +635,7 @@ export default function App() {
     } finally {
       mutationControllerRef.current?.clear();
       setDb(null);
-      setPreviewRole(null);
+      setPreviewRole(null);previewApp(null);
       setAuthViewMode("login");
       setAuthState({ gate: "unauthenticated", profile: null, blockVariant: null });
     }
@@ -783,6 +785,13 @@ export default function App() {
     activeModuleKey === "swap_center";
   const isEmptyEnvironmentWithoutUnits = (db?.units || []).filter((u) => u.active !== false).length === 0;
 
+  const openSimulation=canSimulateRbacRole(activeProfile) && !previewRole ? previewApp : undefined;
+  if(openSimulation && mobilePreview && db && !dbError && !dbLoading && effectiveUnitId){
+    return <Suspense fallback={<p>Carregando simulação…</p>}>
+      <MobilePreview db={db} units={availableUnits} initialUnit={effectiveUnitId} initialMonth={selectedYearMonth}
+        initialRole={mobilePreview} permissions={PERMISSIONS_BY_ROLE} enabled={swapSuggestionsEnabled} close={()=>previewApp(null)}/>
+    </Suspense>;
+  }
   const mobileAllowed = (appLink || mobile) && !previewRole;
   if (mobileAllowed && !desktop && (dbError || !db || dbLoading || !effectiveUnitId ||
     !findNavItem("schedules",authorizedNavGroups) || settings?.maintenance_mode?.enabled)) {
@@ -798,7 +807,7 @@ export default function App() {
   }
   if (mobileAllowed && !desktop) {
     return <Suspense fallback={<p>Carregando escala…</p>}>
-      <MobileSchedule key={activeProfile.id} db={db} user={activeProfile} scope={resolveUserScopeType(activeProfile)}
+      <MobileSchedule previewApp={openSimulation} key={activeProfile.id} db={db} user={activeProfile} scope={resolveUserScopeType(activeProfile)}
         units={availableUnits} unit={effectiveUnitId} setUnit={setSelectedUnitId}
         month={selectedYearMonth} setMonth={setSelectedYearMonth} logout={handleSignOut}
         menu={authorizedNavGroups.flatMap(g=>g.items)}
@@ -1099,6 +1108,7 @@ export default function App() {
               permissions={activeProfile.permissions || []}
               previewRole={previewRole}
               onChangePreviewRole={setPreviewRole}
+              previewApp={openSimulation}
               settings={settings}
               onSettingsUpdated={setSettings}
               supabaseClient={supabaseClient}

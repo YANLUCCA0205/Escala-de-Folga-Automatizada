@@ -2,7 +2,7 @@ import {useRef,useState} from "react";
 import {listDatesInYearMonth,getDayOfWeekISO} from "../domain/scheduleEngine.js";
 import {evaluateRequest,weekOf} from "../domain/mobileSwap.js";
 
-export default function Proposal({db,unit,month,entries,submitSwap,status,back,lab}){
+export default function Proposal({db,unit,month,entries,submitSwap,status,back,lab,simulation}){
   const [ink,setInk]=useState(true),[marks,setMarks]=useState(new Set());
   const [sector,filter]=useState(""),[error,fail]=useState(""),[sent,done]=useState(false);
   const [busy,wait]=useState(false);
@@ -79,13 +79,13 @@ export default function Proposal({db,unit,month,entries,submitSwap,status,back,l
   async function send(){
     if(!result.payload || busy || (!lab && reason.trim().length<10))return;
     wait(true);fail("");
-    try{await submitSwap(result.payload);done(true);}
+    try{if(!simulation)await submitSwap(result.payload);done(true);}
     catch(err){fail(err.message);requestAnimationFrame(()=>warning.current?.scrollIntoView({block:"center"}));}
     finally{wait(false);}
   }
   return <div className="tmPlan">
     <button disabled={busy} onClick={back}>‹ Menu</button><h1>Sugerir escala</h1>
-    {sent?<section role="status">Proposta enviada para análise do RH.</section>:!["DRAFT","VALIDATED"].includes(status)?<p>Escolha uma escala em elaboração ou validada.</p>:<>
+    {sent?<section role="status">{simulation?"Simulação concluída. Nenhuma proposta foi enviada.":"Proposta enviada para análise do RH."}</section>:!["DRAFT","VALIDATED"].includes(status)?<p>Escolha uma escala em elaboração ou validada.</p>:<>
       {!lab && <p><b>Troca entre duas pessoas</b> · Marque a nova folga de cada uma na mesma semana.</p>}
       <p>Pinte de preto as folgas desejadas. Cada nova marca desloca a folga móvel da mesma semana. Sem marca, a semana continua como está.</p>
       <select aria-label="Setor" value={sector} onChange={e=>filter(e.target.value)}><option value="">Todos os setores</option>
@@ -118,7 +118,7 @@ export default function Proposal({db,unit,month,entries,submitSwap,status,back,l
       {result.preview && <section>{result.preview}</section>}
       {!lab && <label>Motivo da troca (mínimo de 10 caracteres)<textarea disabled={busy} value={reason} onChange={e=>setReason(e.target.value)}/></label>}
       {!lab && result.payload && reason.trim().length<10 && <p>Para enviar, escreva o motivo com pelo menos 10 caracteres.</p>}
-      <button className="tmSubmit" onClick={send} disabled={!result.payload || busy || (!lab && reason.trim().length<10)}>{busy?"Enviando…":"Enviar sugestão ao RH"}</button>
+      <button className="tmSubmit" onClick={send} disabled={!result.payload || busy || (!lab && reason.trim().length<10)}>{simulation?"Simular envio":busy?"Enviando…":"Enviar sugestão ao RH"}</button>
     </>}
   </div>;
 }

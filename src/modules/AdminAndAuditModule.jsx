@@ -26,6 +26,7 @@ export default function AdminAndAuditModule({
   permissions = [],
   previewRole = null,
   onChangePreviewRole,
+  previewApp,
   settings = {},
   onSettingsUpdated,
   supabaseClient,
@@ -65,6 +66,7 @@ export default function AdminAndAuditModule({
         currentUser={currentUser}
         previewRole={previewRole}
         onChangePreviewRole={onChangePreviewRole}
+        previewApp={previewApp}
       />
     );
   }
