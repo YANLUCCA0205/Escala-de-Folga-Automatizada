@@ -857,3 +857,10 @@ button, input, select, textarea {
     background: #FFFFFF !important;
   }
 }
+
+.erp-auth-screen.mobileLogin{display:block;background:var(--erp-surface-subtle)}
+.mobileLogin .erp-auth-brand{display:none}
+.mobileLogin>header{display:flex;align-items:center;justify-content:center;gap:12px;padding:28px 12px 54px;background:#142b4d;color:white;font-size:23px;font-weight:700}
+.mobileLogin .erp-auth-functional{display:block;max-width:440px;margin:-28px auto 0;padding:0 14px 24px;background:transparent}
+.mobileLogin .erp-auth-box{padding:22px 18px;border-radius:20px;background:var(--erp-surface);box-shadow:0 8px 24px #142b4d12}
+.mobileLogin .erp-auth-box input{font-size:16px;min-height:46px}

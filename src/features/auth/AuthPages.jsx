@@ -19,9 +19,10 @@ import {
   Icon,
 } from "../../ui/index.jsx";
 
-export function AuthLayout({ environmentLabel, children }) {
+export function AuthLayout({ environmentLabel, children, mobile = false }) {
   return (
-    <div className="erp-auth-screen">
+    <div className={mobile ? "erp-auth-screen mobileLogin" : "erp-auth-screen"}>
+      {mobile && <header><img src="/uniao-coracao.svg" alt="" width="44"/>União Equipe</header>}
       {/* ÁREA INSTITUCIONAL */}
       <section className="erp-auth-brand" aria-label="Identidade institucional">
         {/* Composição geométrica discreta em linha fina (referência ao movimento de onda da marca) */}
@@ -124,6 +125,7 @@ export function AuthLayout({ environmentLabel, children }) {
 // 1. PÁGINA DE LOGIN CORPORATIVO
 // -----------------------------------------------------------------------------
 export function LoginPage({
+  mobile = false,
   environmentLabel,
   onSubmit,
   onForgotPassword,
@@ -144,7 +146,7 @@ export function LoginPage({
   };
 
   return (
-    <AuthLayout environmentLabel={environmentLabel}>
+    <AuthLayout environmentLabel={environmentLabel} mobile={mobile}>
       <h2
         style={{
           margin: "0 0 6px",
@@ -154,7 +156,7 @@ export function LoginPage({
           letterSpacing: "-0.015em",
         }}
       >
-        Acesso ao sistema
+        {mobile ? "Entrar no aplicativo" : "Acesso ao sistema"}
       </h2>
       <p
         style={{

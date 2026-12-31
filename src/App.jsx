@@ -760,6 +760,7 @@ export default function App() {
     }
     return (
       <LoginPage
+        mobile={appLink || mobile}
         environmentLabel={APP_ENV_LABEL}
         onSubmit={handleSignIn}
         onForgotPassword={() => setAuthViewMode("forgot")}
@@ -782,8 +783,19 @@ export default function App() {
     activeModuleKey === "swap_center";
   const isEmptyEnvironmentWithoutUnits = (db?.units || []).filter((u) => u.active !== false).length === 0;
 
-  const mobileAllowed = (appLink || mobile) && !previewRole && !settings?.maintenance_mode?.enabled && effectiveUnitId &&
-    findNavItem("schedules",authorizedNavGroups) && !dbError && db && !dbLoading;
+  const mobileAllowed = (appLink || mobile) && !previewRole;
+  if (mobileAllowed && !desktop && (dbError || !db || dbLoading || !effectiveUnitId ||
+    !findNavItem("schedules",authorizedNavGroups) || settings?.maintenance_mode?.enabled)) {
+    const waiting = !dbError && (!db || dbLoading);
+    return <main style={{maxWidth:480,margin:"auto",padding:24}}>
+      <h1>União Equipe</h1>
+      <p role="status">{dbError ? "Erro ao carregar a escala." : waiting ? "Carregando sua escala…" :
+        settings?.maintenance_mode?.enabled ? settings.maintenance_mode.message || "Sistema em manutenção" :
+        !effectiveUnitId ? "Nenhuma loja vinculada à conta." : "Conta sem acesso à escala."}</p>
+      {!waiting && <><button className="erp-btn" onClick={()=>setDesktop(true)}>Abrir ERP completo</button>
+        <button className="erp-btn" onClick={handleSignOut}>Sair</button></>}
+    </main>;
+  }
   if (mobileAllowed && !desktop) {
     return <Suspense fallback={<p>Carregando escala…</p>}>
       <MobileSchedule key={activeProfile.id} db={db} user={activeProfile} scope={resolveUserScopeType(activeProfile)}
