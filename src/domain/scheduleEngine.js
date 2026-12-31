@@ -723,6 +723,7 @@ export function computeCycleStateFromEntries({
           comboIdx,
           comboCount: canonicalCombos.length,
           ruleId: candRule.id,
+          restDows,
         };
         break;
       }
@@ -1073,6 +1074,71 @@ function buildCanonicalWeeklyCombos(normRule) {
   return validRollover.length > 0 ? validRollover : validWithin;
 }
 
+function circularDowDistance(a, b) {
+  const d = Math.abs(a - b) % 7;
+  return Math.min(d, 7 - d);
+}
+
+function findClosestCanonicalComboIdx(prevRestDows, canonicalCombos) {
+  if (!Array.isArray(prevRestDows) || prevRestDows.length === 0 || !canonicalCombos?.length) {
+    return -1;
+  }
+  const sortedPrev = [...new Set(prevRestDows)].sort((a, b) => a - b);
+  const prevKey = sortedPrev.join(",");
+  const exactIdx = canonicalCombos.findIndex((c) => c.join(",") === prevKey);
+  if (exactIdx >= 0) return exactIdx;
+
+  let bestIdx = 0;
+  let bestOverlap = -1;
+  let bestDist = Infinity;
+  let bestForwardDist = Infinity;
+
+  for (let i = 0; i < canonicalCombos.length; i++) {
+    const combo = canonicalCombos[i];
+    const comboSet = new Set(combo);
+    const prevSet = new Set(sortedPrev);
+    const overlap = sortedPrev.filter((d) => comboSet.has(d)).length;
+    const unmatchedPrev = sortedPrev.filter((d) => !comboSet.has(d));
+    const unmatchedCombo = combo.filter((d) => !prevSet.has(d));
+
+    let dist = 0;
+    let forwardDist = 0;
+    if (unmatchedPrev.length > 0 && unmatchedCombo.length > 0) {
+      for (const p of unmatchedPrev) {
+        let minD = Infinity;
+        let minF = Infinity;
+        for (const c of unmatchedCombo) {
+          const cd = circularDowDistance(p, c);
+          const fd = posMod(c - p, 7);
+          if (cd < minD || (cd === minD && fd < minF)) {
+            minD = cd;
+            minF = fd;
+          }
+        }
+        dist += minD;
+        forwardDist += minF;
+      }
+      dist += Math.abs(unmatchedCombo.length - unmatchedPrev.length) * 0.1;
+    } else {
+      dist = Math.abs(combo.length - sortedPrev.length);
+      forwardDist = dist;
+    }
+
+    if (
+      overlap > bestOverlap ||
+      (overlap === bestOverlap && dist < bestDist) ||
+      (overlap === bestOverlap && dist === bestDist && forwardDist < bestForwardDist)
+    ) {
+      bestOverlap = overlap;
+      bestDist = dist;
+      bestForwardDist = forwardDist;
+      bestIdx = i;
+    }
+  }
+
+  return bestIdx;
+}
+
 function findPreviousWeeklyComboAnchor({
   employee,
   weekStartISO,
@@ -1085,6 +1151,9 @@ function findPreviousWeeklyComboAnchor({
   previousCycleState,
 }) {
   if (!canonicalCombos || canonicalCombos.length === 0) return null;
+
+  let crossRuleFallback = null;
+  let sameRuleClosestFallback = null;
 
   for (let wBack = 1; wBack <= 12; wBack++) {
     const candWeekStart = addDaysISO(weekStartISO, -7 * wBack);
@@ -1107,33 +1176,73 @@ function findPreviousWeeklyComboAnchor({
       rulesById,
     });
     const candRule = normalizeScheduleRule(candRuleRaw);
-    if (!candRule || candRule.id !== baseRule.id) {
-      continue;
-    }
-
     const restDows = weekEntries
       .map((e, d) => (e.status === "F" ? d : -1))
       .filter((d) => d >= 0)
       .sort((a, b) => a - b);
+    const hasClosedDay = weekEntries.some((e) => e.status === "FECHADO");
     const restKey = restDows.join(",");
-    const comboIdx = canonicalCombos.findIndex((c) => c.join(",") === restKey);
-    if (comboIdx >= 0) {
-      return { weekStartISO: candWeekStart, comboIdx };
+    const exactComboIdx = canonicalCombos.findIndex((c) => c.join(",") === restKey);
+
+    if (candRule && candRule.id === baseRule.id) {
+      if (exactComboIdx >= 0) {
+        return { weekStartISO: candWeekStart, comboIdx: exactComboIdx };
+      }
+      if (!sameRuleClosestFallback && !hasClosedDay && restDows.length > 0) {
+        const closestIdx = findClosestCanonicalComboIdx(restDows, canonicalCombos);
+        if (closestIdx >= 0) {
+          sameRuleClosestFallback = { weekStartISO: candWeekStart, comboIdx: closestIdx };
+        }
+      }
+      continue;
+    }
+
+    // Troca de regra: preserva a leitura do padrão real da semana anterior mais recente,
+    // usando match exato quando existir na nova regra ou o combo mais próximo possível.
+    if (restDows.length > 0) {
+      const mappedIdx =
+        exactComboIdx >= 0
+          ? exactComboIdx
+          : findClosestCanonicalComboIdx(restDows, canonicalCombos);
+      if (mappedIdx >= 0) {
+        const anchor = { weekStartISO: candWeekStart, comboIdx: mappedIdx };
+        if (!hasClosedDay) {
+          return anchor;
+        }
+        if (!crossRuleFallback) {
+          crossRuleFallback = anchor;
+        }
+      }
     }
   }
 
+  if (crossRuleFallback) {
+    return crossRuleFallback;
+  }
+  if (sameRuleClosestFallback) {
+    return sameRuleClosestFallback;
+  }
+
   const savedAnchor = previousCycleState?.lastWeeklyRestAnchor;
-  if (
-    savedAnchor &&
-    savedAnchor.ruleId === baseRule.id &&
-    savedAnchor.comboCount === canonicalCombos.length &&
-    savedAnchor.weekStartISO &&
-    savedAnchor.weekStartISO < weekStartISO
-  ) {
-    return {
-      weekStartISO: savedAnchor.weekStartISO,
-      comboIdx: savedAnchor.comboIdx,
-    };
+  if (savedAnchor && savedAnchor.weekStartISO && savedAnchor.weekStartISO < weekStartISO) {
+    if (
+      savedAnchor.ruleId === baseRule.id &&
+      savedAnchor.comboCount === canonicalCombos.length
+    ) {
+      return {
+        weekStartISO: savedAnchor.weekStartISO,
+        comboIdx: savedAnchor.comboIdx,
+      };
+    }
+    if (Array.isArray(savedAnchor.restDows) && savedAnchor.restDows.length > 0) {
+      const mappedIdx = findClosestCanonicalComboIdx(savedAnchor.restDows, canonicalCombos);
+      if (mappedIdx >= 0) {
+        return {
+          weekStartISO: savedAnchor.weekStartISO,
+          comboIdx: mappedIdx,
+        };
+      }
+    }
   }
 
   return null;

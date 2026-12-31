@@ -3706,3 +3706,256 @@ test("Coerência futura após férias (5X1): atualiza cycleState e sinaliza IMPA
   assert.equal(marHeader.status, "IMPACTED_BY_PAST_CHANGE");
   assert.ok(marHeader.impactWarning.includes("2026-03"));
 });
+
+test("Continuidade entre regras: mantém padrão exato ao trocar de regra quando o combo existe na nova regra", () => {
+  const ruleOld = {
+    id: "RULE_CAIXA_OLD",
+    code: "CAIXA",
+    ruleType: "5X2",
+    workDaysInCycle: 5,
+    restDaysInCycle: 2,
+    allowedRestDows: [0, 1, 2, 3, 4, 5, 6],
+    fixedRestDows: [0],
+    fixedWeekdays: false,
+    maxConsecutiveWorkDays: 5,
+    requiresSundayLunchSlot: false,
+    closedMarketCountsAsRest: true,
+  };
+  const ruleNew = {
+    id: "RULE_CAIXA_NEW",
+    code: "CAIXA (DOM)",
+    ruleType: "5X2",
+    workDaysInCycle: 5,
+    restDaysInCycle: 2,
+    allowedRestDows: [0, 1, 2, 3, 4, 5, 6],
+    fixedRestDows: [0],
+    fixedWeekdays: false,
+    maxConsecutiveWorkDays: 5,
+    requiresSundayLunchSlot: false,
+    closedMarketCountsAsRest: true,
+  };
+  const emp = { id: "emp_cross_exact", fullName: "COLAB TROCA EXATA", hireDate: "2026-01-01" };
+  const allocations = [
+    {
+      id: "a_cross",
+      employeeId: emp.id,
+      workPositionId: "p_cross",
+      unitId: "LOJA_01",
+      sectorId: "SEC_CAIXA",
+      scheduleRuleId: ruleOld.id,
+      startDate: "2026-01-01",
+      endDate: null,
+    },
+  ];
+  const ruleAssignments = [
+    {
+      id: "ra_cross",
+      employeeId: emp.id,
+      ruleId: ruleNew.id,
+      effectiveFrom: "2027-02-01",
+      effectiveTo: null,
+    },
+  ];
+  const rulesById = { [ruleOld.id]: ruleOld, [ruleNew.id]: ruleNew };
+
+  // Janeiro 2027: última semana completa (Dom 24 .. Sáb 30) folga Dom 24 e Ter 26 ([0, 2])
+  const janEntries = [];
+  for (let d = 1; d <= 31; d++) {
+    const workDate = `2027-01-${String(d).padStart(2, "0")}`;
+    const isRest = [3, 5, 10, 12, 17, 19, 24, 26, 31].includes(d);
+    janEntries.push({
+      employeeId: emp.id,
+      workPositionId: "p_cross",
+      unitId: "LOJA_01",
+      sectorId: "SEC_CAIXA",
+      workDate,
+      status: isRest ? "F" : "T",
+      origin: "AUTO_GENERATED",
+      ruleId: ruleOld.id,
+    });
+  }
+
+  // employeeRotationRank=5 (se reiniciasse pelo rank, NÃO seguiria Ter 26 -> Qua 3)
+  const feb = generateEmployeeScheduleForMonth({
+    employee: emp,
+    yearMonth: "2027-02",
+    allocations,
+    ruleAssignments,
+    rulesById,
+    previousMonthEntries: janEntries,
+    employeeRotationRank: 5,
+  });
+
+  const febRests = feb.entries.filter((e) => e.status === "F").map((e) => Number(e.workDate.slice(8, 10)));
+  // 24..30 teve [0, 2] (Ter 26) -> 31..06 gira para [0, 3] (Qua 3) -> 07..13 Qui 11 -> 14..20 Sex 19 -> 21..27 Sáb 27
+  assert.deepEqual(febRests, [3, 7, 11, 14, 19, 21, 27, 28]);
+});
+
+test("Continuidade entre regras: encaixa no combo mais próximo quando o padrão anterior não existe na nova regra", () => {
+  const ruleOld = {
+    id: "RULE_OLD_ALL",
+    code: "CAIXA",
+    ruleType: "5X2",
+    workDaysInCycle: 5,
+    restDaysInCycle: 2,
+    allowedRestDows: [0, 1, 2, 3, 4, 5, 6],
+    fixedRestDows: [0],
+    fixedWeekdays: false,
+    maxConsecutiveWorkDays: 5,
+  };
+  const ruleNew = {
+    id: "RULE_NEW_TQQ",
+    code: "5X2 DOM TER QUA QUI",
+    ruleType: "5X2",
+    workDaysInCycle: 5,
+    restDaysInCycle: 2,
+    allowedRestDows: [0, 2, 3, 4],
+    fixedRestDows: [0],
+    fixedWeekdays: false,
+    maxConsecutiveWorkDays: 5,
+  };
+  const emp = { id: "emp_cross_near", fullName: "COLAB TROCA PROXIMA", hireDate: "2026-01-01" };
+  const allocations = [
+    {
+      id: "a_near",
+      employeeId: emp.id,
+      workPositionId: "p_near",
+      unitId: "LOJA_01",
+      sectorId: "SEC_CAIXA",
+      scheduleRuleId: ruleOld.id,
+      startDate: "2026-01-01",
+      endDate: null,
+    },
+  ];
+  const ruleAssignments = [
+    {
+      id: "ra_near",
+      employeeId: emp.id,
+      ruleId: ruleNew.id,
+      effectiveFrom: "2027-02-01",
+      effectiveTo: null,
+    },
+  ];
+  const rulesById = { [ruleOld.id]: ruleOld, [ruleNew.id]: ruleNew };
+
+  // Semana 24..30 teve [0, 1] (Dom 24 + Seg 25). Mais próximo em [[0,2],[0,3],[0,4]] é [0,2] (Ter).
+  // Próxima semana (31..06) avança +1 -> [0,3] (Qua 3).
+  const janEntries = [];
+  for (let d = 1; d <= 31; d++) {
+    const workDate = `2027-01-${String(d).padStart(2, "0")}`;
+    const isRest = [3, 4, 10, 11, 17, 18, 24, 25, 31].includes(d);
+    janEntries.push({
+      employeeId: emp.id,
+      workPositionId: "p_near",
+      unitId: "LOJA_01",
+      sectorId: "SEC_CAIXA",
+      workDate,
+      status: isRest ? "F" : "T",
+      origin: "AUTO_GENERATED",
+      ruleId: ruleOld.id,
+    });
+  }
+
+  const feb = generateEmployeeScheduleForMonth({
+    employee: emp,
+    yearMonth: "2027-02",
+    allocations,
+    ruleAssignments,
+    rulesById,
+    previousMonthEntries: janEntries,
+    employeeRotationRank: 2,
+  });
+
+  const febRests = feb.entries.filter((e) => e.status === "F").map((e) => Number(e.workDate.slice(8, 10)));
+  assert.deepEqual(febRests, [3, 7, 11, 14, 16, 21, 24, 28]);
+});
+
+test("Continuidade entre regras: previousCycleState preserva restDows e orienta troca de regra sem entradas anteriores", () => {
+  const ruleOld = {
+    id: "RULE_OLD_STATE",
+    code: "CAIXA_A",
+    ruleType: "5X2",
+    workDaysInCycle: 5,
+    restDaysInCycle: 2,
+    allowedRestDows: [0, 1, 2, 3, 4, 5, 6],
+    fixedRestDows: [0],
+    fixedWeekdays: false,
+    maxConsecutiveWorkDays: 5,
+  };
+  const ruleNew = {
+    id: "RULE_NEW_STATE",
+    code: "CAIXA_B",
+    ruleType: "5X2",
+    workDaysInCycle: 5,
+    restDaysInCycle: 2,
+    allowedRestDows: [0, 1, 2, 3, 4, 5, 6],
+    fixedRestDows: [0],
+    fixedWeekdays: false,
+    maxConsecutiveWorkDays: 5,
+  };
+  const emp = { id: "emp_cross_state", fullName: "COLAB STATE", hireDate: "2026-01-01" };
+  const allocations = [
+    {
+      id: "a_st",
+      employeeId: emp.id,
+      workPositionId: "p_st",
+      unitId: "LOJA_01",
+      sectorId: "SEC_CAIXA",
+      scheduleRuleId: ruleOld.id,
+      startDate: "2026-01-01",
+      endDate: null,
+    },
+  ];
+  const ruleAssignments = [
+    {
+      id: "ra_st",
+      employeeId: emp.id,
+      ruleId: ruleNew.id,
+      effectiveFrom: "2027-02-01",
+      effectiveTo: null,
+    },
+  ];
+  const rulesById = { [ruleOld.id]: ruleOld, [ruleNew.id]: ruleNew };
+
+  const janEntries = [];
+  for (let d = 1; d <= 31; d++) {
+    const workDate = `2027-01-${String(d).padStart(2, "0")}`;
+    const isRest = [3, 6, 10, 13, 17, 20, 24, 27, 31].includes(d);
+    janEntries.push({
+      employeeId: emp.id,
+      workPositionId: "p_st",
+      unitId: "LOJA_01",
+      sectorId: "SEC_CAIXA",
+      workDate,
+      status: isRest ? "F" : "T",
+      origin: "AUTO_GENERATED",
+      ruleId: ruleOld.id,
+    });
+  }
+
+  const janState = computeCycleStateFromEntries({
+    employee: emp,
+    entriesUpToDate: janEntries,
+    allocations,
+    ruleAssignments,
+    rulesById,
+  });
+  assert.deepEqual(janState.lastWeeklyRestAnchor.restDows, [0, 3]);
+
+  // Sem previousMonthEntries: usa savedAnchor.restDows mesmo com ruleId diferente
+  const feb = generateEmployeeScheduleForMonth({
+    employee: emp,
+    yearMonth: "2027-02",
+    allocations,
+    ruleAssignments,
+    rulesById,
+    previousMonthEntries: [],
+    previousCycleState: janState,
+    employeeRotationRank: 0,
+  });
+  // Semana 24..30 teve [0, 3] (Qua 27) -> 31..06 avança para [0, 4] (Qui 4)
+  const firstWeekRest = feb.entries
+    .filter((e) => e.workDate <= "2027-02-06" && e.status === "F")
+    .map((e) => Number(e.workDate.slice(8, 10)));
+  assert.deepEqual(firstWeekRest, [4]);
+});
