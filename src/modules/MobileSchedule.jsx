@@ -1,14 +1,16 @@
 import { useState } from "react";
-import { currentISODate, addDaysISO, getDayOfWeekISO, listDatesInYearMonth } from "../domain/scheduleEngine.js";
-import { states } from "../domain/competenceStatus.js";
-import { entryInfo, mobileMonth } from "../domain/mobileSchedule.js";
-import Icon from "../ui/Icon.jsx";
+import { currentISODate } from "../domain/scheduleEngine.js";
+import { states,stepMonth } from "../domain/competenceStatus.js";
+import { mobileMonth } from "../domain/mobileSchedule.js";
 import "./mobileSchedule.css";
+import TeamMonth,{Calendar} from "./TeamMonth.jsx";
+import Proposal from "./Proposal.jsx";
+import Inbox from "./Inbox.jsx";
+import MobileSwap from "./MobileSwap.jsx";
+import Icon from "../ui/Icon.jsx";
 
-const weekday = d=>["Dom","Seg","Ter","Qua","Qui","Sex","Sáb"][getDayOfWeekISO(d)];
-const short = d=>d.slice(5).split("-").reverse().join("/");
 
-export default function MobileSchedule({db,user,scope,units,unit,setUnit,month,setMonth,exit,logout,menu}) {
+export default function MobileSchedule({db,user,scope,units,unit,setUnit,month,setMonth,exit,logout,menu,submitSwap,swapsEnabled=false,lab=false,inbox}) {
   const [page,go]=useState(0);
   const [picked,pick]=useState("");
   const [selected,filter]=useState("");
@@ -16,51 +18,45 @@ export default function MobileSchedule({db,user,scope,units,unit,setUnit,month,s
   const date=picked.startsWith(month)?picked:today.startsWith(month)?today:month+"-01";
   const choose=d=>{pick(d);if (!d.startsWith(month)) setMonth(d.slice(0,7));};
   const {self,team,status,entries}=mobileMonth(db,unit,month,user,scope);
-  const start=addDaysISO(date,-getDayOfWeekISO(date));
-  const week=Array.from({length:7},(_,i)=>addDaysISO(start,i));
   const sector=entries.some(e=>e.sectorId===selected)?selected:"";
-  const rows=entries.filter(e=>e.workDate===date && (!team || !sector || e.sectorId===sector));
-  const working=rows.filter(e=>["T","MEIO_EXP"].includes(e.status));
   const people=new Map(db.employees.map(e=>[e.id,e.fullName]));
   const sectors=db.sectors.filter(s=>entries.some(e=>e.sectorId===s.id));
-  const ownDay=d=>entryInfo(db,entries.find(e=>e.workDate===d));
-  const accessible=team?["PUBLISHED","VALIDATED","DRAFT"].includes(status):status==="PUBLISHED";
+  const leader=team && user.role==="SECTOR_LEADER" && user.permissions.includes("SUGGEST_SCHEDULE_SWAP");
   const title=team?"Escala da equipe":"Minha escala";
   return <div className="unionMobile">
     <header><img src="/uniao-coracao.svg" alt="União"/><select aria-label="Loja" value={unit} onChange={e=>{filter("");setUnit(e.target.value)}}>
-      {units.map(u=><option key={u.id} value={u.id}>{u.name || u.code}</option>)}</select></header>
-    {page===0 && <>
+      {units.map(u=><option key={u.id} value={u.id}>{u.name || u.code}</option>)}</select>
+      {inbox && <Inbox {...inbox} open={item=>{
+        if(item.unitId && item.yearMonth){go(0);filter("");pick("");}
+        inbox.open?.(item);
+      }}/>}</header>
+    {page===0 && team && <>
       <div className="umRow"><h1>{title}</h1><button onClick={()=>choose(today)}>Hoje</button></div>
       <div className="umRow">
-        <button aria-label="Semana anterior" onClick={()=>choose(addDaysISO(date,-7))}><Icon name="chevronLeft"/></button>
+        <button aria-label="Mês anterior" onClick={()=>choose(stepMonth(month,-1)+"-01")}><Icon name="chevronLeft"/></button>
         <input type="month" aria-label="Competência" value={month} onChange={e=>{if(/^\d{4}-\d{2}$/.test(e.target.value))choose(e.target.value+"-01");}}/>
-        <button aria-label="Próxima semana" onClick={()=>choose(addDaysISO(date,7))}><Icon name="chevronRight"/></button>
+        <button aria-label="Próximo mês" onClick={()=>choose(stepMonth(month,1)+"-01")}><Icon name="chevronRight"/></button>
       </div>
-      <div className="umWeek">{week.map(d=><button key={d} aria-label={short(d)} aria-pressed={d===date} onClick={()=>choose(d)}>
-        {weekday(d)}<b>{d.slice(-2)}</b></button>)}</div>
       {team && <select aria-label="Setor" value={sector} onChange={e=>filter(e.target.value)}>
         <option value="">Todos os setores</option>{sectors.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}</select>}
-      <article>
-        <div className="umRow"><b>{weekday(date)} · {short(date)}</b><small>{team || accessible ? states[status][0] : "Sem publicação"}</small></div>
-        <h2>{!team && !self ? "Conta sem colaborador vinculado" : !accessible ? team?"Escala indisponível":"Aguardando publicação do RH" :
-          team ? rows.length ? new Set(working.map(e=>e.employeeId)).size+" em trabalho" : "Sem lançamentos" : ownDay(date)}</h2>
-        {!team && self && <span>{self.fullName}</span>}
-        {team && accessible && <span>{rows.length} lançamentos no dia</span>}
-      </article>
-      {menu.some(m=>m.id==="my_swap_requests") && <button onClick={()=>exit("my_swap_requests")}>Minhas solicitações de troca<Icon name="swap"/></button>}
-      {team && rows.map(e=><section key={e.id || e.employeeId+e.sectorId}><b>{people.get(e.employeeId)||"Colaborador"}</b>
-        <small>{sectors.find(s=>s.id===e.sectorId)?.name}</small>{entryInfo(db,e)}</section>)}
-      {!team && self && accessible && <><h3>Dias do mês</h3>{listDatesInYearMonth(month).map(d=>
-        <button className="umDay" key={d} aria-pressed={date===d} onClick={()=>{choose(d);document.querySelector(".unionMobile")?.scrollTo(0,0);}}>
-          <b>{weekday(d)} {short(d)}</b><span>{ownDay(d)}</span></button>)}</>}
+      <b>{states[status][0]}</b>
+      <TeamMonth key={unit+month} {...{db,unit,user,scope,month,entries,date,sector,people}}/>
     </>}
+    {page===0 && !team && (self ? <div className="twDialog">
+      <Calendar key={unit+month} {...{db,unit,user,scope}} person={{id:self.id,name:self.fullName}} initial={date} inline/>
+    </div> : <p>Conta sem colaborador vinculado</p>)}
+    {page===3 && leader && swapsEnabled && submitSwap && <MobileSwap key={unit+month} {...{db,entries,unit,month,submitSwap,status,user,scope,lab}} back={()=>go(1)}/>}
+    {(page===3 || (page===4 && !lab)) && (!leader || !swapsEnabled || !submitSwap) && <p>Trocas indisponíveis.</p>}
+    {page===4 && leader && (lab || swapsEnabled) && <Proposal key={unit+month} {...{db,unit,month,entries,submitSwap,status,lab}} back={()=>go(1)}/>}
     {page===1 && <><h1>Menu</h1><button onClick={()=>go(0)}>{title}</button>
-      <h3>ERP completo</h3>{menu.map(m=><button key={m.id} onClick={()=>exit(m.id)}>{m.label}<Icon name="chevronRight"/></button>)}</>}
+      {leader && (swapsEnabled && submitSwap ? <button onClick={()=>go(3)}>Solicitar troca de folgas<Icon name="swap"/></button> : <p>Trocas desativadas pelo RH.</p>)}
+      {leader && (lab || swapsEnabled) && <button onClick={()=>go(4)}>Sugerir escala<Icon name="edit"/></button>}
+      {menu.length>0 && <h3>ERP completo</h3>}{menu.map(m=><button key={m.id} onClick={()=>exit(m.id)}>{m.label}<Icon name="chevronRight"/></button>)}</>}
     {page===2 && <><h1>Perfil</h1><section><b>{user.fullName || self?.fullName || user.name}</b><small>{user.email}</small></section>
       {menu.some(m=>m.id==="my_profile_info") && <button onClick={()=>exit("my_profile_info")}>Meus dados cadastrais</button>}
-      <button onClick={()=>exit("schedules")}>Abrir ERP completo</button>
+      {team && menu.length>0 && <button onClick={()=>exit("schedules")}>Abrir ERP completo</button>}
       <button onClick={logout}>Sair da conta<Icon name="logout"/></button></>}
-    <nav>{["Escala","Menu","Perfil"].map((label,i)=><button key={label} aria-current={i===page?"page":undefined}
-      onClick={()=>{go(i);document.querySelector(".unionMobile")?.scrollTo(0,0);}}><Icon name={["calendar","layers","user"][i]} size={21}/>{label}</button>)}</nav>
+    <nav>{["Escala",...(team?["Menu"]:[]),"Perfil"].map((label,i)=><button key={label} aria-current={(label==="Perfil"?2:i)===page?"page":undefined}
+      onClick={()=>{go(label==="Perfil"?2:i);document.querySelector(".unionMobile")?.scrollTo(0,0);}}><Icon name={label==="Perfil"?"user":["calendar","layers"][i]} size={21}/>{label}</button>)}</nav>
   </div>;
 }

@@ -361,7 +361,7 @@ export default function App() {
     if (!supabaseClient || authState.gate !== "authenticated" || !activeProfile) return;
     try {
       const notifRes = await ErpRepository.listNotifications(supabaseClient, 50);
-      setServerNotifications(notifRes.notifications || []);
+      setServerNotifications((notifRes.notifications || []).map(n=>({...n,ownerId:activeProfile.id})));
       setUnreadNotifCount(Number(notifRes.unreadCount || 0));
       setPendingSwapCount(Number(notifRes.pendingSwapCount || 0));
       if (hasPermission(activeProfile.permissions || [], "REVIEW_SCHEDULE_SWAPS")) {
@@ -802,6 +802,21 @@ export default function App() {
         units={availableUnits} unit={effectiveUnitId} setUnit={setSelectedUnitId}
         month={selectedYearMonth} setMonth={setSelectedYearMonth} logout={handleSignOut}
         menu={authorizedNavGroups.flatMap(g=>g.items)}
+        inbox={{items:serverNotifications.filter(n=>n.ownerId===activeProfile.id),mark:async id=>{
+          await ErpRepository.markNotificationRead(supabaseClient,id);
+          await refreshServerNotifications();
+        },open:item=>{
+          if(availableUnits.some(u=>u.id===item.unitId)){
+            setSelectedUnitId(item.unitId);
+            if(item.yearMonth)setSelectedYearMonth(item.yearMonth);
+          }
+          if(item.swapRequestId && findNavItem("swap_center",authorizedNavGroups)){setActiveNavId("swap_center");setDesktop(true);}
+        }}}
+        swapsEnabled={swapSuggestionsEnabled}
+        submitSwap={async payload=>{
+          await ErpRepository.createSwapRequest(supabaseClient,payload);
+          await refreshServerNotifications();
+        }}
         exit={id=>{setActiveNavId(id);setDesktop(true);}}/>
     </Suspense>;
   }

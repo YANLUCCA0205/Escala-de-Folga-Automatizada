@@ -163,14 +163,24 @@ test("UI-01..03: Telas de autenticação corporativa e AppShell renderizam via V
     const own={linkedEmployeeId:"me",permissions:["VIEW_OWN_SCHEDULE"]};
     assert.match(renderMobile(own),/Folga Normal/);
     assert.match(renderMobile(own),/Sem lançamento/);
-    assert.doesNotMatch(renderMobile(own),/Férias|Outra pessoa/);
+    assert.doesNotMatch(renderMobile(own),/aria-label="[^"]*Férias|Outra pessoa/);
     assert.match(renderMobile({...own,linkedEmployeeId:null}),/Conta sem colaborador/);
     mobileDb.monthlySchedules[0].status="DRAFT";
-    assert.doesNotMatch(renderMobile(own),/Folga Normal|Férias/);
+    assert.doesNotMatch(renderMobile(own),/Folga Normal|aria-label="[^"]*Férias/);
     const lead={permissions:["VIEW_SCHEDULE"],authorizedSectors:[{unitId:unit,sectorId:"s"}]};
     assert.match(renderMobile(lead,"SECTOR"),/Folga Normal/);
     assert.doesNotMatch(renderMobile(lead,"SECTOR"),/Outra pessoa/);
     assert.match(renderMobile(lead,"UNIT"),/Outra pessoa/);
+    assert.match(renderMobile(lead,"SECTOR"),/<button data-shift="F"/);
+    assert.match(renderMobile(lead,"SECTOR"),/Buscar colaborador/);
+    assert.doesNotMatch(renderMobile(own),/Buscar colaborador/);
+    mobileDb.monthlySchedules.push({unitId:unit,yearMonth:"2026-12",status:"PUBLISHED"});
+    mobileDb.dailyEntriesByMonth["2026-12"]=[
+      {unitId:unit,sectorId:"s",employeeId:"me",workDate:"2026-12-31",status:"A"},
+      {unitId:unit,sectorId:"b",employeeId:"other",workDate:"2026-12-31",status:"V"}
+    ];
+    assert.doesNotMatch(renderMobile(lead,"SECTOR"),/<button data-shift="A"/);
+    assert.doesNotMatch(renderMobile(lead,"SECTOR"),/Outra pessoa/);
     const fictDb = buildFictitiousErpDatabase();
     const rulesHtml = renderToStaticMarkup(
       createElement(RulesShiftsAndCalendarModule, {
