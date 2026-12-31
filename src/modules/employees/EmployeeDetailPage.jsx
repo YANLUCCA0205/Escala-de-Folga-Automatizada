@@ -49,7 +49,10 @@ import {
   DIAS_SEMANA_CURTO,
   normalizeScheduleRule,
 } from "../../domain/scheduleEngine.js";
-import { validateContractDateChange } from "../../domain/businessRulesValidator.js";
+import {
+  applyOpenEndedEffectiveEntry,
+  validateContractDateChange,
+} from "../../domain/businessRulesValidator.js";
 
 const DOW_LABELS = [
   ["1", "Segunda-feira"],
@@ -526,7 +529,6 @@ export default function EmployeeDetailPage({
       if (onNotify) onNotify(movVal.errors[0]?.message || "Movimentação bloqueada.", "err");
       return;
     }
-    const prevEndDate = addDaysISO(movStartDate, -1);
     try {
       await onMutateDb({
         permission: "TRANSFER_EMPLOYEES",
@@ -560,29 +562,32 @@ export default function EmployeeDetailPage({
           }
           if (!targetPos) return;
 
-          draft.allocations.forEach((a) => {
-            if (a.employeeId === employee.id && (!a.endDate || a.endDate >= movStartDate)) {
-              a.endDate = prevEndDate;
-              if (a.workPositionId !== targetPos.id) {
-                const oldPos = draft.workPositions.find((p) => p.id === a.workPositionId);
-                if (oldPos) oldPos.status = "OPEN_AUTHORIZED";
-              }
-            }
-          });
-
-          draft.allocations.push({
-            id: `ALLOC_${employee.id}_${Date.now()}`,
+          const allocResult = applyOpenEndedEffectiveEntry(draft.allocations, {
             employeeId: employee.id,
-            workPositionId: targetPos.id,
-            unitId: targetPos.unitId,
-            sectorId: targetPos.sectorId,
-            roleId: targetPos.roleId,
-            workShiftId: effectiveMovShiftId || targetPos.defaultShiftId,
-            scheduleRuleId: effectiveMovRuleId || targetPos.defaultRuleId,
             startDate: movStartDate,
-            endDate: null,
-            transferReason: movReason.trim(),
+            startKey: "startDate",
+            endKey: "endDate",
+            newEntry: {
+              id: `ALLOC_${employee.id}_${Date.now()}`,
+              employeeId: employee.id,
+              workPositionId: targetPos.id,
+              unitId: targetPos.unitId,
+              sectorId: targetPos.sectorId,
+              roleId: targetPos.roleId,
+              workShiftId: effectiveMovShiftId || targetPos.defaultShiftId,
+              scheduleRuleId: effectiveMovRuleId || targetPos.defaultRuleId,
+              startDate: movStartDate,
+              endDate: null,
+              transferReason: movReason.trim(),
+            },
           });
+          for (const prevAlloc of [...allocResult.closed, ...allocResult.replaced]) {
+            if (prevAlloc.workPositionId !== targetPos.id) {
+              const oldPos = draft.workPositions.find((p) => p.id === prevAlloc.workPositionId);
+              if (oldPos) oldPos.status = "OPEN_AUTHORIZED";
+            }
+          }
+          draft.allocations = allocResult.records;
           targetPos.status = "FILLED";
 
           const empTarget = draft.employees.find((x) => x.id === employee.id);
@@ -593,20 +598,22 @@ export default function EmployeeDetailPage({
           }
 
           if (movChangeJourney || !currentAlloc) {
-            if (!draft.ruleAssignments) draft.ruleAssignments = [];
-            draft.ruleAssignments.forEach((ra) => {
-              if (ra.employeeId === employee.id && (!ra.effectiveTo || ra.effectiveTo >= movStartDate)) {
-                ra.effectiveTo = prevEndDate;
-              }
-            });
-            draft.ruleAssignments.push({
-              id: `RA_${employee.id}_${Date.now()}`,
+            const raResult = applyOpenEndedEffectiveEntry(draft.ruleAssignments || [], {
               employeeId: employee.id,
-              ruleId: effectiveMovRuleId || targetPos.defaultRuleId,
-              effectiveFrom: movStartDate,
-              effectiveTo: null,
-              reason: movReason.trim(),
+              startDate: movStartDate,
+              startKey: "effectiveFrom",
+              endKey: "effectiveTo",
+              newEntry: {
+                id: `RA_${employee.id}_${Date.now()}`,
+                employeeId: employee.id,
+                unitId: targetPos.unitId,
+                ruleId: effectiveMovRuleId || targetPos.defaultRuleId,
+                effectiveFrom: movStartDate,
+                effectiveTo: null,
+                reason: movReason.trim(),
+              },
             });
+            draft.ruleAssignments = raResult.records;
           }
         },
       });
@@ -767,7 +774,6 @@ export default function EmployeeDetailPage({
   };
 
   const handleConfirmJourneyChange = async () => {
-    const prevEndDate = addDaysISO(journeyStartDate, -1);
     try {
       await onMutateDb({
         permission: "ASSIGN_EMPLOYEE_RULES",
@@ -778,39 +784,43 @@ export default function EmployeeDetailPage({
         unitId: currentAlloc.unitId || mainUnitId,
         summary: `Jornada/regra de ${employee.fullName} atualizada a partir de ${formatDateBR(journeyStartDate)}.`,
         updater: (draft) => {
-          draft.allocations.forEach((a) => {
-            if (a.employeeId === employee.id && (!a.endDate || a.endDate >= journeyStartDate)) {
-              a.endDate = prevEndDate;
-            }
-          });
-          draft.allocations.push({
-            id: `ALLOC_${employee.id}_${Date.now()}`,
+          const allocResult = applyOpenEndedEffectiveEntry(draft.allocations, {
             employeeId: employee.id,
-            workPositionId: currentAlloc.workPositionId,
-            unitId: currentAlloc.unitId,
-            sectorId: currentAlloc.sectorId,
-            roleId: currentAlloc.roleId,
-            workShiftId: journeyShiftId,
-            scheduleRuleId: journeyRuleId,
             startDate: journeyStartDate,
-            endDate: null,
-            transferReason: journeyReason.trim(),
+            startKey: "startDate",
+            endKey: "endDate",
+            newEntry: {
+              id: `ALLOC_${employee.id}_${Date.now()}`,
+              employeeId: employee.id,
+              workPositionId: currentAlloc.workPositionId,
+              unitId: currentAlloc.unitId,
+              sectorId: currentAlloc.sectorId,
+              roleId: currentAlloc.roleId,
+              workShiftId: journeyShiftId,
+              scheduleRuleId: journeyRuleId,
+              startDate: journeyStartDate,
+              endDate: null,
+              transferReason: journeyReason.trim(),
+            },
           });
-          if (!draft.ruleAssignments) draft.ruleAssignments = [];
-          draft.ruleAssignments.forEach((ra) => {
-            if (ra.employeeId === employee.id && (!ra.effectiveTo || ra.effectiveTo >= journeyStartDate)) {
-              ra.effectiveTo = prevEndDate;
-            }
-          });
-          draft.ruleAssignments.push({
-            id: `RA_${employee.id}_${Date.now()}`,
+          draft.allocations = allocResult.records;
+
+          const raResult = applyOpenEndedEffectiveEntry(draft.ruleAssignments || [], {
             employeeId: employee.id,
-            unitId: currentAlloc.unitId || mainUnitId,
-            ruleId: journeyRuleId,
-            effectiveFrom: journeyStartDate,
-            effectiveTo: null,
-            reason: journeyReason.trim(),
+            startDate: journeyStartDate,
+            startKey: "effectiveFrom",
+            endKey: "effectiveTo",
+            newEntry: {
+              id: `RA_${employee.id}_${Date.now()}`,
+              employeeId: employee.id,
+              unitId: currentAlloc.unitId || mainUnitId,
+              ruleId: journeyRuleId,
+              effectiveFrom: journeyStartDate,
+              effectiveTo: null,
+              reason: journeyReason.trim(),
+            },
           });
+          draft.ruleAssignments = raResult.records;
         },
       });
       setJourneyReason("");
@@ -2184,8 +2194,34 @@ export default function EmployeeDetailPage({
                     </div>
                     <div style={{ fontSize: "var(--erp-text-xs)", color: "var(--erp-ink-secondary)" }}>
                       Jornada: <strong>{selectedMovShift?.name || "—"}</strong> · Regra:{" "}
-                      <strong>{selectedMovRule?.code || "—"}</strong> · Histórico anterior encerrado em{" "}
-                      <strong>{formatDateBR(addDaysISO(movStartDate, -1))}</strong>.
+                      <strong>{selectedMovRule?.code || "—"}</strong> ·{" "}
+                      {(() => {
+                        const willReplaceAlloc = empAllocs.some(
+                          (a) => (!a.endDate || a.endDate >= movStartDate) && a.startDate >= movStartDate
+                        );
+                        const willReplaceRa =
+                          (movChangeJourney || !currentAlloc) &&
+                          (db.ruleAssignments || []).some(
+                            (ra) =>
+                              ra.employeeId === employee.id &&
+                              (!ra.effectiveTo || ra.effectiveTo >= movStartDate) &&
+                              ra.effectiveFrom >= movStartDate
+                          );
+                        if (willReplaceAlloc || willReplaceRa) {
+                          return (
+                            <>
+                              Vigência existente em ou após{" "}
+                              <strong>{formatDateBR(movStartDate)}</strong> será substituída por este lançamento.
+                            </>
+                          );
+                        }
+                        return (
+                          <>
+                            Histórico anterior encerrado em{" "}
+                            <strong>{formatDateBR(addDaysISO(movStartDate, -1))}</strong>.
+                          </>
+                        );
+                      })()}
                     </div>
                     <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
                       <Button variant="secondary" size="sm" onClick={() => setMovReviewOpen(false)}>
@@ -2625,6 +2661,32 @@ export default function EmployeeDetailPage({
                         {shiftsById[journeyShiftId]?.name || "—"} · <strong>Regra:</strong>{" "}
                         {currentRule?.code || "—"} → {rulesById[journeyRuleId]?.code || "—"}
                       </div>
+                      {(() => {
+                        const replacedStarts = [
+                          ...empAllocs
+                            .filter((a) => (!a.endDate || a.endDate >= journeyStartDate) && a.startDate >= journeyStartDate)
+                            .map((a) => a.startDate),
+                          ...(db.ruleAssignments || [])
+                            .filter(
+                              (ra) =>
+                                ra.employeeId === employee.id &&
+                                (!ra.effectiveTo || ra.effectiveTo >= journeyStartDate) &&
+                                ra.effectiveFrom >= journeyStartDate
+                            )
+                            .map((ra) => ra.effectiveFrom),
+                        ].sort();
+                        if (replacedStarts.length === 0) return null;
+                        const hasFuture = replacedStarts.some((d) => d > journeyStartDate);
+                        const distinctDates = Array.from(new Set(replacedStarts)).map(formatDateBR).join(", ");
+                        return (
+                          <div style={{ color: hasFuture ? "var(--erp-warning-ink, #92400e)" : "var(--erp-brand-blue-deep)" }}>
+                            <strong>{hasFuture ? "Atenção:" : "Correção na mesma data:"}</strong>{" "}
+                            {hasFuture
+                              ? `A(s) vigência(s) lançada(s) em ${distinctDates} será(ão) substituída(s) por este novo registro.`
+                              : `A vigência atual iniciada em ${distinctDates} será substituída por este novo registro, sem gerar datas invertidas.`}
+                          </div>
+                        );
+                      })()}
                       <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
                         <Button variant="secondary" size="sm" onClick={() => setJourneyReviewOpen(false)}>
                           Ajustar

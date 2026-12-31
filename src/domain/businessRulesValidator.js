@@ -543,6 +543,52 @@ export function applyRuleAssignmentsWithSplit(
 }
 
 /**
+ * Encerra na véspera vigências anteriores (início < `startDate`) e substitui
+ * registros com início igual ou posterior (`>= startDate`) ao gravar uma nova
+ * vigência aberta (`endDate`/`effectiveTo` = null), evitando datas invertidas
+ * (`INVALID_DATE_RANGE`) e sobreposições em correções de lançamento.
+ */
+export function applyOpenEndedEffectiveEntry(
+  records = [],
+  { employeeId, startDate, startKey, endKey, newEntry }
+) {
+  const prevEndDate = addDaysISO(startDate, -1);
+  const next = [];
+  const closed = [];
+  const replaced = [];
+  let reusedId = null;
+
+  for (const rec of records || []) {
+    if (rec?.employeeId !== employeeId) {
+      next.push(rec);
+      continue;
+    }
+    const recStart = rec[startKey];
+    const recEnd = rec[endKey];
+    const overlaps = !recEnd || recEnd >= startDate;
+    if (!overlaps) {
+      next.push(rec);
+      continue;
+    }
+    if (recStart && recStart < startDate) {
+      const updated = { ...rec, [endKey]: prevEndDate };
+      closed.push(updated);
+      next.push(updated);
+    } else {
+      replaced.push(rec);
+      if (!reusedId && recStart === startDate && rec.id) {
+        reusedId = rec.id;
+      }
+    }
+  }
+
+  const created = reusedId ? { ...newEntry, id: reusedId } : { ...newEntry };
+  next.push(created);
+
+  return { records: next, created, closed, replaced };
+}
+
+/**
  * Planeja a aplicação em massa de uma vigência de regra de escala para todos os
  * colaboradores ativos de um setor nas lojas selecionadas.
  */

@@ -29,6 +29,7 @@ import {
   stripSensitivePersonalFields,
 } from "../domain/employeeDomain.js";
 import { ErpRepository } from "../services/erpRepository.js";
+import { applyOpenEndedEffectiveEntry } from "../domain/businessRulesValidator.js";
 
 import {
   createDatabase,
@@ -646,4 +647,74 @@ test("EMP-05 (SSR): Listagem profissional refinada, cadastro progressivo em 5 et
   } finally {
     await vite.close();
   }
+});
+
+test("EMP-07: Correção de jornada/regra na mesma data ou data anterior substitui vigência sem inverter datas", () => {
+  // Cenário real: alocação desde 2018-07-16 e regra lançada em 2027-01-01; correção em 2027-01-01
+  const allocs = [
+    { id: "A_OLD", employeeId: "EMP_1", workPositionId: "POS_1", startDate: "2018-07-16", endDate: null },
+    { id: "A_OTHER", employeeId: "EMP_2", workPositionId: "POS_2", startDate: "2027-01-01", endDate: null },
+  ];
+  const allocRes = applyOpenEndedEffectiveEntry(allocs, {
+    employeeId: "EMP_1",
+    startDate: "2027-01-01",
+    startKey: "startDate",
+    endKey: "endDate",
+    newEntry: { id: "A_NEW", employeeId: "EMP_1", workPositionId: "POS_1", startDate: "2027-01-01", endDate: null },
+  });
+  assert.equal(allocRes.closed.length, 1);
+  assert.equal(allocRes.replaced.length, 0);
+  const oldAlloc = allocRes.records.find((a) => a.id === "A_OLD");
+  assert.equal(oldAlloc.endDate, "2026-12-31");
+  assert.equal(allocRes.records.find((a) => a.id === "A_NEW")?.startDate, "2027-01-01");
+  assert.equal(allocRes.records.find((a) => a.id === "A_OTHER")?.endDate, null);
+
+  const rules = [
+    { id: "RA_HIST", employeeId: "EMP_1", ruleId: "R_OLD", effectiveFrom: "2025-01-01", effectiveTo: "2026-12-31" },
+    { id: "RA_SAME", employeeId: "EMP_1", ruleId: "R_WRONG", effectiveFrom: "2027-01-01", effectiveTo: null },
+    { id: "RA_OTHER", employeeId: "EMP_2", ruleId: "R_KEEP", effectiveFrom: "2027-01-01", effectiveTo: null },
+  ];
+  const raRes = applyOpenEndedEffectiveEntry(rules, {
+    employeeId: "EMP_1",
+    startDate: "2027-01-01",
+    startKey: "effectiveFrom",
+    endKey: "effectiveTo",
+    newEntry: {
+      id: "RA_NEW",
+      employeeId: "EMP_1",
+      ruleId: "R_FIXED",
+      effectiveFrom: "2027-01-01",
+      effectiveTo: null,
+      reason: "Correção de Regra de Escala",
+    },
+  });
+  // Substitui no mesmo ID sem criar data final anterior à inicial
+  assert.equal(raRes.replaced.length, 1);
+  assert.equal(raRes.created.id, "RA_SAME");
+  const emp1Rules = raRes.records.filter((r) => r.employeeId === "EMP_1");
+  assert.equal(emp1Rules.length, 2);
+  for (const r of emp1Rules) {
+    assert.ok(!r.effectiveTo || r.effectiveTo >= r.effectiveFrom);
+  }
+  const activeEmp1 = emp1Rules.find((r) => r.effectiveTo === null);
+  assert.equal(activeEmp1.id, "RA_SAME");
+  assert.equal(activeEmp1.ruleId, "R_FIXED");
+  assert.equal(raRes.records.find((r) => r.id === "RA_OTHER")?.ruleId, "R_KEEP");
+
+  // Correção com data anterior a lançamento futuro errado: encerra anterior na véspera e substitui o futuro
+  const futureRules = [
+    { id: "RA_BASE", employeeId: "EMP_1", ruleId: "R_1", effectiveFrom: "2026-01-01", effectiveTo: "2027-01-04" },
+    { id: "RA_FUTURE", employeeId: "EMP_1", ruleId: "R_WRONG", effectiveFrom: "2027-01-05", effectiveTo: null },
+  ];
+  const backRes = applyOpenEndedEffectiveEntry(futureRules, {
+    employeeId: "EMP_1",
+    startDate: "2027-01-01",
+    startKey: "effectiveFrom",
+    endKey: "effectiveTo",
+    newEntry: { id: "RA_FIX", employeeId: "EMP_1", ruleId: "R_2", effectiveFrom: "2027-01-01", effectiveTo: null },
+  });
+  assert.equal(backRes.records.find((r) => r.id === "RA_BASE")?.effectiveTo, "2026-12-31");
+  assert.equal(backRes.records.find((r) => r.id === "RA_FUTURE"), undefined);
+  assert.equal(backRes.records.find((r) => r.id === "RA_FIX")?.effectiveFrom, "2027-01-01");
+  assert.equal(backRes.replaced.length, 1);
 });

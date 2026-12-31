@@ -1232,6 +1232,12 @@ export class ErpRepository {
           "Operação recusada pelo servidor: não é permitido registrar evento posterior ao desligamento.",
         OVERLAPPING_UNAVAILABILITY:
           "Operação recusada pelo servidor: o período informado sobrepõe outro evento já registrado.",
+        INVALID_DATE:
+          "Operação recusada pelo servidor: uma ou mais datas informadas são inválidas.",
+        INVALID_DATE_RANGE:
+          "Operação recusada pelo servidor: a data final de vigência não pode ser anterior à data inicial.",
+        OVERLAPPING_RULE_ASSIGNMENT:
+          "Operação recusada pelo servidor: a vigência informada sobrepõe outra atribuição de regra já registrada.",
         DUPLICATE_EVENT_ID:
           "Operação recusada pelo servidor: identificador de evento duplicado.",
         EMPLOYEE_NOT_FOUND:
