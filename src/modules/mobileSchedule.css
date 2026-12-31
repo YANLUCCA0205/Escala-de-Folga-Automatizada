@@ -1,0 +1,25 @@
+.unionMobile{background:#f1f5fb;color:#142b4d;font:500 14px/1.5 Montserrat,system-ui,sans-serif;max-width:760px;margin:auto;min-height:100dvh;height:100dvh;overflow:auto;padding:0 15px calc(94px + env(safe-area-inset-bottom));overflow-wrap:anywhere}
+.unionMobile header,.unionMobile nav,.unionMobile button,.umRow{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.unionMobile header{background:white;margin:0 -15px;padding:10px 15px;border-bottom:1px solid #dbe4ef}
+.unionMobile img{width:42px}
+.unionMobile h1{font-size:23px;letter-spacing:-.8px;font-weight:750;margin:20px 0 14px}
+.unionMobile h3{font-size:16px;font-weight:700;margin:20px 0 8px}
+.unionMobile button,.unionMobile select,.unionMobile input,.unionMobile section{background:white;color:inherit;border:0;min-height:46px;border-radius:13px;padding:11px;font:inherit;font-weight:600;min-width:0}
+.unionMobile select,.unionMobile>button{width:100%;margin:4px 0}
+.unionMobile input{flex:1;text-align:center}
+.unionMobile button:active{opacity:.72}
+.unionMobile section{margin:7px 0;padding:14px;font-size:13px;font-weight:500}
+.unionMobile section small{display:block;color:#516786;margin:3px 0}
+.umWeek{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;margin:12px 0}
+.umWeek button,.unionMobile nav button{flex-direction:column;justify-content:center;padding:10px 0;font-size:12px;gap:4px}
+.umWeek b{font-size:17px}
+.unionMobile button[aria-pressed=true]{background:#275897;color:white}
+.unionMobile article{background:#142b4d;color:white;border-radius:20px;padding:19px;margin:12px 0;border-left:5px solid #e9403c}
+.unionMobile article small{background:#294975;border-radius:20px;padding:5px 10px}
+.unionMobile article h2{font-size:23px;letter-spacing:-.6px;font-weight:700;margin:14px 0 3px}
+.unionMobile article span{font-size:12px;color:#c7dbf6}
+.unionMobile .umDay{font-size:13px;text-align:right}
+.unionMobile .umDay b{white-space:nowrap}
+.unionMobile nav{position:fixed;inset:auto 0 0;margin:auto;max-width:760px;background:white;padding:7px 12px calc(7px + env(safe-area-inset-bottom));border-top:1px solid #dbe4ef}
+.unionMobile nav button{flex:1;color:#55657a}
+.unionMobile nav button[aria-current]{background:#e8f1ff;color:#204e8a}

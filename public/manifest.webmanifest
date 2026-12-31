@@ -1,0 +1,22 @@
+{
+  "name": "União Equipe",
+  "short_name": "União",
+  "id": "/",
+  "scope": "/",
+  "start_url": "/",
+  "display": "standalone",
+  "theme_color": "#142b4d",
+  "background_color": "#f2f5fa",
+  "icons": [
+    {
+      "src": "/uniao-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/uniao-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

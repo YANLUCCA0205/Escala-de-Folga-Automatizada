@@ -54,6 +54,7 @@ import {
   filterNavGroupsByPermissions,
   findNavItem,
 } from "./layout/navigation.js";
+const MobileSchedule = lazy(() => import("./modules/MobileSchedule.jsx"));
 const DashboardAndBiModule = lazy(() => import("./modules/DashboardAndBiModule.jsx"));
 const ScheduleGridModule = lazy(() => import("./modules/ScheduleGridModule.jsx"));
 const OrganizationAndPositionsModule = lazy(() =>
@@ -100,6 +101,14 @@ export default function App() {
   const mutationCallbacksRef = useRef({});
 
   // Navegação e contexto global único de unidade
+  const [mobile,setMobile] = useState(()=>typeof window !== "undefined" && !!window.matchMedia?.("(max-width: 760px), (display-mode: standalone) and (max-width: 1000px)").matches);
+  const [desktop,setDesktop] = useState(false);
+  useEffect(()=>{
+    const media=window.matchMedia?.("(max-width: 760px), (display-mode: standalone) and (max-width: 1000px)");
+    const update=()=>setMobile(media.matches);
+    media?.addEventListener("change",update);
+    return ()=>media?.removeEventListener("change",update);
+  },[]);
   const [navigation, setNavigation] = useState({ id: "schedules" });
   const activeNavId = navigation.id;
   const setActiveNavId = (id) => setNavigation({ id });
@@ -546,6 +555,7 @@ export default function App() {
 
   // Handlers de autenticação
   const handleSignIn = async (credentials) => {
+    setDesktop(false);
     setSelectedYearMonth(currentYearMonth());
     setAuthBusy(true);
     setLoginNotice(null);
@@ -769,6 +779,17 @@ export default function App() {
     activeModuleKey === "swap_center";
   const isEmptyEnvironmentWithoutUnits = (db?.units || []).filter((u) => u.active !== false).length === 0;
 
+  const mobileAllowed = mobile && !previewRole && !settings?.maintenance_mode && effectiveUnitId &&
+    findNavItem("schedules",authorizedNavGroups) && !dbError && db && !dbLoading;
+  if (mobileAllowed && !desktop) {
+    return <Suspense fallback={<p>Carregando escala…</p>}>
+      <MobileSchedule key={activeProfile.id} db={db} user={activeProfile} scope={resolveUserScopeType(activeProfile)}
+        units={availableUnits} unit={effectiveUnitId} setUnit={setSelectedUnitId}
+        month={selectedYearMonth} setMonth={setSelectedYearMonth} logout={handleSignOut}
+        menu={authorizedNavGroups.flatMap(g=>g.items)}
+        exit={id=>{setActiveNavId(id);setDesktop(true);}}/>
+    </Suspense>;
+  }
   return (
     <AppShell
       navGroups={authorizedNavGroups}
@@ -800,6 +821,7 @@ export default function App() {
       maintenanceBanner={settings?.maintenance_mode}
       onSignOut={handleSignOut}
     >
+      {mobileAllowed && desktop && <button className="erp-btn erp-btn--primary" onClick={()=>setDesktop(false)}>Voltar à escala mobile</button>}
       {toastMsg && (
         <div
           className="no-print"

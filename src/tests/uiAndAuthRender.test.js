@@ -145,6 +145,32 @@ test("UI-01..03: Telas de autenticação corporativa e AppShell renderizam via V
     const { buildFictitiousErpDatabase } = await import(
       "../../scripts/tutorial-generator/security/fictitiousSeed.js"
     );
+    const {default: MobileSchedule} = await vite.ssrLoadModule("/src/modules/MobileSchedule.jsx");
+    const unit="u", month="2027-01";
+    const mobileDb={
+      employees:[{id:"me",fullName:"Ana"},{id:"other",fullName:"Outra pessoa"}],
+      sectors:[{id:"s",name:"Caixa"}], allocations:[], workShifts:[],
+      monthlySchedules:[{unitId:unit,yearMonth:month,status:"PUBLISHED"}],
+      dailyEntriesByMonth:{[month]:[
+        {unitId:unit,sectorId:"s",employeeId:"me",workDate:month+"-01",status:"F"},
+        {unitId:unit,sectorId:"b",employeeId:"other",workDate:month+"-01",status:"V"},
+        {unitId:"else",employeeId:"me",workDate:month+"-02",status:"V"}
+      ]}
+    };
+    const renderMobile=(user,scope="SELF")=>renderToStaticMarkup(createElement(MobileSchedule,{
+      db:mobileDb,user,scope,unit,month,units:[{id:unit,name:"Loja"}],menu:[]
+    }));
+    const own={linkedEmployeeId:"me",permissions:["VIEW_OWN_SCHEDULE"]};
+    assert.match(renderMobile(own),/Folga Normal/);
+    assert.match(renderMobile(own),/Sem lançamento/);
+    assert.doesNotMatch(renderMobile(own),/Férias|Outra pessoa/);
+    assert.match(renderMobile({...own,linkedEmployeeId:null}),/Conta sem colaborador/);
+    mobileDb.monthlySchedules[0].status="DRAFT";
+    assert.doesNotMatch(renderMobile(own),/Folga Normal|Férias/);
+    const lead={permissions:["VIEW_SCHEDULE"],authorizedSectors:[{unitId:unit,sectorId:"s"}]};
+    assert.match(renderMobile(lead,"SECTOR"),/Folga Normal/);
+    assert.doesNotMatch(renderMobile(lead,"SECTOR"),/Outra pessoa/);
+    assert.match(renderMobile(lead,"UNIT"),/Outra pessoa/);
     const fictDb = buildFictitiousErpDatabase();
     const rulesHtml = renderToStaticMarkup(
       createElement(RulesShiftsAndCalendarModule, {

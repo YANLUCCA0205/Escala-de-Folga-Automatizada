@@ -2309,7 +2309,7 @@ export default function ScheduleGridModule({
 
   // Visão exclusiva do perfil EMPLOYEE: somente sua própria escala publicada
   if (isSelfEmployeeView) {
-    const linkedEmpId = currentUser?.linkedEmployeeId || db.employees?.[0]?.id || "";
+    const linkedEmpId = currentUser?.linkedEmployeeId || "";
     const selfEmp = (db.employees || []).find((e) => e.id === linkedEmpId) || null;
     const isPublishedForEmployee = currentMonthlySchedule.status === "PUBLISHED";
     const selfAlloc = selfEmp
@@ -2328,7 +2328,7 @@ export default function ScheduleGridModule({
       const lines = ["Data;Dia;Status;Horario;AlmoçoDomingo"];
       for (const d of monthDates) {
         const en = selfEntries[d];
-        const st = en?.status || "T";
+        const st = en?.status || "EMPTY";
         const dow = getDayOfWeekISO(d);
         lines.push(
           [
@@ -2442,7 +2442,7 @@ export default function ScheduleGridModule({
                 <tbody>
                   {monthDates.map((d) => {
                     const en = selfEntries[d];
-                    const st = en?.status || "T";
+                    const st = en?.status || "EMPTY";
                     const dow = getDayOfWeekISO(d);
                     return (
                       <tr key={d}>
