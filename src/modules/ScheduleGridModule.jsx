@@ -1,6 +1,6 @@
 import { SundayPlanning } from "./SpecialSundays.jsx";
 import { sundayLabel, planningCalendar } from "../domain/specialSunday.js";
-import { positionAllocations, positionOccupant } from "../domain/positionContinuity.js";
+import { positionAllocations, positionOccupant, effectivePositionStatus } from "../domain/positionContinuity.js";
 import CompetencePicker from "../ui/CompetencePicker.jsx";
 import { projectVacationCells } from "../domain/scheduleOperations.js";
 // =============================================================================
@@ -464,6 +464,25 @@ export default function ScheduleGridModule({
     [db.dailyEntriesByMonth, nextYearMonth, selectedUnitId, sharedRateioEmpIdsForUnit]
   );
 
+  // Mapa rápido de pré-escalas de vagas abertas autorizadas (prevYearMonth + selectedYearMonth)
+  const vacantPlansByPosDate = useMemo(() => {
+    const map = {};
+    const addList = (list) => {
+      for (const vp of list || []) {
+        if (!vp?.workPositionId || !vp?.workDate) continue;
+        if (vp.unitId && vp.unitId !== selectedUnitId) {
+          const posObj = (db.workPositions || []).find((p) => p.id === vp.workPositionId);
+          if (!posObj?.isSharedRateio) continue;
+        }
+        if (!map[vp.workPositionId]) map[vp.workPositionId] = {};
+        map[vp.workPositionId][vp.workDate] = vp;
+      }
+    };
+    addList(db.vacantPositionPlansByMonth?.[prevYearMonth]);
+    addList(db.vacantPositionPlansByMonth?.[selectedYearMonth]);
+    return map;
+  }, [db.vacantPositionPlansByMonth, db.workPositions, prevYearMonth, selectedYearMonth, selectedUnitId]);
+
   const entriesByEmpDate = useMemo(
     () =>
       projectVacationCells({
@@ -853,6 +872,49 @@ export default function ScheduleGridModule({
       restoreAuto = false,
     }) => {
       if (!canEditSchedule || isLockedPublished) return null;
+
+      // Pré-escala de vaga aberta autorizada (sem titular): bloqueia apenas FROZEN / DEACTIVATED / OPEN_UNPLANNED
+      if (emp?.isVacantPlaceholder) {
+        if (!pos || ["FROZEN", "DEACTIVATED", "OPEN_UNPLANNED"].includes(pos.status)) {
+          notifyBlocked("Vaga congelada ou não autorizada — edição bloqueada.");
+          return null;
+        }
+        const owningUnitId = pos.unitId || selectedUnitId;
+        if (owningUnitId && owningUnitId !== selectedUnitId) {
+          const ownerHeader = (db.monthlySchedules || []).find(
+            (ms) => ms.unitId === owningUnitId && ms.yearMonth === selectedYearMonth
+          );
+          if (isScheduleLockedForEditing(ownerHeader)) {
+            notifyBlocked(
+              `Edição bloqueada: a unidade proprietária (${owningUnitId}) está com ${selectedYearMonth} PUBLICADA.`
+            );
+            return null;
+          }
+        }
+        const curPlan = vacantPlansByPosDate[pos.id]?.[isoDate] || null;
+        const curPlanStatus = curPlan?.status || "EMPTY";
+        const nextPlanStatus = restoreAuto
+          ? "EMPTY"
+          : targetStatus !== null
+            ? targetStatus
+            : curPlanStatus;
+        if (nextPlanStatus === curPlanStatus && !restoreAuto) return null;
+        if (restoreAuto && !curPlan) return null;
+        return {
+          emp,
+          pos,
+          isoDate,
+          isVacantPlan: true,
+          workPositionId: pos.id,
+          curEntry: curPlan,
+          curStatus: curPlanStatus,
+          nextStatus: nextPlanStatus,
+          nextLunchSlot: null,
+          restoreAuto,
+          owningUnitId,
+        };
+      }
+
       const curEntry = entriesByEmpDate[emp.id]?.[isoDate];
       const curStatus = curEntry?.status || "T";
       if (["V", "LM", "INSS", "AT", "ADM", "DEM"].includes(curStatus)) return null;
@@ -941,6 +1003,7 @@ export default function ScheduleGridModule({
       canEditSchedule,
       isLockedPublished,
       entriesByEmpDate,
+      vacantPlansByPosDate,
       selectedUnitId,
       selectedYearMonth,
       db.monthlySchedules,
@@ -1066,7 +1129,8 @@ export default function ScheduleGridModule({
       const cellKey = `${desc.emp.id}|${desc.isoDate}`;
       const existing = nextMap.get(cellKey);
       const baseEntry = existing ? existing.baseEntry : desc.curEntry || null;
-      const baseStatus = baseEntry?.status || "T";
+      const fallbackBase = desc.isVacantPlan ? "EMPTY" : "T";
+      const baseStatus = baseEntry?.status || fallbackBase;
       const baseLunchSlot = baseEntry?.lunchSlot || null;
 
       const isRevertToBase =
@@ -1161,6 +1225,7 @@ export default function ScheduleGridModule({
             const reconciled = reconcileEditSessionConflicts({
               pendingDescriptors: pendingList,
               latestDailyEntriesByMonth: freshDb.dailyEntriesByMonth || {},
+              latestVacantPositionPlansByMonth: freshDb.vacantPositionPlansByMonth || {},
             });
 
             if (reconciled.conflicts.length > 0) {
@@ -1341,8 +1406,10 @@ export default function ScheduleGridModule({
   const stageBrushCell = useCallback(
     (emp, pos, isoDate) => {
       if (!emp || isLockedPublished || !canEditSchedule || activeBrush === "NONE") return;
-      const curEntry = entriesByEmpDate[emp.id]?.[isoDate];
-      const curStatus = curEntry?.status || "T";
+      const curEntry = emp?.isVacantPlaceholder
+        ? vacantPlansByPosDate[pos?.id]?.[isoDate]
+        : entriesByEmpDate[emp.id]?.[isoDate];
+      const curStatus = curEntry?.status || (emp?.isVacantPlaceholder ? "EMPTY" : "T");
       if (["V", "LM", "INSS", "AT", "ADM", "DEM"].includes(curStatus)) return;
 
       let params;
@@ -1366,7 +1433,7 @@ export default function ScheduleGridModule({
         },
       }));
     },
-    [isLockedPublished, canEditSchedule, activeBrush, entriesByEmpDate, prepareCellEditDescriptor]
+    [isLockedPublished, canEditSchedule, activeBrush, entriesByEmpDate, vacantPlansByPosDate, prepareCellEditDescriptor]
   );
 
   const flushBrushStroke = useCallback(() => {
@@ -1409,8 +1476,10 @@ export default function ScheduleGridModule({
   // Clique em uma célula da grade: Pincel/Popover para RH; Sugestão de Troca para Gerente/Líder (se habilitada)
   const handleCellInteraction = (emp, pos, isoDate, ev, openPopover = false) => {
     if (!emp || isLockedPublished) return;
-    const curEntry = entriesByEmpDate[emp.id]?.[isoDate];
-    const curStatus = curEntry?.status || "T";
+    const curEntry = emp?.isVacantPlaceholder
+      ? vacantPlansByPosDate[pos?.id]?.[isoDate]
+      : entriesByEmpDate[emp.id]?.[isoDate];
+    const curStatus = curEntry?.status || (emp?.isVacantPlaceholder ? "EMPTY" : "T");
     if (["V", "LM", "INSS", "AT", "ADM", "DEM"].includes(curStatus)) return;
 
     const cellKey = `${emp.id}|${isoDate}`;
@@ -3708,7 +3777,9 @@ export default function ScheduleGridModule({
                             {showPrevMonthTail &&
                               prevTailDates.map((d, idx) => {
                                 const isLastTail = idx === prevTailDates.length - 1;
-                                if (isVacant) {
+                                const vacantAuthorizedTail =
+                                  isVacant && pos.status === "OPEN_AUTHORIZED";
+                                if (isVacant && !vacantAuthorizedTail) {
                                   return (
                                     <td
                                       key={d}
@@ -3722,8 +3793,10 @@ export default function ScheduleGridModule({
                                     />
                                   );
                                 }
-                                const prevEntry = entriesByEmpDate[emp.id]?.[d];
-                                const st = prevEntry?.status || "T";
+                                const prevEntry = vacantAuthorizedTail
+                                  ? vacantPlansByPosDate[pos.id]?.[d]
+                                  : entriesByEmpDate[emp.id]?.[d];
+                                const st = prevEntry?.status || (vacantAuthorizedTail ? "EMPTY" : "T");
                                 return (
                                   <td
                                     key={d}
@@ -3733,44 +3806,80 @@ export default function ScheduleGridModule({
                                       background:
                                         st === "F"
                                           ? "#DBEAFE"
-                                          : st === "V"
-                                            ? "#FEE2E2"
-                                            : "#F8FAFC",
+                                          : st === "A"
+                                            ? "#EDE9FE"
+                                            : st === "V"
+                                              ? "#FEE2E2"
+                                              : "#F8FAFC",
                                       color:
                                         st === "F"
                                           ? "#1E40AF"
-                                          : st === "V"
-                                            ? "#991B1B"
-                                            : "#64748B",
+                                          : st === "A"
+                                            ? "#5B21B6"
+                                            : st === "V"
+                                              ? "#991B1B"
+                                              : "#64748B",
                                       fontSize: 10.5,
                                       fontWeight: 600,
                                       borderRight: isLastTail
                                         ? "2px solid #2B5690"
                                         : "1px solid #E2E8F0",
                                     }}
-                                    title={`Competência anterior (${d}): ${st}`}
+                                    title={`Competência anterior (${d}): ${st === "EMPTY" ? "—" : st}`}
                                   >
-                                    {st === "F" ? "F" : st === "V" ? "FÉR" : st === "AT" ? "AT" : st === "LM" || st === "INSS" ? st : prevEntry?.lunchSlot || "T"}
+                                    {st === "EMPTY" ? "—" : st === "F" ? "F" : st === "A" ? "A" : st === "V" ? "FÉR" : st === "AT" ? "AT" : st === "LM" || st === "INSS" ? st : "T"}
                                   </td>
                                 );
                               })}
 
                             {monthDates.map((d) => {
-                              if (isVacant) {
-                                return <td key={d} style={{ ...ui.tdGrid, background: "#F1F5F9" }} />;
+                              const holder = isVacant ? null : positionOccupant(db, pos.id, d);
+                              const dayEffectiveStatus = holder
+                                ? "FILLED"
+                                : effectivePositionStatus(db, pos, d);
+                              const isEditableVacantDay =
+                                !holder && dayEffectiveStatus === "OPEN_AUTHORIZED";
+
+                              if (!holder && !isEditableVacantDay) {
+                                return (
+                                  <td
+                                    key={d}
+                                    title={
+                                      pos.status === "FROZEN"
+                                        ? "Vaga congelada — edição bloqueada"
+                                        : pos.status === "DEACTIVATED"
+                                          ? "Posto desativado — edição bloqueada"
+                                          : "Posto sem ocupante na data"
+                                    }
+                                    style={{
+                                      ...ui.tdGrid,
+                                      background: "#F1F5F9",
+                                      color: "#94a3b8",
+                                      textAlign: "center",
+                                    }}
+                                  >
+                                    {pos.status === "FROZEN" ? "" : "—"}
+                                  </td>
+                                );
                               }
 
-                              const holder = positionOccupant(db,pos.id,d);
-                              if (!holder) return <td key={d} title="Posto sem ocupante na data" style={{ ...ui.tdGrid, background: "#F1F5F9", color:"#94a3b8", textAlign:"center" }}>—</td>;
-                              const cellEmp = db.employees.find(e=>e.id===holder.employeeId) || emp;
-                              const entry = entriesByEmpDate[cellEmp.id]?.[d];
+                              const cellEmp = holder
+                                ? db.employees.find((e) => e.id === holder.employeeId) || emp
+                                : {
+                                    id: `__VACANT__${pos.id}`,
+                                    fullName: `Vaga aberta — ${pos.title}`,
+                                    isVacantPlaceholder: true,
+                                  };
+                              const entry = holder
+                                ? entriesByEmpDate[cellEmp.id]?.[d]
+                                : vacantPlansByPosDate[pos.id]?.[d];
                               const cellKey = `${cellEmp.id}|${d}`;
                               const stagedEdit = pendingEditsMap[cellKey] || null;
                               const brushPreview = brushPreviewMap[cellKey] || null;
                               const activePreview = brushPreview || (stagedEdit
                                 ? {
                                     status: stagedEdit.restoreAuto
-                                      ? entry?.status || "T"
+                                      ? entry?.status || (isEditableVacantDay ? "EMPTY" : "T")
                                       : stagedEdit.nextStatus,
                                     lunchSlot: stagedEdit.nextLunchSlot,
                                     restoreAuto: stagedEdit.restoreAuto,
@@ -3780,7 +3889,7 @@ export default function ScheduleGridModule({
                               const st =
                                 activePreview?.status ||
                                 entry?.status ||
-                                (monthEntries.length === 0 ? "EMPTY" : "T");
+                                (isEditableVacantDay || monthEntries.length === 0 ? "EMPTY" : "T");
                               const effectiveLunchSlot = activePreview
                                 ? activePreview.lunchSlot
                                 : entry?.lunchSlot;
@@ -3856,8 +3965,8 @@ export default function ScheduleGridModule({
                                 cellColor = "#475569";
                                 mainBadge = st;
                               } else if (st === "EMPTY") {
-                                cellBg = "#FFF1F2";
-                                cellColor = "#BE123C";
+                                cellBg = isEditableVacantDay ? "#F8FAFC" : "#FFF1F2";
+                                cellColor = isEditableVacantDay ? "#94A3B8" : "#BE123C";
                                 mainBadge = "—";
                               } else if (st === "T" && isSunOrHoliday) {
                                 cellBg = "#ECFDF5";
@@ -3878,8 +3987,13 @@ export default function ScheduleGridModule({
                                   : "";
 
                               const cellInteractive =
-                                !entry?.sundayMove && !entry?.specialSunday && cellEmp.id === emp.id && (canEditSchedule ||
-                                (canSuggestSwap && (st === "F" || st === "A")));
+                                isEditableVacantDay
+                                  ? canEditSchedule
+                                  : !entry?.sundayMove &&
+                                    !entry?.specialSunday &&
+                                    cellEmp.id === emp.id &&
+                                    (canEditSchedule ||
+                                      (canSuggestSwap && (st === "F" || st === "A")));
 
                               return (
                                 <td
@@ -4093,8 +4207,10 @@ export default function ScheduleGridModule({
           >
             {(() => {
               const { emp, pos, isoDate } = cellPopover;
-              const entry = entriesByEmpDate[emp.id]?.[isoDate];
-              const curStatus = entry?.status || "T";
+              const entry = emp?.isVacantPlaceholder
+                ? vacantPlansByPosDate[pos?.id]?.[isoDate]
+                : entriesByEmpDate[emp.id]?.[isoDate];
+              const curStatus = entry?.status || (emp?.isVacantPlaceholder ? "EMPTY" : "T");
               const dow = getDayOfWeekISO(isoDate);
 
               return (
@@ -4152,7 +4268,7 @@ export default function ScheduleGridModule({
                       { code: "EMPTY", label: "🗑️ Excluir / Limpar Dia (—)" },
                     ].map((opt) => {
                       const checkOpt =
-                        opt.code === "EMPTY"
+                        opt.code === "EMPTY" || emp?.isVacantPlaceholder
                           ? { allowed: true }
                           : validateManualCellEdit({
                               employee: emp,
@@ -4264,7 +4380,7 @@ export default function ScheduleGridModule({
                       🔄 Restaurar Cálculo Automático da Regra
                     </button>
 
-                    {(curStatus === "F" || curStatus === "A") && (
+                    {!emp?.isVacantPlaceholder && (curStatus === "F" || curStatus === "A") && (
                       <button
                         onClick={() => {
                           setSwapTarget({ emp, pos, isoDate });

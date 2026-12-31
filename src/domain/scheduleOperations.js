@@ -1470,8 +1470,60 @@ export function applyCellEditsBatchToDraft({
       restoreAuto = false,
       curEntry = null,
       owningUnitId: explicitOwner = null,
+      isVacantPlan = false,
+      workPositionId = null,
     } = edit;
     if (!emp || !isoDate) continue;
+
+    // Pré-escala de vaga aberta autorizada (sem titular): salva isoladamente em vacantPositionPlansByMonth
+    if (isVacantPlan) {
+      const targetPosId = workPositionId || pos?.id;
+      const targetUnitId = explicitOwner || pos?.unitId || selectedUnitId;
+      if (!targetPosId) continue;
+      if (!draft.vacantPositionPlansByMonth) draft.vacantPositionPlansByMonth = {};
+      if (!draft.vacantPositionPlansByMonth[selectedYearMonth]) {
+        draft.vacantPositionPlansByMonth[selectedYearMonth] = [];
+      }
+      const planList = draft.vacantPositionPlansByMonth[selectedYearMonth];
+      const existingIdx = planList.findIndex(
+        (vp) =>
+          vp.workPositionId === targetPosId &&
+          vp.workDate === isoDate &&
+          (!vp.unitId || vp.unitId === targetUnitId)
+      );
+      if (restoreAuto || nextStatus === "EMPTY" || !nextStatus) {
+        if (existingIdx >= 0) planList.splice(existingIdx, 1);
+      } else {
+        const nextPlan = {
+          unitId: targetUnitId,
+          workPositionId: targetPosId,
+          workDate: isoDate,
+          status: nextStatus,
+          lunchSlot: null,
+          origin: "MANUAL_OVERRIDE",
+        };
+        if (existingIdx >= 0) planList[existingIdx] = nextPlan;
+        else planList.push(nextPlan);
+      }
+      if (!draft.monthlySchedules) draft.monthlySchedules = [];
+      const header = draft.monthlySchedules.find(
+        (ms) => ms.unitId === targetUnitId && ms.yearMonth === selectedYearMonth
+      );
+      if (!header) {
+        draft.monthlySchedules.push({
+          id: `MS_${targetUnitId}_${selectedYearMonth}`,
+          unitId: targetUnitId,
+          yearMonth: selectedYearMonth,
+          status: "DRAFT",
+          versionNumber: 1,
+          versionHistory: [],
+        });
+      } else if (header.status === "VALIDATED") {
+        header.status = "DRAFT";
+        delete header.validatedEntriesHash;
+      }
+      continue;
+    }
 
     const owningUnitId =
       explicitOwner ||
@@ -1617,6 +1669,7 @@ export function applyCellEditsBatchToDraft({
 export function reconcileEditSessionConflicts({
   pendingDescriptors = [],
   latestDailyEntriesByMonth = {},
+  latestVacantPositionPlansByMonth = {},
 }) {
   const autoMerge = [];
   const conflicts = [];
@@ -1624,18 +1677,24 @@ export function reconcileEditSessionConflicts({
 
   for (const desc of pendingDescriptors) {
     const ym = String(desc.isoDate || "").slice(0, 7);
-    const monthList = latestDailyEntriesByMonth?.[ym] || [];
-    const serverEntry =
-      monthList.find(
-        (e) =>
-          e.employeeId === desc.emp.id &&
-          e.workDate === desc.isoDate &&
-          (!desc.owningUnitId || !e.unitId || e.unitId === desc.owningUnitId)
-      ) || null;
+    const serverEntry = desc.isVacantPlan
+      ? (latestVacantPositionPlansByMonth?.[ym] || []).find(
+          (vp) =>
+            vp.workPositionId === (desc.workPositionId || desc.pos?.id) &&
+            vp.workDate === desc.isoDate &&
+            (!desc.owningUnitId || !vp.unitId || vp.unitId === desc.owningUnitId)
+        ) || null
+      : (latestDailyEntriesByMonth?.[ym] || []).find(
+          (e) =>
+            e.employeeId === desc.emp.id &&
+            e.workDate === desc.isoDate &&
+            (!desc.owningUnitId || !e.unitId || e.unitId === desc.owningUnitId)
+        ) || null;
 
-    const baseStatus = desc.baseEntry?.status ?? desc.curStatus ?? "T";
+    const fallbackStatus = desc.isVacantPlan ? "EMPTY" : "T";
+    const baseStatus = desc.baseEntry?.status ?? desc.curStatus ?? fallbackStatus;
     const baseLunchSlot = desc.baseEntry?.lunchSlot ?? null;
-    const serverStatus = serverEntry?.status ?? "T";
+    const serverStatus = serverEntry?.status ?? fallbackStatus;
     const serverLunchSlot = serverEntry?.lunchSlot ?? null;
     const mineStatus = desc.nextStatus;
     const mineLunchSlot = desc.nextLunchSlot ?? null;

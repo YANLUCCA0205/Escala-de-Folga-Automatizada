@@ -962,3 +962,121 @@ test("P4-08: reconcileEditSessionConflicts faz auto-merge de células distintas 
   assert.equal(result.conflicts[0].serverStatus, "A");
   assert.equal(result.conflicts[0].mineStatus, "F");
 });
+
+// -----------------------------------------------------------------------------
+// P4-09: Pré-escala de vaga aberta autorizada (sem titular) isolada por partição
+// -----------------------------------------------------------------------------
+test("P4-09: vaga aberta autorizada persiste em vacantPositionPlansByMonth sem poluir dailyEntriesByMonth e detecta conflitos", () => {
+  const db = buildTestDb();
+  const vacantPos = {
+    id: "POS_VAGA_AUT",
+    unitId: "LOJA_01",
+    sectorId: "SEC_CAIXA",
+    title: "OPERADOR DE LOJA 09",
+    status: "OPEN_AUTHORIZED",
+  };
+  db.workPositions.push(vacantPos);
+
+  const vacantEmp = {
+    id: "__VACANT__POS_VAGA_AUT",
+    fullName: "Vaga aberta — OPERADOR DE LOJA 09",
+    isVacantPlaceholder: true,
+  };
+
+  // Salva pré-escala F no dia 03 e T no dia 04
+  applyCellEditsBatchToDraft({
+    draft: db,
+    selectedUnitId: "LOJA_01",
+    selectedYearMonth: "2026-11",
+    prevYearMonth: "2026-10",
+    nextYearMonth: "2026-12",
+    rulesById: {},
+    marketCalendarByDate: {},
+    edits: [
+      {
+        emp: vacantEmp,
+        pos: vacantPos,
+        isoDate: "2026-11-03",
+        isVacantPlan: true,
+        workPositionId: vacantPos.id,
+        owningUnitId: "LOJA_01",
+        nextStatus: "F",
+        nextLunchSlot: null,
+        restoreAuto: false,
+      },
+      {
+        emp: vacantEmp,
+        pos: vacantPos,
+        isoDate: "2026-11-04",
+        isVacantPlan: true,
+        workPositionId: vacantPos.id,
+        owningUnitId: "LOJA_01",
+        nextStatus: "T",
+        nextLunchSlot: null,
+        restoreAuto: false,
+      },
+    ],
+  });
+
+  // Não polui dailyEntriesByMonth com employeeId fictício
+  assert.equal(
+    db.dailyEntriesByMonth["2026-11"].some((e) => e.employeeId === vacantEmp.id),
+    false
+  );
+  assert.equal(db.vacantPositionPlansByMonth["2026-11"].length, 2);
+
+  // Sobrevive ao split/assemble das partições
+  const parts = splitDatabaseIntoPartitions(db);
+  const rows = Array.from(parts.values()).map((p) => ({ ...p, revision: 1 }));
+  const { db: restored } = assembleDatabaseFromPartitions(rows);
+  assert.equal(restored.vacantPositionPlansByMonth["2026-11"].length, 2);
+
+  // Reconciliação de conflitos detecta mudança concurrente na mesma vaga
+  const rec = reconcileEditSessionConflicts({
+    pendingDescriptors: [
+      {
+        emp: vacantEmp,
+        pos: vacantPos,
+        isoDate: "2026-11-03",
+        isVacantPlan: true,
+        workPositionId: vacantPos.id,
+        owningUnitId: "LOJA_01",
+        baseEntry: null,
+        curStatus: "EMPTY",
+        nextStatus: "T",
+        nextLunchSlot: null,
+        restoreAuto: false,
+      },
+    ],
+    latestDailyEntriesByMonth: restored.dailyEntriesByMonth,
+    latestVacantPositionPlansByMonth: restored.vacantPositionPlansByMonth,
+  });
+  assert.equal(rec.conflicts.length, 1);
+  assert.equal(rec.conflicts[0].serverStatus, "F");
+  assert.equal(rec.conflicts[0].mineStatus, "T");
+
+  // Limpar (EMPTY) remove a pré-escala da data
+  applyCellEditsBatchToDraft({
+    draft: restored,
+    selectedUnitId: "LOJA_01",
+    selectedYearMonth: "2026-11",
+    prevYearMonth: "2026-10",
+    nextYearMonth: "2026-12",
+    rulesById: {},
+    marketCalendarByDate: {},
+    edits: [
+      {
+        emp: vacantEmp,
+        pos: vacantPos,
+        isoDate: "2026-11-03",
+        isVacantPlan: true,
+        workPositionId: vacantPos.id,
+        owningUnitId: "LOJA_01",
+        nextStatus: "EMPTY",
+        nextLunchSlot: null,
+        restoreAuto: false,
+      },
+    ],
+  });
+  assert.equal(restored.vacantPositionPlansByMonth["2026-11"].length, 1);
+});

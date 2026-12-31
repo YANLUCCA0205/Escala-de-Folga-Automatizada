@@ -210,7 +210,10 @@ export function splitDatabaseIntoPartitions(db) {
   }
 
   // 4. Partições mensais de escala: (unitId, 'schedule', YYYY-MM)
-  const months = new Set(Object.keys(db.dailyEntriesByMonth || {}));
+  const months = new Set([
+    ...Object.keys(db.dailyEntriesByMonth || {}),
+    ...Object.keys(db.vacantPositionPlansByMonth || {}),
+  ]);
   for (const ms of db.monthlySchedules || []) {
     if (ms?.yearMonth) months.add(ms.yearMonth);
   }
@@ -221,6 +224,7 @@ export function splitDatabaseIntoPartitions(db) {
   for (const ym of Array.from(months).sort()) {
     if (!/^[0-9]{4}-(0[1-9]|1[0-2])$/.test(ym)) continue;
     const monthEntries = (db.dailyEntriesByMonth || {})[ym] || [];
+    const monthVacantPlans = (db.vacantPositionPlansByMonth || {})[ym] || [];
     const monthHeaders = (db.monthlySchedules || []).filter((ms) => ms.yearMonth === ym);
     const monthCycles = (db.cycleStates || []).filter((cs) => cs.yearMonth === ym);
 
@@ -235,6 +239,9 @@ export function splitDatabaseIntoPartitions(db) {
         employeesById.get(en.employeeId)?.homeUnitId ||
         fallbackUnitId;
       activeUnitsInMonth.add(u);
+    }
+    for (const vp of monthVacantPlans) {
+      activeUnitsInMonth.add(vp.unitId || fallbackUnitId);
     }
     for (const cs of monthCycles) {
       const u = cs.unitId || employeesById.get(cs.employeeId)?.homeUnitId || fallbackUnitId;
@@ -251,12 +258,15 @@ export function splitDatabaseIntoPartitions(db) {
           fallbackUnitId;
         return u === unitId;
       });
+      const vacantPlans = monthVacantPlans.filter(
+        (vp) => (vp.unitId || fallbackUnitId) === unitId
+      );
       const cycleStates = monthCycles.filter((cs) => {
         const u = cs.unitId || employeesById.get(cs.employeeId)?.homeUnitId || fallbackUnitId;
         return u === unitId;
       });
 
-      if (header || entries.length > 0 || cycleStates.length > 0) {
+      if (header || entries.length > 0 || cycleStates.length > 0 || vacantPlans.length > 0) {
         map.set(partitionKey(unitId, "schedule", ym), {
           scope: unitId,
           kind: "schedule",
@@ -265,6 +275,7 @@ export function splitDatabaseIntoPartitions(db) {
             monthlySchedule: header,
             entries,
             cycleStates,
+            ...(vacantPlans.length > 0 ? { vacantPlans } : {}),
           },
         });
       }
@@ -319,6 +330,7 @@ export function assembleDatabaseFromPartitions(rows = []) {
     marketCalendarDays: [],
     monthlySchedules: [],
     dailyEntriesByMonth: {},
+    vacantPositionPlansByMonth: {},
     cycleStates: [],
     deletedEntityIds: [],
     deletedRuleEntityIds: [],
@@ -392,6 +404,12 @@ export function assembleDatabaseFromPartitions(rows = []) {
       if (d.monthlySchedule) rawMonthlySchedules.push(d.monthlySchedule);
       if (!db.dailyEntriesByMonth[row.period]) db.dailyEntriesByMonth[row.period] = [];
       db.dailyEntriesByMonth[row.period].push(...(d.entries || []));
+      if (Array.isArray(d.vacantPlans) && d.vacantPlans.length > 0) {
+        if (!db.vacantPositionPlansByMonth[row.period]) db.vacantPositionPlansByMonth[row.period] = [];
+        db.vacantPositionPlansByMonth[row.period].push(
+          ...d.vacantPlans.map((vp) => (vp.unitId ? vp : { ...vp, unitId: row.scope }))
+        );
+      }
       rawCycleStates.push(
         ...(d.cycleStates || []).map((cs) => (cs.unitId ? cs : { ...cs, unitId: row.scope }))
       );
@@ -420,6 +438,13 @@ export function assembleDatabaseFromPartitions(rows = []) {
     db.dailyEntriesByMonth[ym] = dedupeById(
       db.dailyEntriesByMonth[ym],
       (e) => e.id || `${e.unitId || ""}_${e.employeeId}_${e.workDate}`
+    );
+  }
+  // Deduplica pré-escalas de vagas abertas autorizadas por (unitId, workPositionId, workDate)
+  for (const ym of Object.keys(db.vacantPositionPlansByMonth)) {
+    db.vacantPositionPlansByMonth[ym] = dedupeById(
+      db.vacantPositionPlansByMonth[ym],
+      (vp) => `${vp.unitId || ""}_${vp.workPositionId}_${vp.workDate}`
     );
   }
 
