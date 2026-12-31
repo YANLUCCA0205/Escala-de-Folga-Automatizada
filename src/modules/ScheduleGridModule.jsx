@@ -325,6 +325,7 @@ export default function ScheduleGridModule({
   const [isSavingEditSession, setIsSavingEditSession] = useState(false);
   const [editSecondsLeft, setEditSecondsLeft] = useState(EDIT_MODE_AUTOSAVE_SECONDS);
   const [editConflictModal, setEditConflictModal] = useState(null);
+  const [selectedCellKey, setSelectedCellKey] = useState(null);
   const [cellPopover, setCellPopover] = useState(null); // { emp, pos, isoDate, anchorRect }
   const [undoStack, setUndoStack] = useState([]);
   const [redoStack, setRedoStack] = useState([]);
@@ -919,8 +920,9 @@ export default function ScheduleGridModule({
         targetLunchSlot !== undefined ? targetLunchSlot : curEntry?.lunchSlot || null;
       if (nextStatus !== "T" && nextStatus !== "MEIO_EXP") {
         nextLunchSlot = null;
-      } else if (isSundayOrHoliday && !nextLunchSlot && targetLunchSlot === undefined) {
-        nextLunchSlot = curEntry?.lunchSlot || "1";
+      } else if (isSundayOrHoliday && targetLunchSlot === undefined) {
+        // Não atribui automaticamente faixa de almoço (1..4) ao marcar trabalho (T) no domingo
+        nextLunchSlot = null;
       }
 
       return {
@@ -1145,49 +1147,75 @@ export default function ScheduleGridModule({
         }
       } catch (err) {
         if (err?.code === "REVISION_CONFLICT") {
-          const freshDb = await onReloadDatabase?.();
-          if (!freshDb) {
-            onNotify?.(
-              "Outro operador atualizou a escala e não foi possível carregar a versão mais recente. Tente salvar novamente.",
-              "err"
-            );
-            return;
-          }
-          const reconciled = reconcileEditSessionConflicts({
-            pendingDescriptors: descriptors,
-            latestDailyEntriesByMonth: freshDb.dailyEntriesByMonth || {},
-          });
+          // Recarrega em modo silencioso para NÃO desmontar a tela nem perder o rascunho local
+          let pendingList = descriptors;
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            const freshDb = await onReloadDatabase?.({ silent: true });
+            if (!freshDb) {
+              onNotify?.(
+                "Outro operador atualizou a escala e não foi possível carregar a versão mais recente. Suas alterações foram mantidas — tente salvar novamente.",
+                "err"
+              );
+              return;
+            }
+            const reconciled = reconcileEditSessionConflicts({
+              pendingDescriptors: pendingList,
+              latestDailyEntriesByMonth: freshDb.dailyEntriesByMonth || {},
+            });
 
-          if (reconciled.conflicts.length === 0) {
-            if (reconciled.autoMerge.length > 0) {
+            if (reconciled.conflicts.length > 0) {
+              const initialChoices = Object.fromEntries(
+                reconciled.conflicts.map((c) => [c.cellKey, "KEEP_SERVER"])
+              );
+              setEditConflictModal({
+                autoMerge: reconciled.autoMerge,
+                conflicts: reconciled.conflicts,
+                choices: initialChoices,
+                exitAfterSave,
+              });
+              return;
+            }
+
+            if (reconciled.autoMerge.length === 0) {
+              clearEditSessionBuffer();
+              if (exitAfterSave) {
+                setEditModeActive(false);
+                setActiveBrush("NONE");
+              }
+              onNotify?.("As alterações já estavam sincronizadas com o servidor.", "ok");
+              return;
+            }
+
+            try {
               await commitCellEditsBatch(reconciled.autoMerge, {
                 skipUndoSnapshot: false,
                 isBrushBatch: reconciled.autoMerge.length > 1,
-                suppressReloadOnConflict: false,
-                suppressConflictToast: false,
+                suppressReloadOnConflict: true,
+                suppressConflictToast: true,
               });
+              clearEditSessionBuffer();
+              if (exitAfterSave) {
+                setEditModeActive(false);
+                setActiveBrush("NONE");
+              }
+              onNotify?.(
+                "Alterações mescladas automaticamente com as atualizações de outro operador e salvas.",
+                "ok"
+              );
+              return;
+            } catch (retryErr) {
+              if (retryErr?.code === "REVISION_CONFLICT" && attempt === 0) {
+                pendingList = reconciled.autoMerge;
+                continue;
+              }
+              onNotify?.(
+                retryErr?.message ||
+                  "Novo conflito durante o salvamento. Suas alterações foram mantidas — tente salvar novamente.",
+                "err"
+              );
+              return;
             }
-            clearEditSessionBuffer();
-            if (exitAfterSave) {
-              setEditModeActive(false);
-              setActiveBrush("NONE");
-            }
-            onNotify?.(
-              "Alterações mescladas automaticamente com as atualizações de outro operador e salvas.",
-              "ok"
-            );
-            return;
           }
-
-          const initialChoices = Object.fromEntries(
-            reconciled.conflicts.map((c) => [c.cellKey, "KEEP_SERVER"])
-          );
-          setEditConflictModal({
-            autoMerge: reconciled.autoMerge,
-            conflicts: reconciled.conflicts,
-            choices: initialChoices,
-            exitAfterSave,
-          });
           return;
         }
         onNotify?.(err?.message || "Erro ao salvar alterações do Modo edição.", "err");
@@ -1379,11 +1407,14 @@ export default function ScheduleGridModule({
   );
 
   // Clique em uma célula da grade: Pincel/Popover para RH; Sugestão de Troca para Gerente/Líder (se habilitada)
-  const handleCellInteraction = (emp, pos, isoDate, ev) => {
+  const handleCellInteraction = (emp, pos, isoDate, ev, openPopover = false) => {
     if (!emp || isLockedPublished) return;
     const curEntry = entriesByEmpDate[emp.id]?.[isoDate];
     const curStatus = curEntry?.status || "T";
     if (["V", "LM", "INSS", "AT", "ADM", "DEM"].includes(curStatus)) return;
+
+    const cellKey = `${emp.id}|${isoDate}`;
+    setSelectedCellKey(cellKey);
 
     if (!canEditSchedule) {
       if (canSuggestSwap && (curStatus === "F" || curStatus === "A")) {
@@ -1392,8 +1423,17 @@ export default function ScheduleGridModule({
       return;
     }
 
-    if (activeBrush !== "NONE") {
+    if (activeBrush !== "NONE" && !openPopover) {
       stageBrushCell(emp, pos, isoDate);
+      return;
+    }
+
+    if (!openPopover) {
+      // Botão esquerdo apenas seleciona/foca a célula para uso imediato dos atalhos (T/F/A/R/Del)
+      setCellPopover(null);
+      if (ev?.currentTarget && typeof ev.currentTarget.focus === "function") {
+        ev.currentTarget.focus();
+      }
       return;
     }
 
@@ -2010,7 +2050,7 @@ export default function ScheduleGridModule({
 
     if (ev.key === "Enter" || ev.key === " ") {
       ev.preventDefault();
-      handleCellInteraction(emp, pos, isoDate, ev, false);
+      handleCellInteraction(emp, pos, isoDate, ev, true);
       return;
     }
 
@@ -3036,9 +3076,9 @@ export default function ScheduleGridModule({
                   </span>
                 )}
                 <span style={{ fontSize: 11, color: "#475569" }}>
-                  Atalhos: <strong>T</strong> trabalho · <strong>F</strong> folga ·{" "}
-                  <strong>A</strong> adicional · <strong>R</strong> restaurar ·{" "}
-                  <strong>Del</strong> limpar
+                  Clique esq.: selecionar · Botão dir.: menu · Atalhos: <strong>T</strong> trabalho ·{" "}
+                  <strong>F</strong> folga · <strong>A</strong> adicional · <strong>R</strong>{" "}
+                  restaurar · <strong>Del</strong> limpar
                 </span>
               </div>
 
@@ -3080,7 +3120,7 @@ export default function ScheduleGridModule({
                   activeBrush === "NONE" ? "erp-btn--primary" : "erp-btn--secondary"
                 }`}
               >
-                Selecionar / Popover
+                Selecionar (atalhos)
               </button>
               {BRUSH_TOOLS.map((tool) => {
                 const isSelected = activeBrush === tool.id;
@@ -3825,10 +3865,10 @@ export default function ScheduleGridModule({
                               }
 
                               if (entry?.specialSunday && sundayLabel(entry)) mainBadge = st === "F" ? "FC" : "DE";
-                              const showLunchTag =
-                                (st === "T" || st === "MEIO_EXP") &&
-                                isSunOrHoliday &&
-                                effectiveLunchSlot;
+                              // Não exibe o número de faixa de almoço (1..4) na grade interativa
+                              const showLunchTag = false;
+
+                              const isSelectedCell = selectedCellKey === cellKey;
 
                               const conflictText =
                                 cellConflicts.length > 0
@@ -3845,18 +3885,24 @@ export default function ScheduleGridModule({
                                 <td
                                   key={d}
                                   tabIndex={isLockedPublished || !cellInteractive ? -1 : 0}
+                                  onFocus={() => cellInteractive && setSelectedCellKey(cellKey)}
                                   onKeyDown={(ev) => cellInteractive && handleGridCellKeyDown(ev, cellEmp, pos, d)}
                                   onMouseDown={(ev) => {
                                     if (ev.button !== 0 || !cellInteractive) return;
                                     if (canEditSchedule && activeBrush !== "NONE") {
                                       setIsMousePainting(true);
                                     }
-                                    handleCellInteraction(cellEmp, pos, d, ev);
+                                    handleCellInteraction(cellEmp, pos, d, ev, false);
                                   }}
                                   onMouseEnter={(ev) => {
                                     if (cellInteractive && canEditSchedule && isMousePainting && activeBrush !== "NONE") {
-                                      handleCellInteraction(cellEmp, pos, d, ev);
+                                      handleCellInteraction(cellEmp, pos, d, ev, false);
                                     }
+                                  }}
+                                  onContextMenu={(ev) => {
+                                    if (!cellInteractive || isLockedPublished) return;
+                                    ev.preventDefault();
+                                    handleCellInteraction(cellEmp, pos, d, ev, true);
                                   }}
                                   style={{
                                     ...ui.tdGrid,
@@ -3871,12 +3917,15 @@ export default function ScheduleGridModule({
                                     cursor:
                                       isLockedPublished || !cellInteractive ? "default" : "pointer",
                                     position: "relative",
-                                    outline: brushPreview
-                                      ? "2px dashed #1D4ED8"
-                                      : stagedEdit
-                                        ? "2px dashed #D97706"
-                                        : "none",
-                                    outlineOffset: brushPreview || stagedEdit ? "-2px" : "0",
+                                    outline: isSelectedCell
+                                      ? "2px solid #2563EB"
+                                      : brushPreview
+                                        ? "2px dashed #1D4ED8"
+                                        : stagedEdit
+                                          ? "2px dashed #D97706"
+                                          : "none",
+                                    outlineOffset:
+                                      isSelectedCell || brushPreview || stagedEdit ? "-2px" : "0",
                                     boxShadow:
                                       cellConflicts.length > 0
                                         ? `inset 0 0 0 2px ${
@@ -4047,8 +4096,6 @@ export default function ScheduleGridModule({
               const entry = entriesByEmpDate[emp.id]?.[isoDate];
               const curStatus = entry?.status || "T";
               const dow = getDayOfWeekISO(isoDate);
-              const mDay = marketCalendarByDate[isoDate];
-              const isSunOrHoliday = dow === 0 || Boolean(mDay);
 
               return (
                 <>
@@ -4102,7 +4149,6 @@ export default function ScheduleGridModule({
                       { code: "T", label: "🟢 Trabalhando (T)" },
                       { code: "F", label: "🔵 Folga Normal (F)" },
                       { code: "A", label: "🟣 Folga Adicional (A)" },
-                      { code: "MEIO_EXP", label: "🟡 Meio Expediente" },
                       { code: "EMPTY", label: "🗑️ Excluir / Limpar Dia (—)" },
                     ].map((opt) => {
                       const checkOpt =
@@ -4196,49 +4242,6 @@ export default function ScheduleGridModule({
                       </div>
                     );
                   })()}
-
-                  {/* Seletor Independente de Faixa de Almoço aos Domingos e Feriados */}
-                  {isSunOrHoliday && (
-                    <div style={{ marginTop: 10 }}>
-                      <div style={{ fontSize: 10.5, fontWeight: 800, color: "#166534", marginBottom: 5 }}>
-                        2. Escala de Almoço (Domingo / Feriado):
-                      </div>
-                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5 }}>
-                        {Object.entries(FAIXAS_ALMOCO_DOMINGO).map(([slotKey, meta]) => {
-                          const isSelected =
-                            (curStatus === "T" || curStatus === "MEIO_EXP") &&
-                            entry?.lunchSlot === slotKey;
-                          return (
-                            <button
-                              key={slotKey}
-                              onClick={() => {
-                                applyCellModification({
-                                  emp,
-                                  pos,
-                                  isoDate,
-                                  targetStatus: curStatus === "MEIO_EXP" ? "MEIO_EXP" : "T",
-                                  targetLunchSlot: slotKey,
-                                });
-                                setCellPopover(null);
-                              }}
-                              style={{
-                                padding: "5px 6px",
-                                fontSize: 10.5,
-                                fontWeight: isSelected ? 800 : 600,
-                                borderRadius: 6,
-                                border: isSelected ? "2px solid #15803d" : "1px solid #bbf7d0",
-                                background: isSelected ? "#dcfce7" : "#f0fdf4",
-                                color: "#166534",
-                                cursor: "pointer",
-                              }}
-                            >
-                              🍽️ {meta.curto}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
 
                   {/* Ações Complementares: Restaurar Automático, Troca de Folga e Calendário */}
                   <div

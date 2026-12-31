@@ -279,9 +279,10 @@ export default function App() {
   }, [supabaseClient]);
 
   // Carrega partições autorizadas quando o portão liberar `authenticated`
-  const reloadAuthorizedDatabase = useCallback(async () => {
+  // `silent: true` atualiza o estado em segundo plano sem desmontar telas com rascunho local (ex.: Modo edição)
+  const reloadAuthorizedDatabase = useCallback(async ({ silent = false } = {}) => {
     if (!supabaseClient) return null;
-    setDbLoading(true);
+    if (!silent) setDbLoading(true);
     setDbError("");
     try {
       const loaded = await ErpRepository.loadAuthorizedDatabase(supabaseClient);
@@ -296,7 +297,7 @@ export default function App() {
       setDbError(err?.message || "Não foi possível carregar os dados autorizados.");
       return null;
     } finally {
-      setDbLoading(false);
+      if (!silent) setDbLoading(false);
     }
   }, [supabaseClient, getMutationController]);
 
