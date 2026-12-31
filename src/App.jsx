@@ -101,10 +101,13 @@ export default function App() {
   const mutationCallbacksRef = useRef({});
 
   // Navegação e contexto global único de unidade
-  const [mobile,setMobile] = useState(()=>typeof window !== "undefined" && !!window.matchMedia?.("(max-width: 760px), (display-mode: standalone) and (max-width: 1000px)").matches);
+  const [appLink] = useState(() => typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("app") === "1");
+  const mobileQuery = "(max-width: 760px), (display-mode: standalone), (pointer: coarse) and (max-width: 1024px)";
+  const [mobile,setMobile] = useState(()=>typeof window !== "undefined" && !!window.matchMedia?.(mobileQuery).matches);
   const [desktop,setDesktop] = useState(false);
   useEffect(()=>{
-    const media=window.matchMedia?.("(max-width: 760px), (display-mode: standalone) and (max-width: 1000px)");
+    const media=window.matchMedia?.(mobileQuery);
     const update=()=>setMobile(media.matches);
     media?.addEventListener("change",update);
     return ()=>media?.removeEventListener("change",update);
@@ -779,7 +782,7 @@ export default function App() {
     activeModuleKey === "swap_center";
   const isEmptyEnvironmentWithoutUnits = (db?.units || []).filter((u) => u.active !== false).length === 0;
 
-  const mobileAllowed = mobile && !previewRole && !settings?.maintenance_mode && effectiveUnitId &&
+  const mobileAllowed = (appLink || mobile) && !previewRole && !settings?.maintenance_mode?.enabled && effectiveUnitId &&
     findNavItem("schedules",authorizedNavGroups) && !dbError && db && !dbLoading;
   if (mobileAllowed && !desktop) {
     return <Suspense fallback={<p>Carregando escala…</p>}>

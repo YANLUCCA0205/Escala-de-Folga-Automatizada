@@ -3,7 +3,7 @@
   "short_name": "União",
   "id": "/",
   "scope": "/",
-  "start_url": "/",
+  "start_url": "/?app=1",
   "display": "standalone",
   "theme_color": "#142b4d",
   "background_color": "#f2f5fa",
