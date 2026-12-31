@@ -258,7 +258,8 @@ export default function App() {
         onMutationSuccess: (_saved, spec) => {
           if (spec?.summary) mutationCallbacksRef.current.showToast?.(spec.summary, "ok");
         },
-        onMutationError: (saveErr, _spec, info) => {
+        onMutationError: (saveErr, spec, info) => {
+          if (saveErr?.code === "REVISION_CONFLICT" && spec?.suppressConflictToast) return;
           const baseMsg = saveErr?.message || "Falha ao sincronizar com o servidor.";
           const suffix =
             info?.abortedCount > 0
@@ -279,7 +280,7 @@ export default function App() {
 
   // Carrega partições autorizadas quando o portão liberar `authenticated`
   const reloadAuthorizedDatabase = useCallback(async () => {
-    if (!supabaseClient) return;
+    if (!supabaseClient) return null;
     setDbLoading(true);
     setDbError("");
     try {
@@ -290,8 +291,10 @@ export default function App() {
         partitionsMap: loaded.partitionsMap,
         revisionsByKey: loaded.revisionsByKey,
       });
+      return loaded.db;
     } catch (err) {
       setDbError(err?.message || "Não foi possível carregar os dados autorizados.");
+      return null;
     } finally {
       setDbLoading(false);
     }
@@ -491,6 +494,8 @@ export default function App() {
       atomicMode = null,
       personalData = null,
       coalesceKey = null,
+      suppressReloadOnConflict = false,
+      suppressConflictToast = false,
       updater,
     }) => {
       if (!activeProfile) {
@@ -530,6 +535,8 @@ export default function App() {
         atomicMode,
         personalData,
         coalesceKey,
+        suppressReloadOnConflict,
+        suppressConflictToast,
         updater,
       });
     },

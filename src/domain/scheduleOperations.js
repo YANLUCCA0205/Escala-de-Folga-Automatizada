@@ -1606,3 +1606,65 @@ export function applyCellEditsBatchToDraft({
     impactReports,
   };
 }
+
+/**
+ * Compara alterações locais pendentes do Modo Edição com o estado mais recente
+ * carregado do servidor após um REVISION_CONFLICT.
+ * - Células intocadas no servidor entram em `autoMerge`.
+ * - Células já alteradas para o mesmo valor entram em `alreadySynced`.
+ * - Células alteradas por outro operador para valor diferente entram em `conflicts`.
+ */
+export function reconcileEditSessionConflicts({
+  pendingDescriptors = [],
+  latestDailyEntriesByMonth = {},
+}) {
+  const autoMerge = [];
+  const conflicts = [];
+  const alreadySynced = [];
+
+  for (const desc of pendingDescriptors) {
+    const ym = String(desc.isoDate || "").slice(0, 7);
+    const monthList = latestDailyEntriesByMonth?.[ym] || [];
+    const serverEntry =
+      monthList.find(
+        (e) =>
+          e.employeeId === desc.emp.id &&
+          e.workDate === desc.isoDate &&
+          (!desc.owningUnitId || !e.unitId || e.unitId === desc.owningUnitId)
+      ) || null;
+
+    const baseStatus = desc.baseEntry?.status ?? desc.curStatus ?? "T";
+    const baseLunchSlot = desc.baseEntry?.lunchSlot ?? null;
+    const serverStatus = serverEntry?.status ?? "T";
+    const serverLunchSlot = serverEntry?.lunchSlot ?? null;
+    const mineStatus = desc.nextStatus;
+    const mineLunchSlot = desc.nextLunchSlot ?? null;
+
+    const serverChanged =
+      serverStatus !== baseStatus ||
+      (serverLunchSlot || null) !== (baseLunchSlot || null);
+
+    if (!serverChanged) {
+      autoMerge.push({ ...desc, curEntry: serverEntry, curStatus: serverStatus });
+    } else if (
+      !desc.restoreAuto &&
+      serverStatus === mineStatus &&
+      (serverLunchSlot || null) === (mineLunchSlot || null)
+    ) {
+      alreadySynced.push(desc);
+    } else {
+      conflicts.push({
+        cellKey: `${desc.emp.id}|${desc.isoDate}`,
+        descriptor: { ...desc, curEntry: serverEntry, curStatus: serverStatus },
+        employeeName: desc.emp.fullName,
+        isoDate: desc.isoDate,
+        serverStatus,
+        serverLunchSlot,
+        mineStatus: desc.restoreAuto ? "AUTO_RESTORE" : mineStatus,
+        mineLunchSlot,
+      });
+    }
+  }
+
+  return { autoMerge, conflicts, alreadySynced };
+}

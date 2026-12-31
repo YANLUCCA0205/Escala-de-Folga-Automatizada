@@ -328,7 +328,10 @@ export function createMutationQueueController({
 
           if (saveErr?.code === "UNAUTHENTICATED") {
             onSessionExpired?.(saveErr);
-          } else if (RELOAD_TRIGGER_ERROR_CODES.has(saveErr?.code)) {
+          } else if (
+            RELOAD_TRIGGER_ERROR_CODES.has(saveErr?.code) &&
+            !(saveErr?.code === "REVISION_CONFLICT" && mergedSpec.suppressReloadOnConflict)
+          ) {
             onReloadRequired?.(saveErr);
           }
 

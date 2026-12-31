@@ -60,7 +60,25 @@ import {
   applyUnitLifecycleUpdate,
   resolveCellOwningUnitId,
   applyCellEditsBatchToDraft,
+  reconcileEditSessionConflicts,
 } from "../domain/scheduleOperations.js";
+
+const EDIT_MODE_AUTOSAVE_SECONDS = 180; // 3 minutos
+
+function formatEditCountdown(totalSeconds) {
+  const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function formatCellValueBadge(status, lunchSlot) {
+  if (status === "AUTO_RESTORE") return "Automático";
+  if (status === "EMPTY") return "Vazio (—)";
+  if (status === "MEIO_EXP") return lunchSlot ? `1/2 · Alm. ${lunchSlot}` : "1/2";
+  if (status === "T" && lunchSlot) return `T · Alm. ${lunchSlot}`;
+  return status || "T";
+}
 import SchedulePrintPreviewModal, {
   ScheduleDefaultPrintPortal,
 } from "./schedule/SchedulePrintPreviewModal.jsx";
@@ -69,11 +87,6 @@ const BRUSH_TOOLS = [
   { id: "T", group: "Jornada", label: "Trabalhando (T)" },
   { id: "F", group: "Folgas", label: "Folga normal (F)" },
   { id: "A", group: "Folgas", label: "Folga adicional (A)" },
-  { id: "MEIO_EXP", group: "Jornada", label: "Meio expediente (1/2)" },
-  { id: "LUNCH_1", group: "Intervalos", label: "Almoço 1 (09–10h)" },
-  { id: "LUNCH_2", group: "Intervalos", label: "Almoço 2 (10–11h)" },
-  { id: "LUNCH_3", group: "Intervalos", label: "Almoço 3 (11–12h)" },
-  { id: "LUNCH_4", group: "Intervalos", label: "Almoço 4 (12–13h)" },
   { id: "AUTO_RESTORE", group: "Correção", label: "Borracha (Restaurar regra)" },
   { id: "EMPTY", group: "Correção", label: "Limpar célula (—)" },
 ];
@@ -299,15 +312,23 @@ export default function ScheduleGridModule({
   const [isExpandedFullscreen, setIsExpandedFullscreen] = useState(false);
   const [collapsedSectorIds, setCollapsedSectorIds] = useState(() => new Set());
 
-  // Modo Pincel Contextual (com batching por arraste), Popover de Célula e Histórico Undo/Redo
-  const [brushModeActive, setBrushModeActive] = useState(false);
+  // Modo Edição (rascunho local em memória com auto-envio em 3 min, atalhos e resolução de conflitos)
+  const [editModeActive, setEditModeActive] = useState(false);
   const [activeBrush, setActiveBrush] = useState("NONE");
   const [isMousePainting, setIsMousePainting] = useState(false);
   const brushStrokeRef = useRef(new Map());
   const [brushPreviewMap, setBrushPreviewMap] = useState({});
+  const pendingEditsRef = useRef(new Map());
+  const [pendingEditsMap, setPendingEditsMap] = useState({});
+  const editDraftUndoRef = useRef([]);
+  const [editDraftUndoCount, setEditDraftUndoCount] = useState(0);
+  const [isSavingEditSession, setIsSavingEditSession] = useState(false);
+  const [editSecondsLeft, setEditSecondsLeft] = useState(EDIT_MODE_AUTOSAVE_SECONDS);
+  const [editConflictModal, setEditConflictModal] = useState(null);
   const [cellPopover, setCellPopover] = useState(null); // { emp, pos, isoDate, anchorRect }
   const [undoStack, setUndoStack] = useState([]);
   const [redoStack, setRedoStack] = useState([]);
+  const pendingEditsCount = Object.keys(pendingEditsMap).length;
 
   // Modais Operacionais (Seções 11, 12, 14, 15 + Sugestões de Troca)
   const [impactReport, setImpactReport] = useState(null);
@@ -327,6 +348,9 @@ export default function ScheduleGridModule({
     getPreviousYearMonth(selectedYearMonth)
   );
   const [clearMonthModalOpen, setClearMonthModalOpen] = useState(false);
+  const [clearConfirmChecked, setClearConfirmChecked] = useState(false);
+  const [pendingEraseConfirm, setPendingEraseConfirm] = useState(null);
+  const [eraseConfirmChecked, setEraseConfirmChecked] = useState(false);
   // Seletor de abrangência para todas as 7 operações de planejamento (Fase P3)
   const [planningScopeMode, setPlanningScopeMode] = useState("UNIT"); // 'UNIT' | 'SECTOR'
   const [planningTargetSectorId, setPlanningTargetSectorId] = useState("");
@@ -715,8 +739,11 @@ export default function ScheduleGridModule({
     setPlanningTargetSectorId(defaultSector);
     if (opKey === "MANUAL_BUILD") {
       setManualCopySourceMonth(getPreviousYearMonth(selectedYearMonth));
+      setPendingEraseConfirm(null);
+      setEraseConfirmChecked(false);
       setManualBuildModalOpen(true);
     } else if (opKey === "CLEAR") {
+      setClearConfirmChecked(false);
       setClearMonthModalOpen(true);
     } else {
       setPlanningConfirmOp({ op: opKey });
@@ -927,15 +954,23 @@ export default function ScheduleGridModule({
 
   // Persiste um lote (1 ou N células) em uma única transação de mutação (P4)
   const commitCellEditsBatch = useCallback(
-    (descriptors, { skipUndoSnapshot = false, isBrushBatch = false } = {}) => {
-      if (!Array.isArray(descriptors) || descriptors.length === 0) return;
+    (
+      descriptors,
+      {
+        skipUndoSnapshot = false,
+        isBrushBatch = false,
+        suppressReloadOnConflict = false,
+        suppressConflictToast = false,
+      } = {}
+    ) => {
+      if (!Array.isArray(descriptors) || descriptors.length === 0) return Promise.resolve(null);
       setValidationNotice("");
 
       if (!skipUndoSnapshot) {
         const undoLabel =
           descriptors.length === 1
             ? `Edição ${descriptors[0].emp.fullName} (${descriptors[0].isoDate})`
-            : `Modo Pincel (${descriptors.length} células)`;
+            : `Modo edição (${descriptors.length} células)`;
         pushUndoSnapshot(undoLabel);
       }
 
@@ -949,16 +984,16 @@ export default function ScheduleGridModule({
           ? "RESTAURAR_CELULA_AUTOMATICA"
           : "EDICAO_DIRETA_CELULA"
         : isBrushBatch
-          ? "EDICAO_EM_LOTE_PINCEL"
+          ? "EDICAO_EM_LOTE_MODO_EDICAO"
           : "EDICAO_EM_LOTE_CELULAS";
 
       const summary = single
         ? single.restoreAuto
           ? `Célula de ${single.emp.fullName} em ${single.isoDate} restaurada para o cálculo automático da regra.`
           : `Edição em ${single.isoDate} (${single.emp.fullName}): Status ${single.curStatus} → ${single.nextStatus}${single.nextLunchSlot ? ` | Almoço N 0${single.nextLunchSlot}` : ""}.`
-        : `Edição em lote pelo Modo Pincel: ${descriptors.length} célula(s) atualizada(s) em ${selectedYearMonth}.`;
+        : `Edições salvas do Modo edição: ${descriptors.length} célula(s) atualizada(s) em ${selectedYearMonth}.`;
 
-      onMutateDb({
+      return onMutateDb({
         permission: "EDIT_SCHEDULE",
         module: "ESCALA_MENSAL",
         action,
@@ -970,6 +1005,8 @@ export default function ScheduleGridModule({
         unitIds: affectedUnitIds,
         yearMonth: selectedYearMonth,
         coalesceKey: `ESCALA_EDIT:${selectedUnitId}:${selectedYearMonth}`,
+        suppressReloadOnConflict,
+        suppressConflictToast,
         beforeState: single ? single.curEntry || null : null,
         afterState: single
           ? { status: single.nextStatus, lunchSlot: single.nextLunchSlot, unitId: single.owningUnitId }
@@ -1015,7 +1052,240 @@ export default function ScheduleGridModule({
     ]
   );
 
-  // Aplicação explícita de status ou faixa de almoço em uma célula (Popover ou Teclado — Seções 9 e 10)
+  // Acumula alterações no rascunho local do Modo Edição (zero requisições até salvar ou auto-envio de 3 min)
+  const stageEditModeDescriptors = useCallback((descriptors) => {
+    if (!Array.isArray(descriptors) || descriptors.length === 0) return;
+    const wasEmpty = pendingEditsRef.current.size === 0;
+    const prevSnapshot = new Map(pendingEditsRef.current);
+    const nextMap = new Map(pendingEditsRef.current);
+    let changed = false;
+
+    for (const desc of descriptors) {
+      const cellKey = `${desc.emp.id}|${desc.isoDate}`;
+      const existing = nextMap.get(cellKey);
+      const baseEntry = existing ? existing.baseEntry : desc.curEntry || null;
+      const baseStatus = baseEntry?.status || "T";
+      const baseLunchSlot = baseEntry?.lunchSlot || null;
+
+      const isRevertToBase =
+        !desc.restoreAuto &&
+        desc.nextStatus === baseStatus &&
+        (desc.nextLunchSlot || null) === (baseLunchSlot || null);
+
+      if (isRevertToBase) {
+        if (existing) {
+          nextMap.delete(cellKey);
+          changed = true;
+        }
+        continue;
+      }
+
+      nextMap.set(cellKey, {
+        ...desc,
+        baseEntry,
+        curEntry: baseEntry,
+        curStatus: baseStatus,
+      });
+      changed = true;
+    }
+
+    if (!changed) return;
+
+    editDraftUndoRef.current = [...editDraftUndoRef.current.slice(-29), prevSnapshot];
+    setEditDraftUndoCount(editDraftUndoRef.current.length);
+    pendingEditsRef.current = nextMap;
+    setPendingEditsMap(Object.fromEntries(nextMap.entries()));
+    setEditModeActive(true);
+    setValidationNotice("");
+    if (wasEmpty && nextMap.size > 0) {
+      setEditSecondsLeft(EDIT_MODE_AUTOSAVE_SECONDS);
+    }
+  }, []);
+
+  const clearEditSessionBuffer = useCallback(() => {
+    pendingEditsRef.current = new Map();
+    editDraftUndoRef.current = [];
+    setEditDraftUndoCount(0);
+    setPendingEditsMap({});
+    setBrushPreviewMap({});
+    brushStrokeRef.current = new Map();
+    setEditSecondsLeft(EDIT_MODE_AUTOSAVE_SECONDS);
+  }, []);
+
+  const handleSaveEditSession = useCallback(
+    async ({ exitAfterSave = true, isAutoSave = false } = {}) => {
+      if (isSavingEditSession) return;
+      const descriptors = Array.from(pendingEditsRef.current.values());
+      if (descriptors.length === 0) {
+        if (exitAfterSave) {
+          setEditModeActive(false);
+          setActiveBrush("NONE");
+        }
+        return;
+      }
+
+      setIsSavingEditSession(true);
+      try {
+        await commitCellEditsBatch(descriptors, {
+          skipUndoSnapshot: false,
+          isBrushBatch: descriptors.length > 1,
+          suppressReloadOnConflict: true,
+          suppressConflictToast: true,
+        });
+        clearEditSessionBuffer();
+        if (exitAfterSave) {
+          setEditModeActive(false);
+          setActiveBrush("NONE");
+        }
+        if (isAutoSave) {
+          onNotify?.(
+            `Auto-salvamento concluído (${descriptors.length} alteração(ões) enviada(s)).`,
+            "ok"
+          );
+        }
+      } catch (err) {
+        if (err?.code === "REVISION_CONFLICT") {
+          const freshDb = await onReloadDatabase?.();
+          if (!freshDb) {
+            onNotify?.(
+              "Outro operador atualizou a escala e não foi possível carregar a versão mais recente. Tente salvar novamente.",
+              "err"
+            );
+            return;
+          }
+          const reconciled = reconcileEditSessionConflicts({
+            pendingDescriptors: descriptors,
+            latestDailyEntriesByMonth: freshDb.dailyEntriesByMonth || {},
+          });
+
+          if (reconciled.conflicts.length === 0) {
+            if (reconciled.autoMerge.length > 0) {
+              await commitCellEditsBatch(reconciled.autoMerge, {
+                skipUndoSnapshot: false,
+                isBrushBatch: reconciled.autoMerge.length > 1,
+                suppressReloadOnConflict: false,
+                suppressConflictToast: false,
+              });
+            }
+            clearEditSessionBuffer();
+            if (exitAfterSave) {
+              setEditModeActive(false);
+              setActiveBrush("NONE");
+            }
+            onNotify?.(
+              "Alterações mescladas automaticamente com as atualizações de outro operador e salvas.",
+              "ok"
+            );
+            return;
+          }
+
+          const initialChoices = Object.fromEntries(
+            reconciled.conflicts.map((c) => [c.cellKey, "KEEP_SERVER"])
+          );
+          setEditConflictModal({
+            autoMerge: reconciled.autoMerge,
+            conflicts: reconciled.conflicts,
+            choices: initialChoices,
+            exitAfterSave,
+          });
+          return;
+        }
+        onNotify?.(err?.message || "Erro ao salvar alterações do Modo edição.", "err");
+      } finally {
+        setIsSavingEditSession(false);
+      }
+    },
+    [
+      isSavingEditSession,
+      commitCellEditsBatch,
+      clearEditSessionBuffer,
+      onReloadDatabase,
+      onNotify,
+    ]
+  );
+
+  const handleConfirmEditConflicts = useCallback(async () => {
+    if (!editConflictModal || isSavingEditSession) return;
+    const { autoMerge, conflicts, choices, exitAfterSave } = editConflictModal;
+    const toApply = [
+      ...autoMerge,
+      ...conflicts
+        .filter((c) => choices[c.cellKey] === "OVERWRITE")
+        .map((c) => c.descriptor),
+    ];
+
+    setIsSavingEditSession(true);
+    try {
+      if (toApply.length > 0) {
+        await commitCellEditsBatch(toApply, {
+          skipUndoSnapshot: false,
+          isBrushBatch: toApply.length > 1,
+          suppressReloadOnConflict: false,
+          suppressConflictToast: false,
+        });
+      }
+      setEditConflictModal(null);
+      clearEditSessionBuffer();
+      if (exitAfterSave) {
+        setEditModeActive(false);
+        setActiveBrush("NONE");
+      }
+      const keptCount =
+        conflicts.length - conflicts.filter((c) => choices[c.cellKey] === "OVERWRITE").length;
+      onNotify?.(
+        `Conflitos resolvidos: ${toApply.length} alteração(ões) salva(s)${keptCount > 0 ? ` · ${keptCount} mantida(s) do servidor` : ""}.`,
+        "ok"
+      );
+    } catch (err) {
+      onNotify?.(err?.message || "Não foi possível concluir a resolução de conflitos.", "err");
+    } finally {
+      setIsSavingEditSession(false);
+    }
+  }, [editConflictModal, isSavingEditSession, commitCellEditsBatch, clearEditSessionBuffer, onNotify]);
+
+  const handleDiscardEditSession = useCallback(() => {
+    if (
+      pendingEditsRef.current.size > 0 &&
+      !window.confirm(
+        `Descartar ${pendingEditsRef.current.size} alteração(ões) não salva(s) do Modo edição?`
+      )
+    ) {
+      return;
+    }
+    clearEditSessionBuffer();
+    setEditModeActive(false);
+    setActiveBrush("NONE");
+  }, [clearEditSessionBuffer]);
+
+  // Auto-envio a cada 3 minutos quando houver alterações pendentes no Modo Edição
+  useEffect(() => {
+    if (pendingEditsCount === 0 || isSavingEditSession || editConflictModal) return undefined;
+    const timerId = setInterval(() => {
+      setEditSecondsLeft((prev) => {
+        if (prev <= 1) {
+          handleSaveEditSession({ exitAfterSave: false, isAutoSave: true });
+          return EDIT_MODE_AUTOSAVE_SECONDS;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(timerId);
+  }, [pendingEditsCount, isSavingEditSession, editConflictModal, handleSaveEditSession]);
+
+  // Aviso ao fechar/recarregar a aba com alterações locais não salvas
+  useEffect(() => {
+    if (pendingEditsCount === 0) return undefined;
+    const handleBeforeUnload = (ev) => {
+      ev.preventDefault();
+      ev.returnValue = "Existem alterações não salvas no Modo edição da escala.";
+      return ev.returnValue;
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [pendingEditsCount]);
+
+  // Aplicação explícita de status ou faixa de almoço em uma célula (Popover ou Teclado)
+  // Abre automaticamente o Modo Edição e acumula localmente até salvar
   const applyCellModification = useCallback(
     ({
       emp,
@@ -1024,7 +1294,6 @@ export default function ScheduleGridModule({
       targetStatus = null,
       targetLunchSlot = undefined,
       restoreAuto = false,
-      skipUndoSnapshot = false,
     }) => {
       const descriptor = prepareCellEditDescriptor({
         emp,
@@ -1035,12 +1304,12 @@ export default function ScheduleGridModule({
         restoreAuto,
       });
       if (!descriptor) return;
-      commitCellEditsBatch([descriptor], { skipUndoSnapshot, isBrushBatch: false });
+      stageEditModeDescriptors([descriptor]);
     },
-    [prepareCellEditDescriptor, commitCellEditsBatch]
+    [prepareCellEditDescriptor, stageEditModeDescriptors]
   );
 
-  // Acumula células durante arraste do Modo Pincel e envia tudo em 1 único lote no mouseup (P4)
+  // Acumula células durante arraste rápido e envia ao rascunho local do Modo Edição ao soltar o mouse
   const stageBrushCell = useCallback(
     (emp, pos, isoDate) => {
       if (!emp || isLockedPublished || !canEditSchedule || activeBrush === "NONE") return;
@@ -1051,15 +1320,6 @@ export default function ScheduleGridModule({
       let params;
       if (activeBrush === "AUTO_RESTORE") {
         params = { emp, pos, isoDate, restoreAuto: true };
-      } else if (activeBrush.startsWith("LUNCH_")) {
-        const slot = activeBrush.replace("LUNCH_", "");
-        params = {
-          emp,
-          pos,
-          isoDate,
-          targetStatus: curStatus === "MEIO_EXP" ? "MEIO_EXP" : "T",
-          targetLunchSlot: slot,
-        };
       } else {
         params = { emp, pos, isoDate, targetStatus: activeBrush };
       }
@@ -1088,8 +1348,8 @@ export default function ScheduleGridModule({
     const descriptors = Array.from(pendingMap.values());
     brushStrokeRef.current = new Map();
     setBrushPreviewMap({});
-    commitCellEditsBatch(descriptors, { skipUndoSnapshot: false, isBrushBatch: true });
-  }, [commitCellEditsBatch]);
+    stageEditModeDescriptors(descriptors);
+  }, [stageEditModeDescriptors]);
 
   useEffect(() => {
     if (!isMousePainting) return undefined;
@@ -1196,6 +1456,7 @@ export default function ScheduleGridModule({
   // Fluxo "Limpar Lançamentos do Mês" (Seção 11.2 — unidade inteira ou setor isolado)
   const handleConfirmClearMonth = (explicitTargetSectorId = null) => {
     if (!canEditSchedule || isLockedPublished) return;
+    clearEditSessionBuffer();
     const targetSectorId =
       explicitTargetSectorId !== null ? explicitTargetSectorId : resolveEffectiveTargetSectorId();
     const sectorLabel = targetSectorId ? sectorsById[targetSectorId]?.name || targetSectorId : "Toda a unidade";
@@ -1322,6 +1583,10 @@ export default function ScheduleGridModule({
   };
 
   const handleConfirmLifecycleChange = (newStatus) => {
+    if (pendingEditsCount > 0) {
+      notifyBlocked("Salve ou descarte as alterações do Modo edição antes de validar ou publicar a escala.");
+      return;
+    }
     if (newStatus === "PUBLISHED" && !canPublish) {
       notifyBlocked("A publicação oficial de escalas é exclusiva da Diretoria de RH.");
       return;
@@ -1734,11 +1999,57 @@ export default function ScheduleGridModule({
   };
 
   const handleGridCellKeyDown = (ev, emp, pos, isoDate) => {
+    const tag = String(ev.target?.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+    if (ev.key === "Escape") {
+      if (cellPopover) setCellPopover(null);
+      else if (activeBrush !== "NONE") setActiveBrush("NONE");
+      return;
+    }
+
     if (ev.key === "Enter" || ev.key === " ") {
       ev.preventDefault();
       handleCellInteraction(emp, pos, isoDate, ev, false);
       return;
     }
+
+    // Atalhos diretos de teclado para edição rápida (ignora Ctrl/Cmd/Alt para preservar atalhos do navegador)
+    if (
+      canEditSchedule &&
+      !isLockedPublished &&
+      !ev.ctrlKey &&
+      !ev.metaKey &&
+      !ev.altKey
+    ) {
+      const k = String(ev.key || "").toLowerCase();
+      if (k === "t") {
+        ev.preventDefault();
+        applyCellModification({ emp, pos, isoDate, targetStatus: "T" });
+        return;
+      }
+      if (k === "f") {
+        ev.preventDefault();
+        applyCellModification({ emp, pos, isoDate, targetStatus: "F" });
+        return;
+      }
+      if (k === "a") {
+        ev.preventDefault();
+        applyCellModification({ emp, pos, isoDate, targetStatus: "A" });
+        return;
+      }
+      if (k === "r") {
+        ev.preventDefault();
+        applyCellModification({ emp, pos, isoDate, restoreAuto: true });
+        return;
+      }
+      if (ev.key === "Delete" || ev.key === "Backspace") {
+        ev.preventDefault();
+        applyCellModification({ emp, pos, isoDate, targetStatus: "EMPTY" });
+        return;
+      }
+    }
+
     if (!["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp"].includes(ev.key)) return;
     ev.preventDefault();
     const td = ev.currentTarget;
@@ -1764,6 +2075,19 @@ export default function ScheduleGridModule({
       targetCell.focus();
     }
   };
+
+  const clearModalTargetSectorId = resolveEffectiveTargetSectorId();
+  const clearModalPreview = clearMonthModalOpen && canEditSchedule
+    ? previewPlanningOperationScope({
+        db,
+        operation: "CLEAR",
+        selectedUnitId,
+        selectedYearMonth,
+        monthDates,
+        targetSectorId: clearModalTargetSectorId,
+        marketCalendarByDate,
+      })
+    : null;
 
   const activeUnitObj = (db.units || []).find((u) => u.id === selectedUnitId);
   const totalDayCols = (showPrevMonthTail ? prevTailDates.length : 0) + monthDates.length;
@@ -2377,8 +2701,9 @@ export default function ScheduleGridModule({
                         },
                         {
                           id: "manual_build",
-                          icon: "sliders",
-                          label: "Construir escala manual...",
+                          icon: "trash",
+                          label: "Apagar escala...",
+                          danger: true,
                           onClick: () => openPlanningOperationModal("MANUAL_BUILD"),
                         },
                       ]
@@ -2390,31 +2715,53 @@ export default function ScheduleGridModule({
             {canEditSchedule && !isLockedPublished && (
               <>
                 <Button
-                  variant={brushModeActive ? "primary" : "secondary"}
+                  variant={editModeActive ? "primary" : "secondary"}
                   size="sm"
-                  icon="brush"
+                  icon="edit"
                   disabled={isLockedPublished}
                   onClick={() => {
-                    setBrushModeActive((prev) => {
+                    if (editModeActive && pendingEditsCount > 0) {
+                      handleSaveEditSession({ exitAfterSave: true });
+                      return;
+                    }
+                    setEditModeActive((prev) => {
                       const next = !prev;
-                      setActiveBrush(next ? "F" : "NONE");
+                      if (!next) setActiveBrush("NONE");
                       return next;
                     });
                   }}
                 >
-                  {brushModeActive ? "Pincel ativo" : "Modo pincel"}
+                  {editModeActive
+                    ? pendingEditsCount > 0
+                      ? `Modo edição (${pendingEditsCount})`
+                      : "Modo edição ativo"
+                    : "Modo edição"}
                 </Button>
 
                 <Button
                   variant="secondary"
                   size="sm"
                   icon="undo"
-                  disabled={isLockedPublished || undoStack.length === 0}
-                  onClick={handleUndo}
+                  disabled={
+                    isLockedPublished ||
+                    (pendingEditsCount > 0 ? editDraftUndoCount === 0 : undoStack.length === 0)
+                  }
+                  onClick={() => {
+                    if (editDraftUndoRef.current.length > 0) {
+                      const prevSnap = editDraftUndoRef.current.pop();
+                      setEditDraftUndoCount(editDraftUndoRef.current.length);
+                      pendingEditsRef.current = prevSnap;
+                      setPendingEditsMap(Object.fromEntries(prevSnap.entries()));
+                      return;
+                    }
+                    handleUndo();
+                  }}
                   title={
-                    undoStack.length
-                      ? `Desfazer: ${undoStack[undoStack.length - 1].label}`
-                      : "Nada para desfazer"
+                    editDraftUndoCount > 0
+                      ? "Desfazer última edição local"
+                      : undoStack.length
+                        ? `Desfazer: ${undoStack[undoStack.length - 1].label}`
+                        : "Nada para desfazer"
                   }
                 />
                 <Button
@@ -2653,24 +3000,88 @@ export default function ScheduleGridModule({
           </div>
         )}
 
-        {brushModeActive && !isLockedPublished && (
+        {editModeActive && !isLockedPublished && (
           <div
             style={{
               padding: "8px 10px",
               borderRadius: 6,
-              background: "var(--erp-surface-subtle)",
-              border: "1px solid var(--erp-brand-blue-border)",
+              background: pendingEditsCount > 0 ? "#FFFBEB" : "var(--erp-surface-subtle)",
+              border:
+                pendingEditsCount > 0
+                  ? "1px solid #F59E0B"
+                  : "1px solid var(--erp-brand-blue-border)",
               display: "flex",
-              flexWrap: "wrap",
-              alignItems: "center",
-              justifyContent: "space-between",
+              flexDirection: "column",
               gap: 8,
             }}
           >
-            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-              <span style={{ fontSize: 12, fontWeight: 700, color: "var(--erp-brand-blue)" }}>
-                Pincel selecionado:
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                <Badge tone={pendingEditsCount > 0 ? "warning" : "brand"}>
+                  {pendingEditsCount > 0
+                    ? `Modo edição · ${pendingEditsCount} alteração(ões) não salva(s)`
+                    : "Modo edição ativo"}
+                </Badge>
+                {pendingEditsCount > 0 && (
+                  <span style={{ fontSize: 11, fontWeight: 600, color: "#92400E" }}>
+                    Auto-envio em {formatEditCountdown(editSecondsLeft)}
+                  </span>
+                )}
+                <span style={{ fontSize: 11, color: "#475569" }}>
+                  Atalhos: <strong>T</strong> trabalho · <strong>F</strong> folga ·{" "}
+                  <strong>A</strong> adicional · <strong>R</strong> restaurar ·{" "}
+                  <strong>Del</strong> limpar
+                </span>
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                {pendingEditsCount > 0 && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={isSavingEditSession}
+                    onClick={handleDiscardEditSession}
+                  >
+                    Descartar
+                  </Button>
+                )}
+                <Button
+                  variant={pendingEditsCount > 0 ? "primary" : "tertiary"}
+                  size="sm"
+                  icon={pendingEditsCount > 0 ? "check" : "x"}
+                  disabled={isSavingEditSession}
+                  onClick={() => handleSaveEditSession({ exitAfterSave: true })}
+                >
+                  {isSavingEditSession
+                    ? "Salvando..."
+                    : pendingEditsCount > 0
+                      ? `Salvar e sair (${pendingEditsCount})`
+                      : "Sair do modo edição"}
+                </Button>
+              </div>
+            </div>
+
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 5 }}>
+              <span style={{ fontSize: 11, fontWeight: 700, color: "var(--erp-brand-blue)" }}>
+                Arrastar/clicar rápido (opcional):
               </span>
+              <button
+                type="button"
+                onClick={() => setActiveBrush("NONE")}
+                className={`erp-btn erp-btn--sm ${
+                  activeBrush === "NONE" ? "erp-btn--primary" : "erp-btn--secondary"
+                }`}
+              >
+                Selecionar / Popover
+              </button>
               {BRUSH_TOOLS.map((tool) => {
                 const isSelected = activeBrush === tool.id;
                 return (
@@ -2687,17 +3098,6 @@ export default function ScheduleGridModule({
                 );
               })}
             </div>
-            <Button
-              variant="tertiary"
-              size="sm"
-              icon="x"
-              onClick={() => {
-                setBrushModeActive(false);
-                setActiveBrush("NONE");
-              }}
-            >
-              Sair do pincel
-            </Button>
           </div>
         )}
 
@@ -3324,13 +3724,25 @@ export default function ScheduleGridModule({
                               if (!holder) return <td key={d} title="Posto sem ocupante na data" style={{ ...ui.tdGrid, background: "#F1F5F9", color:"#94a3b8", textAlign:"center" }}>—</td>;
                               const cellEmp = db.employees.find(e=>e.id===holder.employeeId) || emp;
                               const entry = entriesByEmpDate[cellEmp.id]?.[d];
-                              const brushPreview = brushPreviewMap[`${cellEmp.id}|${d}`] || null;
+                              const cellKey = `${cellEmp.id}|${d}`;
+                              const stagedEdit = pendingEditsMap[cellKey] || null;
+                              const brushPreview = brushPreviewMap[cellKey] || null;
+                              const activePreview = brushPreview || (stagedEdit
+                                ? {
+                                    status: stagedEdit.restoreAuto
+                                      ? entry?.status || "T"
+                                      : stagedEdit.nextStatus,
+                                    lunchSlot: stagedEdit.nextLunchSlot,
+                                    restoreAuto: stagedEdit.restoreAuto,
+                                    isStaged: true,
+                                  }
+                                : null);
                               const st =
-                                brushPreview?.status ||
+                                activePreview?.status ||
                                 entry?.status ||
                                 (monthEntries.length === 0 ? "EMPTY" : "T");
-                              const effectiveLunchSlot = brushPreview
-                                ? brushPreview.lunchSlot
+                              const effectiveLunchSlot = activePreview
+                                ? activePreview.lunchSlot
                                 : entry?.lunchSlot;
                               const dow = getDayOfWeekISO(d);
                               const mDay = marketCalendarByDate[d];
@@ -3339,7 +3751,7 @@ export default function ScheduleGridModule({
                                 marketDay: mDay,
                               });
                               const isManual =
-                                Boolean(brushPreview && !brushPreview.restoreAuto) ||
+                                Boolean(activePreview && !activePreview.restoreAuto) ||
                                 entry?.origin === "MANUAL_OVERRIDE";
                               const isEngineReconstructed =
                                 entry?.vacationRestoreKind === "ENGINE_RECONSTRUCTED";
@@ -3459,8 +3871,12 @@ export default function ScheduleGridModule({
                                     cursor:
                                       isLockedPublished || !cellInteractive ? "default" : "pointer",
                                     position: "relative",
-                                    outline: brushPreview ? "2px dashed #1D4ED8" : "none",
-                                    outlineOffset: brushPreview ? "-2px" : "0",
+                                    outline: brushPreview
+                                      ? "2px dashed #1D4ED8"
+                                      : stagedEdit
+                                        ? "2px dashed #D97706"
+                                        : "none",
+                                    outlineOffset: brushPreview || stagedEdit ? "-2px" : "0",
                                     boxShadow:
                                       cellConflicts.length > 0
                                         ? `inset 0 0 0 2px ${
@@ -3882,7 +4298,7 @@ export default function ScheduleGridModule({
         </div>
       )}
 
-      {/* MODAL: CONSTRUIR ESCALA MANUAL (Seção 11.1 + Seletor de Abrangência por Setor P3) */}
+      {/* MODAL: APAGAR ESCALA (Seção 11.1 + Seletor de Abrangência por Setor P3 + Confirmação Explícita) */}
       {manualBuildModalOpen && canEditSchedule && (() => {
         const effTargetSec = resolveEffectiveTargetSectorId();
         const scopePrev = previewPlanningOperationScope({
@@ -3897,11 +4313,11 @@ export default function ScheduleGridModule({
         return (
         <div style={ui.modalBackdrop}>
           <div style={{ ...ui.modalCard, width: 560 }}>
-            <div style={{ fontSize: 15, fontWeight: 800, marginBottom: 6 }}>
-              🛠️ Construir Escala Manual ({selectedYearMonth} · {activeUnitObj?.name || activeUnitObj?.code || selectedUnitId})
+            <div style={{ fontSize: 15, fontWeight: 800, marginBottom: 6, color: "#991B1B" }}>
+              Apagar Escala ({selectedYearMonth} · {activeUnitObj?.name || activeUnitObj?.code || selectedUnitId})
             </div>
             <div style={{ fontSize: 12, color: "#475569", marginBottom: 12 }}>
-              Escolha a abrangência (unidade inteira ou somente um setor) e como deseja iniciar ou estruturar a construção manual desta competência.
+              Escolha a abrangência (unidade inteira ou somente um setor) e a ação desejada para esta competência. Qualquer exclusão exige confirmação explícita no próximo passo.
             </div>
 
             <div
@@ -3975,27 +4391,34 @@ export default function ScheduleGridModule({
 
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div style={ui.optionBox}>
-                <div style={{ fontWeight: 800, fontSize: 12.5, color: "#0f172a" }}>
-                  1. Iniciar Escala Vazia (Células em Branco)
+                <div style={{ fontWeight: 800, fontSize: 12.5, color: "#991B1B" }}>
+                  1. Apagar Escala (Grade Vazia)
                 </div>
                 <div style={{ fontSize: 11.5, color: "#64748b", margin: "4px 0 8px" }}>
-                  Substitui ajustes manuais no escopo selecionado ({scopePrev.manualOverridesInScope} célula(s) manuais) para preenchimento do zero, preservando Férias, Atestados (AT), Licenças, INSS, Admissões, Desligamentos e Feriados Fechados.
+                  Apaga lançamentos e ajustes manuais no escopo selecionado ({scopePrev.manualOverridesInScope} célula(s) manuais) para preenchimento do zero, preservando Férias, Atestados (AT), Licenças, INSS, Admissões, Desligamentos e Feriados Fechados.
                 </div>
                 <button
                   disabled={planningScopeMode === "SECTOR" && !planningTargetSectorId}
-                  onClick={() => handleExecuteManualBuild("EMPTY", effTargetSec)}
-                  style={ui.btnPrimary}
+                  onClick={() => {
+                    setEraseConfirmChecked(false);
+                    setPendingEraseConfirm({
+                      mode: "EMPTY",
+                      targetSectorId: effTargetSec,
+                      scopePrev,
+                    });
+                  }}
+                  style={{ ...ui.btnPrimary, background: "#B91C1C" }}
                 >
-                  Iniciar Grade Vazia ({scopePrev.sectorName})
+                  Apagar escala ({scopePrev.sectorName})...
                 </button>
               </div>
 
               <div style={ui.optionBox}>
                 <div style={{ fontWeight: 800, fontSize: 12.5, color: "#0f172a" }}>
-                  2. Copiar Escala de Outro Período
+                  2. Copiar Escala de Outro Período (Substituir Atual)
                 </div>
                 <div style={{ fontSize: 11.5, color: "#64748b", margin: "4px 0 8px" }}>
-                  Importa lançamentos operacionais de outra competência como rascunho manual (substitui ajustes manuais no escopo, mas preserva férias/afastamentos do destino e não importa afastamentos da origem):
+                  Substitui lançamentos e ajustes manuais do escopo pelos dados de outra competência (preserva férias/afastamentos do destino e não importa afastamentos da origem):
                 </div>
                 <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                   <input
@@ -4006,10 +4429,18 @@ export default function ScheduleGridModule({
                   />
                   <button
                     disabled={planningScopeMode === "SECTOR" && !planningTargetSectorId}
-                    onClick={() => handleExecuteManualBuild("COPY", effTargetSec)}
+                    onClick={() => {
+                      setEraseConfirmChecked(false);
+                      setPendingEraseConfirm({
+                        mode: "COPY",
+                        targetSectorId: effTargetSec,
+                        scopePrev,
+                        copySourceMonth: manualCopySourceMonth,
+                      });
+                    }}
                     style={ui.btnPrimary}
                   >
-                    Copiar de {manualCopySourceMonth} ({scopePrev.sectorName})
+                    Copiar de {manualCopySourceMonth} ({scopePrev.sectorName})...
                   </button>
                 </div>
               </div>
@@ -4042,22 +4473,11 @@ export default function ScheduleGridModule({
       })()}
 
       {/* MODAL: LIMPAR LANÇAMENTOS DO MÊS (Seção 11.2 + Abrangência por Setor P3) */}
-      {clearMonthModalOpen && canEditSchedule && (() => {
-        const effTargetSec = resolveEffectiveTargetSectorId();
-        const clearPrev = previewPlanningOperationScope({
-          db,
-          operation: "CLEAR",
-          selectedUnitId,
-          selectedYearMonth,
-          monthDates,
-          targetSectorId: effTargetSec,
-          marketCalendarByDate,
-        });
-        return (
+      {clearMonthModalOpen && canEditSchedule && clearModalPreview && (
         <div style={ui.modalBackdrop}>
           <div style={{ ...ui.modalCard, width: 540 }}>
-            <div style={{ fontSize: 15, fontWeight: 800, color: "#b45309", marginBottom: 8 }}>
-              🧹 Confirmar Limpeza dos Lançamentos ({selectedYearMonth} · {clearPrev.unitName})
+            <div style={{ fontSize: 15, fontWeight: 800, color: "#991B1B", marginBottom: 8 }}>
+              Confirmar Exclusão dos Lançamentos ({selectedYearMonth} · {clearModalPreview.unitName})
             </div>
 
             <div
@@ -4080,7 +4500,10 @@ export default function ScheduleGridModule({
                     type="radio"
                     name="clear_month_scope"
                     checked={planningScopeMode === "UNIT"}
-                    onChange={() => setPlanningScopeMode("UNIT")}
+                    onChange={() => {
+                      setClearConfirmChecked(false);
+                      setPlanningScopeMode("UNIT");
+                    }}
                   />
                   <span>Toda a unidade</span>
                 </label>
@@ -4090,6 +4513,7 @@ export default function ScheduleGridModule({
                     name="clear_month_scope"
                     checked={planningScopeMode === "SECTOR"}
                     onChange={() => {
+                      setClearConfirmChecked(false);
                       setPlanningScopeMode("SECTOR");
                       if (!planningTargetSectorId) {
                         setPlanningTargetSectorId(filterSectorId || sortedSectors[0]?.id || "");
@@ -4103,7 +4527,10 @@ export default function ScheduleGridModule({
                 <select
                   aria-label="Setor alvo da limpeza"
                   value={planningTargetSectorId}
-                  onChange={(e) => setPlanningTargetSectorId(e.target.value)}
+                  onChange={(e) => {
+                    setClearConfirmChecked(false);
+                    setPlanningTargetSectorId(e.target.value);
+                  }}
                   style={ui.select}
                 >
                   {sortedSectors.map((s) => (
@@ -4116,11 +4543,11 @@ export default function ScheduleGridModule({
             </div>
 
             <div style={{ fontSize: 12, color: "#334155", lineHeight: 1.5, marginBottom: 14 }}>
-              <strong>Unidade:</strong> {clearPrev.unitName} · <strong>Competência:</strong> {selectedYearMonth}
+              <strong>Unidade:</strong> {clearModalPreview.unitName} · <strong>Competência:</strong> {selectedYearMonth}
               <br />
-              <strong>Escopo selecionado:</strong> {clearPrev.sectorName} ({clearPrev.affectedEmployeesCount} colaborador(es) · {clearPrev.affectedEntriesCount} lançamento(s) operacionais)
+              <strong>Escopo selecionado:</strong> {clearModalPreview.sectorName} ({clearModalPreview.affectedEmployeesCount} colaborador(es) · {clearModalPreview.affectedEntriesCount} lançamento(s) operacionais)
               <br />
-              <strong>Intervenções manuais no escopo:</strong> {clearPrev.manualOverridesInScope} célula(s) serão substituídas por vazio (—).
+              <strong>Intervenções manuais no escopo:</strong> {clearModalPreview.manualOverridesInScope} célula(s) serão substituídas por vazio (—).
               {planningScopeMode === "SECTOR" && (
                 <>
                   <br />
@@ -4128,29 +4555,177 @@ export default function ScheduleGridModule({
                 </>
               )}
               <br />
-              ✅ <strong>Preservados automaticamente:</strong> Férias (`FÉR`), Atestados (`AT`), Licenças (`LM`/`INSS`), Admissões (`ADM`), Desligamentos (`DEM`) e Mercado Fechado (`FECH`) ({clearPrev.preservedMandatoryCount} dia(s)).
-              {clearPrev.willDowngradeValidated && (
+              ✅ <strong>Preservados automaticamente:</strong> Férias (`FÉR`), Atestados (`AT`), Licenças (`LM`/`INSS`), Admissões (`ADM`), Desligamentos (`DEM`) e Mercado Fechado (`FECH`) ({clearModalPreview.preservedMandatoryCount} dia(s)).
+              {clearModalPreview.willDowngradeValidated && (
                 <div style={{ color: "#92400E", fontWeight: 700, marginTop: 6 }}>
                   Atenção: a escala desta competência está VALIDADA e retornará para RASCUNHO.
                 </div>
               )}
             </div>
+            <label
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 8,
+                padding: "9px 10px",
+                marginBottom: 14,
+                borderRadius: 6,
+                background: "#FEF2F2",
+                border: "1px solid #FECACA",
+                fontSize: 12,
+                color: "#7F1D1D",
+                fontWeight: 600,
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={clearConfirmChecked}
+                onChange={(e) => setClearConfirmChecked(e.target.checked)}
+                style={{ marginTop: 2 }}
+              />
+              <span>
+                Confirmo que desejo apagar os lançamentos operacionais e edições manuais de{" "}
+                <strong>{clearModalPreview.sectorName}</strong> ({selectedYearMonth}).
+              </span>
+            </label>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button onClick={() => setClearMonthModalOpen(false)} style={ui.btnSecondary}>
+              <button
+                onClick={() => {
+                  setClearConfirmChecked(false);
+                  setClearMonthModalOpen(false);
+                }}
+                style={ui.btnSecondary}
+              >
                 Cancelar
               </button>
               <button
-                disabled={planningScopeMode === "SECTOR" && !planningTargetSectorId}
-                onClick={() => handleConfirmClearMonth(effTargetSec)}
-                style={{ ...ui.btnPrimary, background: "#b45309" }}
+                disabled={
+                  !clearConfirmChecked ||
+                  (planningScopeMode === "SECTOR" && !planningTargetSectorId)
+                }
+                onClick={() => {
+                  handleConfirmClearMonth(clearModalTargetSectorId);
+                  setClearConfirmChecked(false);
+                }}
+                style={{
+                  ...ui.btnPrimary,
+                  background: "#B91C1C",
+                  opacity:
+                    !clearConfirmChecked ||
+                    (planningScopeMode === "SECTOR" && !planningTargetSectorId)
+                      ? 0.5
+                      : 1,
+                  cursor:
+                    !clearConfirmChecked ||
+                    (planningScopeMode === "SECTOR" && !planningTargetSectorId)
+                      ? "not-allowed"
+                      : "pointer",
+                }}
               >
-                Confirmar Limpeza ({clearPrev.sectorName})
+                Confirmar e apagar ({clearModalPreview.sectorName})
               </button>
             </div>
           </div>
         </div>
-        );
-      })()}
+      )}
+
+      {/* MODAL: SEGUNDA CONFIRMAÇÃO EXPLÍCITA PARA APAGAR / SUBSTITUIR ESCALA */}
+      {pendingEraseConfirm && canEditSchedule && (
+        <div style={{ ...ui.modalBackdrop, zIndex: 10050 }}>
+          <div style={{ ...ui.modalCard, width: 490 }}>
+            <div style={{ fontSize: 15, fontWeight: 800, color: "#991B1B", marginBottom: 8 }}>
+              {pendingEraseConfirm.mode === "COPY"
+                ? `Confirmar substituição da escala (${selectedYearMonth})`
+                : `Confirmar exclusão da escala (${selectedYearMonth})`}
+            </div>
+            <div style={{ fontSize: 12, color: "#334155", lineHeight: 1.55, marginBottom: 12 }}>
+              <strong>Unidade:</strong> {pendingEraseConfirm.scopePrev.unitName} ·{" "}
+              <strong>Escopo:</strong> {pendingEraseConfirm.scopePrev.sectorName}
+              <br />
+              <strong>Colaboradores afetados:</strong>{" "}
+              {pendingEraseConfirm.scopePrev.affectedEmployeesCount} ·{" "}
+              <strong>Lançamentos operacionais:</strong>{" "}
+              {pendingEraseConfirm.scopePrev.affectedEntriesCount}
+              <br />
+              <strong>Edições manuais que serão substituídas:</strong>{" "}
+              {pendingEraseConfirm.scopePrev.manualOverridesInScope}
+              {pendingEraseConfirm.mode === "COPY" && (
+                <>
+                  <br />
+                  <strong>Origem da cópia:</strong> {pendingEraseConfirm.copySourceMonth}
+                </>
+              )}
+              <br />
+              <strong>Preservados:</strong> Férias, Atestados (AT), Licenças, INSS, Admissões,
+              Desligamentos e Feriados Fechados ({pendingEraseConfirm.scopePrev.preservedMandatoryCount} dia(s)).
+            </div>
+
+            <label
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 8,
+                padding: "9px 10px",
+                marginBottom: 14,
+                borderRadius: 6,
+                background: "#FEF2F2",
+                border: "1px solid #FECACA",
+                fontSize: 12,
+                color: "#7F1D1D",
+                fontWeight: 600,
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={eraseConfirmChecked}
+                onChange={(e) => setEraseConfirmChecked(e.target.checked)}
+                style={{ marginTop: 2 }}
+              />
+              <span>
+                {pendingEraseConfirm.mode === "COPY"
+                  ? `Confirmo que desejo substituir a escala de ${pendingEraseConfirm.scopePrev.sectorName} copiando ${pendingEraseConfirm.copySourceMonth}.`
+                  : `Confirmo que desejo apagar a escala de ${pendingEraseConfirm.scopePrev.sectorName} em ${selectedYearMonth}.`}
+              </span>
+            </label>
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingEraseConfirm(null);
+                  setEraseConfirmChecked(false);
+                }}
+                style={ui.btnSecondary}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={!eraseConfirmChecked}
+                onClick={() => {
+                  const confirmData = pendingEraseConfirm;
+                  setPendingEraseConfirm(null);
+                  setEraseConfirmChecked(false);
+                  clearEditSessionBuffer();
+                  handleExecuteManualBuild(confirmData.mode, confirmData.targetSectorId);
+                }}
+                style={{
+                  ...ui.btnPrimary,
+                  background: "#B91C1C",
+                  opacity: eraseConfirmChecked ? 1 : 0.5,
+                  cursor: eraseConfirmChecked ? "pointer" : "not-allowed",
+                }}
+              >
+                {pendingEraseConfirm.mode === "COPY"
+                  ? "Confirmar e substituir"
+                  : "Confirmar e apagar escala"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* MODAL UNIFICADO DE CONFIRMAÇÃO E ABRANGÊNCIA (RECALC_CONT / RECALC_ZERO / LUNCH_BALANCE — Fase P3) */}
       {planningConfirmOp && (canEditSchedule || canRecalculate) && !isLockedPublished && (() => {
@@ -4580,6 +5155,141 @@ export default function ScheduleGridModule({
             <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 14 }}>
               <button onClick={() => setGovernanceModalOpen(false)} style={ui.btnSecondary}>
                 Fechar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Resolução de Conflitos do Modo Edição */}
+      {editConflictModal && (
+        <div style={ui.modalBackdrop}>
+          <div style={{ ...ui.modalCard, maxWidth: 640 }}>
+            <div style={{ fontSize: 15, fontWeight: 700, marginBottom: 6, color: "#92400E" }}>
+              Conflito detectado ao salvar ({editConflictModal.conflicts.length} célula(s))
+            </div>
+            <div style={{ fontSize: 12, color: "#475569", marginBottom: 10 }}>
+              Outro operador alterou estas mesmas células enquanto você editava.
+              {editConflictModal.autoMerge.length > 0 && (
+                <>
+                  {" "}
+                  As demais <strong>{editConflictModal.autoMerge.length}</strong> célula(s) sem
+                  conflito serão mescladas automaticamente.
+                </>
+              )}{" "}
+              Escolha o que manter em cada linha:
+            </div>
+
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
+              <button
+                type="button"
+                style={ui.btnSmall}
+                onClick={() =>
+                  setEditConflictModal((prev) => ({
+                    ...prev,
+                    choices: Object.fromEntries(
+                      prev.conflicts.map((c) => [c.cellKey, "KEEP_SERVER"])
+                    ),
+                  }))
+                }
+              >
+                Manter todos do servidor
+              </button>
+              <button
+                type="button"
+                style={ui.btnSmall}
+                onClick={() =>
+                  setEditConflictModal((prev) => ({
+                    ...prev,
+                    choices: Object.fromEntries(
+                      prev.conflicts.map((c) => [c.cellKey, "OVERWRITE"])
+                    ),
+                  }))
+                }
+              >
+                Sobrescrever todos com os meus
+              </button>
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 300, overflowY: "auto" }}>
+              {editConflictModal.conflicts.map((c) => {
+                const choice = editConflictModal.choices[c.cellKey] || "KEEP_SERVER";
+                return (
+                  <div
+                    key={c.cellKey}
+                    style={{
+                      border: "1px solid #E2E8F0",
+                      borderRadius: 8,
+                      padding: "8px 10px",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: 8,
+                      fontSize: 12,
+                      background: "#F8FAFC",
+                    }}
+                  >
+                    <div>
+                      <strong>{c.employeeName}</strong> ·{" "}
+                      {c.isoDate.split("-").reverse().join("/")}
+                      <div style={{ fontSize: 11, color: "#475569", marginTop: 2 }}>
+                        Servidor: <strong>{formatCellValueBadge(c.serverStatus, c.serverLunchSlot)}</strong>
+                        {" → "}
+                        Seu valor: <strong style={{ color: "#1D4ED8" }}>{formatCellValueBadge(c.mineStatus, c.mineLunchSlot)}</strong>
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className={`erp-btn erp-btn--sm ${
+                          choice === "KEEP_SERVER" ? "erp-btn--primary" : "erp-btn--secondary"
+                        }`}
+                        onClick={() =>
+                          setEditConflictModal((prev) => ({
+                            ...prev,
+                            choices: { ...prev.choices, [c.cellKey]: "KEEP_SERVER" },
+                          }))
+                        }
+                      >
+                        Manter servidor
+                      </button>
+                      <button
+                        type="button"
+                        className={`erp-btn erp-btn--sm ${
+                          choice === "OVERWRITE" ? "erp-btn--primary" : "erp-btn--secondary"
+                        }`}
+                        onClick={() =>
+                          setEditConflictModal((prev) => ({
+                            ...prev,
+                            choices: { ...prev.choices, [c.cellKey]: "OVERWRITE" },
+                          }))
+                        }
+                      >
+                        Sobrescrever
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
+              <button
+                type="button"
+                disabled={isSavingEditSession}
+                onClick={() => setEditConflictModal(null)}
+                style={ui.btnSecondary}
+              >
+                Voltar ao modo edição
+              </button>
+              <button
+                type="button"
+                disabled={isSavingEditSession}
+                onClick={handleConfirmEditConflicts}
+                style={ui.btnPrimary}
+              >
+                {isSavingEditSession ? "Salvando..." : "Confirmar e salvar"}
               </button>
             </div>
           </div>

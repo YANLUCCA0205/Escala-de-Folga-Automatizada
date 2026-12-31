@@ -17,6 +17,7 @@ import {
 import {
   resolveCellOwningUnitId,
   applyCellEditsBatchToDraft,
+  reconcileEditSessionConflicts,
 } from "../domain/scheduleOperations.js";
 
 function delay(ms) {
@@ -892,4 +893,72 @@ test("P4-07: edições rápidas com coalesceKey agrupam pendentes em 1 único RP
   }
   assert.equal(controller.getState().pendingCount, 0);
   assert.equal(controller.getState().syncState.status, "saved");
+});
+
+// -----------------------------------------------------------------------------
+// P4-08: Reconciliação de conflitos por célula ao sair do Modo Edição
+// -----------------------------------------------------------------------------
+test("P4-08: reconcileEditSessionConflicts faz auto-merge de células distintas e isola conflitos reais", () => {
+  const emp1 = { id: "EMP_1", fullName: "Ana" };
+  const emp2 = { id: "EMP_2", fullName: "Bia" };
+
+  const pendingDescriptors = [
+    // Outro operador NÃO tocou nesta célula -> autoMerge
+    {
+      emp: emp1,
+      isoDate: "2026-11-02",
+      owningUnitId: "LOJA_01",
+      baseEntry: { status: "T", lunchSlot: null },
+      curStatus: "T",
+      nextStatus: "F",
+      nextLunchSlot: null,
+      restoreAuto: false,
+    },
+    // Outro operador mudou para o MESMO valor -> alreadySynced
+    {
+      emp: emp1,
+      isoDate: "2026-11-03",
+      owningUnitId: "LOJA_01",
+      baseEntry: { status: "T", lunchSlot: null },
+      curStatus: "T",
+      nextStatus: "F",
+      nextLunchSlot: null,
+      restoreAuto: false,
+    },
+    // Outro operador mudou para valor DIFERENTE -> conflict
+    {
+      emp: emp2,
+      isoDate: "2026-11-04",
+      owningUnitId: "LOJA_01",
+      baseEntry: { status: "T", lunchSlot: null },
+      curStatus: "T",
+      nextStatus: "F",
+      nextLunchSlot: null,
+      restoreAuto: false,
+    },
+  ];
+
+  const latestDailyEntriesByMonth = {
+    "2026-11": [
+      { employeeId: "EMP_1", unitId: "LOJA_01", workDate: "2026-11-02", status: "T", lunchSlot: null },
+      { employeeId: "EMP_1", unitId: "LOJA_01", workDate: "2026-11-03", status: "F", lunchSlot: null },
+      { employeeId: "EMP_2", unitId: "LOJA_01", workDate: "2026-11-04", status: "A", lunchSlot: null },
+      // Outro operador mexeu em dia 05 (fora da minha sessão)
+      { employeeId: "EMP_2", unitId: "LOJA_01", workDate: "2026-11-05", status: "F", lunchSlot: null },
+    ],
+  };
+
+  const result = reconcileEditSessionConflicts({
+    pendingDescriptors,
+    latestDailyEntriesByMonth,
+  });
+
+  assert.equal(result.autoMerge.length, 1);
+  assert.equal(result.autoMerge[0].isoDate, "2026-11-02");
+  assert.equal(result.alreadySynced.length, 1);
+  assert.equal(result.alreadySynced[0].isoDate, "2026-11-03");
+  assert.equal(result.conflicts.length, 1);
+  assert.equal(result.conflicts[0].employeeName, "Bia");
+  assert.equal(result.conflicts[0].serverStatus, "A");
+  assert.equal(result.conflicts[0].mineStatus, "F");
 });
